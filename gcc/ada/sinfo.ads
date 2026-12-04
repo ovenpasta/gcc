@@ -2107,6 +2107,16 @@ package Sinfo is
    --    indication carries a null-exclusion indicator, which is distinct from
    --    the null-exclusion indicator that may precede the access keyword.
 
+   --  Null_Inclusion_Present
+   --    GNAT extension (AI22-0152-1, optional objects), allowed only if all
+   --    extensions are enabled (-gnatX0). Present in N_Component_Definition,
+   --    N_Function_Specification, N_Object_Declaration,
+   --    N_Parameter_Specification and N_Subtype_Declaration. Set if the
+   --    subtype indication or subtype mark is preceded by the null-inclusion
+   --    part "null or", the counterpart of the null exclusion "not null"
+   --    recorded by Null_Exclusion_Present; at most one of the two flags is
+   --    set. Never set if the node has an access definition instead.
+
    --  Original_Pragma
    --    When aspects with assertion level associations are transformed in to
    --    individual aspects without the assertion level we store the original
@@ -2856,6 +2866,7 @@ package Sinfo is
       --  Sloc points to SUBTYPE
       --  Defining_Identifier
       --  Null_Exclusion_Present
+      --  Null_Inclusion_Present
       --  Subtype_Indication
       --  Generic_Parent_Type (for actual of formal private or derived type)
       --  Exception_Junk
@@ -2874,6 +2885,15 @@ package Sinfo is
       --  with the null-exclusion part (see AI-231), we had to introduce a new
       --  attribute in all the parents of subtype_indication nodes to indicate
       --  if the null-exclusion is present.
+
+      --  Note: as a GNAT extension (AI22-0152-1), the null exclusion can be
+      --  replaced by a null inclusion in some contexts:
+
+      --    NULL_CONTROL ::= NULL_EXCLUSION | NULL_INCLUSION
+      --    NULL_INCLUSION ::= null or
+
+      --  Its presence is recorded by the Null_Inclusion_Present flag of the
+      --  parent node.
 
       --  Note: the reason that this node has expression fields is that a
       --  subtype indication can appear as an operand of a membership test.
@@ -2983,6 +3003,7 @@ package Sinfo is
       --  Aliased_Present
       --  Constant_Present set if CONSTANT appears
       --  Null_Exclusion_Present
+      --  Null_Inclusion_Present
       --  Object_Definition subtype indic./array type def./access def.
       --  Expression (set to Empty if not present)
       --  Corresponding_Generic_Association
@@ -3341,6 +3362,7 @@ package Sinfo is
       --  Sloc points to ALIASED, ACCESS, or to first token of subtype mark
       --  Aliased_Present
       --  Null_Exclusion_Present
+      --  Null_Inclusion_Present
       --  Subtype_Indication (set to Empty if not present)
       --  Access_Definition (set to Empty if not present)
 
@@ -5301,6 +5323,7 @@ package Sinfo is
       --  Defining_Unit_Name (the designator)
       --  Parameter_Specifications (set to No_List if no formal part)
       --  Null_Exclusion_Present
+      --  Null_Inclusion_Present
       --  Result_Definition for result subtype
       --  Generic_Parent
       --  Must_Override set if overriding indicator present
@@ -5466,6 +5489,7 @@ package Sinfo is
       --  In_Present
       --  Out_Present
       --  Null_Exclusion_Present
+      --  Null_Inclusion_Present
       --  Parameter_Type subtype mark or access definition
       --  Expression (set to Empty if no default expression)
       --  More_Ids (set to False if no more identifiers in list)

@@ -780,6 +780,13 @@ function Par (Configuration_Pragmas : Boolean) return List_Id is
       --  anonymous access types in Ada 95, in which case "not null" is legal
       --  if it precedes "access".
 
+      function P_Null_Inclusion return Boolean;
+      --  GNAT extension (AI22-0152-1, optional objects): Parse the
+      --  null-including part "null or". A True result indicates that it was
+      --  present (and is not followed by ACCESS, which is diagnosed here).
+      --  NULL is scanned out only if it is followed by OR, so other uses of
+      --  NULL are left to the caller.
+
       function P_Subtype_Indication
         (Not_Null_Present : Boolean := False) return Node_Id;
       --  Ada 2005 (AI-231): The flag Not_Null_Present indicates that the

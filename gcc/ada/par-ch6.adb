@@ -150,6 +150,9 @@ package body Ch6 is
 
    --  PARAMETER_AND_RESULT_PROFILE ::= [FORMAL_PART] return SUBTYPE_MARK
 
+   --  As a GNAT extension (AI22-0152-1), the result SUBTYPE_MARK may be
+   --  preceded by a NULL_INCLUSION (null or), like a NULL_EXCLUSION.
+
    --  SUBPROGRAM_BODY ::=
    --    SUBPROGRAM_SPECIFICATION [ASPECT_SPECIFICATIONS] is
    --      DECLARATIVE_PART
@@ -257,6 +260,7 @@ package body Ch6 is
       Fpart_List         : List_Id;
       Fpart_Sloc         : Source_Ptr;
       Result_Not_Null    : Boolean := False;
+      Result_Null_Or     : Boolean := False;
       Result_Node        : Node_Id;
       Inst_Node          : Node_Id;
       Body_Node          : Node_Id;
@@ -480,6 +484,7 @@ package body Ch6 is
          Scan; -- past RETURN
 
          Result_Not_Null := P_Null_Exclusion;     --  Ada 2005 (AI-231)
+         Result_Null_Or  := P_Null_Inclusion;     --  GNAT extension
 
          --  Ada 2005 (AI-318-02)
 
@@ -514,6 +519,7 @@ package body Ch6 is
            New_Node (N_Function_Specification, Fproc_Sloc);
 
          Set_Null_Exclusion_Present (Specification_Node, Result_Not_Null);
+         Set_Null_Inclusion_Present (Specification_Node, Result_Null_Or);
          Set_Result_Definition (Specification_Node, Result_Node);
 
       else
@@ -1118,6 +1124,7 @@ package body Ch6 is
          TF_Return;
 
          Result_Not_Null := P_Null_Exclusion;     --  Ada 2005 (AI-231)
+         Set_Null_Inclusion_Present (Specification_Node, P_Null_Inclusion);
 
          --  Ada 2005 (AI-318-02)
 
@@ -1431,6 +1438,9 @@ package body Ch6 is
    --  | DEFINING_IDENTIFIER_LIST : ACCESS_DEFINITION
    --      [:= DEFAULT_EXPRESSION]
 
+   --  As a GNAT extension (AI22-0152-1), NULL_EXCLUSION may be replaced by
+   --  NULL_INCLUSION (null or).
+
    --  This scans the construct Formal_Part. The caller has already checked
    --  that the initial token is a left parenthesis, and skipped past it, so
    --  that on entry Token is the first token following the left parenthesis.
@@ -1592,6 +1602,8 @@ package body Ch6 is
 
                   Set_Null_Exclusion_Present
                     (Specification_Node, Not_Null_Present);
+                  Set_Null_Inclusion_Present
+                    (Specification_Node, P_Null_Inclusion); -- GNAT extension
 
                   if Token = Tok_Procedure
                        or else

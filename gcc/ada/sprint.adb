@@ -1418,6 +1418,12 @@ package body Sprint is
                   Write_Str (" not null ");
                end if;
 
+               --  GNAT extension (AI22-0152-1)
+
+               if Null_Inclusion_Present (Node) then
+                  Write_Str ("null or ");
+               end if;
+
                Sprint_Node (Subtype_Indication (Node));
 
             else
@@ -2120,6 +2126,12 @@ package body Sprint is
                Write_Str (" not null ");
             end if;
 
+            --  GNAT extension (AI22-0152-1)
+
+            if Null_Inclusion_Present (Node) then
+               Write_Str ("null or ");
+            end if;
+
             Sprint_Node (Result_Definition (Node));
 
          when N_Generic_Association =>
@@ -2454,6 +2466,12 @@ package body Sprint is
 
                   if Null_Exclusion_Present (Node) then
                      Write_Str_With_Col_Check ("not null ");
+                  end if;
+
+                  --  GNAT extension (AI22-0152-1)
+
+                  if Null_Inclusion_Present (Node) then
+                     Write_Str_With_Col_Check ("null or ");
                   end if;
 
                   --  Print type. We used to print the Object_Definition from
@@ -2833,6 +2851,12 @@ package body Sprint is
 
                if Aliased_Present (Node) then
                   Write_Str ("aliased ");
+               end if;
+
+               --  GNAT extension (AI22-0152-1)
+
+               if Null_Inclusion_Present (Node) then
+                  Write_Str ("null or ");
                end if;
 
                Sprint_Node (Parameter_Type (Node));
@@ -3433,6 +3457,12 @@ package body Sprint is
 
             if Null_Exclusion_Present (Node) then
                Write_Str ("not null ");
+            end if;
+
+            --  GNAT extension (AI22-0152-1)
+
+            if Null_Inclusion_Present (Node) then
+               Write_Str ("null or ");
             end if;
 
             Sprint_Node (Subtype_Indication (Node));

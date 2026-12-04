@@ -5442,6 +5442,19 @@ package body Sem_Ch6 is
    --  Start of processing for Analyze_Subprogram_Specification
 
    begin
+      --  GNAT extension (AI22-0152-1): null inclusion is parsed, but its
+      --  semantics are not implemented yet. Reject it and otherwise ignore
+      --  it. Error_Msg is used rather than Error_Msg_N so that no node gets
+      --  Error_Posted set, which would change the analysis that follows.
+
+      if Nkind (N) = N_Function_Specification
+        and then Null_Inclusion_Present (N)
+      then
+         Error_Msg
+           ("null inclusion is not yet supported",
+            Sloc (Result_Definition (N)));
+      end if;
+
       --  Proceed with analysis. Do not emit a cross-reference entry if the
       --  specification comes from an expression function, because it may be
       --  the completion of a previous declaration. If it is not, the cross-
@@ -13635,6 +13648,16 @@ package body Sem_Ch6 is
       Param_Spec := First (T);
       while Present (Param_Spec) loop
          Formal := Defining_Identifier (Param_Spec);
+
+         --  GNAT extension (AI22-0152-1): null inclusion is not supported
+         --  yet (see Analyze_Subprogram_Specification).
+
+         if Null_Inclusion_Present (Param_Spec) then
+            Error_Msg
+              ("null inclusion is not yet supported",
+               Sloc (Parameter_Type (Param_Spec)));
+         end if;
+
          Set_Formal_Mode (Formal, Param_Spec, Current_Scope);
          Set_Never_Set_In_Source (Formal, True);
          Enter_Name (Formal);

@@ -2064,6 +2064,15 @@ package body Sem_Ch3 is
       Generate_Definition (Id);
       Enter_Name (Id);
 
+      --  GNAT extension (AI22-0152-1): null inclusion is parsed, but its
+      --  semantics are not implemented yet. Reject it and otherwise ignore
+      --  it. Error_Msg is used rather than Error_Msg_N so that no node gets
+      --  Error_Posted set, which would change the analysis that follows.
+
+      if Null_Inclusion_Present (Component_Definition (N)) then
+         Error_Msg ("null inclusion is not yet supported", Sloc (Ind));
+      end if;
+
       if Present (Ind) then
          T := Find_Type_Of_Object
                 (Subtype_Indication (Component_Definition (N)), N);
@@ -4412,6 +4421,15 @@ package body Sem_Ch3 is
    --  Start of processing for Analyze_Object_Declaration
 
    begin
+      --  GNAT extension (AI22-0152-1): null inclusion is not supported yet
+      --  (see Analyze_Component_Declaration).
+
+      if Null_Inclusion_Present (N) then
+         Error_Msg
+           ("null inclusion is not yet supported",
+            Sloc (Object_Definition (N)));
+      end if;
+
       if Constant_Present (N) then
          Mutate_Ekind (Id, E_Constant);
          Set_Is_True_Constant (Id);
@@ -5787,6 +5805,15 @@ package body Sem_Ch3 is
    --  Start of processing for Analyze_Subtype_Declaration
 
    begin
+      --  GNAT extension (AI22-0152-1): null inclusion is not supported yet
+      --  (see Analyze_Component_Declaration).
+
+      if Null_Inclusion_Present (N) then
+         Error_Msg
+           ("null inclusion is not yet supported",
+            Sloc (Subtype_Indication (N)));
+      end if;
+
       Generate_Definition (Id);
       Set_Is_Pure (Id, Is_Pure (Current_Scope));
       Reinit_Size_Align (Id);
@@ -6669,6 +6696,15 @@ package body Sem_Ch3 is
       --  Process subtype indication if one is present
 
       if Present (Component_Typ) then
+
+         --  GNAT extension (AI22-0152-1): null inclusion is not supported
+         --  yet (see Analyze_Component_Declaration).
+
+         if Null_Inclusion_Present (Component_Def) then
+            Error_Msg
+              ("null inclusion is not yet supported", Sloc (Component_Typ));
+         end if;
+
          Element_Type :=
            Process_Subtype
              (Component_Typ,

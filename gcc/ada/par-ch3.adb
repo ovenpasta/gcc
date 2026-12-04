@@ -59,6 +59,15 @@ package body Ch3 is
    function P_Variant                                      return Node_Id;
    function P_Variant_Part                                 return Node_Id;
 
+   function Null_Or_Follows return Boolean;
+   --  GNAT extension (AI22-0152-1): True if the current token is NULL and
+   --  the next token is OR. The scan position is not changed.
+
+   procedure No_Null_Inclusion;
+   --  GNAT extension (AI22-0152-1): Called where a subtype mark or subtype
+   --  indication is expected but a null inclusion is not allowed. If NULL OR
+   --  is present, an error message is posted and it is scanned out.
+
    procedure Check_Restricted_Expression (N : Node_Id);
    --  Check that the expression N meets the Restricted_Expression syntax.
    --  The syntax is as follows:
@@ -417,6 +426,11 @@ package body Ch3 is
          Error_Msg_SC ("ALIASED not allowed in type definition");
          Scan; -- past ALIASED
       end if;
+
+      --  GNAT extension (AI22-0152-1): NULL OR is not allowed in a type
+      --  declaration (NULL RECORD is not affected).
+
+      No_Null_Inclusion;
 
       --  The following processing deals with either a private type declaration
       --  or a full type declaration. In the private type case, we build the
@@ -910,6 +924,9 @@ package body Ch3 is
    --    subtype DEFINING_IDENTIFIER is [NULL_EXCLUSION] SUBTYPE_INDICATION
    --      [ASPECT_SPECIFICATIONS];
 
+   --  As a GNAT extension (AI22-0152-1), NULL_EXCLUSION may be replaced by
+   --  NULL_INCLUSION.
+
    --  The caller has checked that the initial token is SUBTYPE
 
    --  Error recovery: can raise Error_Resync
@@ -932,6 +949,7 @@ package body Ch3 is
 
       Not_Null_Present := P_Null_Exclusion; --  Ada 2005 (AI-231)
       Set_Null_Exclusion_Present (Decl_Node, Not_Null_Present);
+      Set_Null_Inclusion_Present (Decl_Node, P_Null_Inclusion);
 
       Set_Subtype_Indication
         (Decl_Node, P_Subtype_Indication (Not_Null_Present));
@@ -995,9 +1013,63 @@ package body Ch3 is
             Error_Msg ("`NOT NULL` comes after NEW, not before", Not_Loc);
          end if;
 
+         --  GNAT extension (AI22-0152-1): NOT NULL NULL OR is never legal
+
+         if P_Null_Inclusion then
+            Error_Msg ("`NOT NULL` and `NULL OR` cannot both be given",
+                       Not_Loc);
+         end if;
+
          return True;
       end if;
    end P_Null_Exclusion;
+
+   --  NULL_INCLUSION ::= null or
+
+   --  This is a GNAT extension (AI22-0152-1, optional objects). NULL_CONTROL
+   --  ::= NULL_EXCLUSION | NULL_INCLUSION, so the two cannot both be given.
+
+   --  NULL can never start a subtype indication or subtype mark in standard
+   --  Ada, so NULL OR in a position where one is expected cannot be part of
+   --  a legal program. The lookahead below only consumes NULL when OR
+   --  follows; otherwise the scan state is restored and False is returned.
+
+   --  Error recovery: cannot raise Error_Resync
+
+   function P_Null_Inclusion return Boolean is
+      Null_Loc : constant Source_Ptr := Token_Ptr;
+      --  Source position of "null", if present
+
+   begin
+      if not Null_Or_Follows then
+         return False;
+      end if;
+
+      Scan; --  past NULL
+      Scan; --  past OR
+
+      Error_Msg_GNAT_Extension ("null inclusion", Null_Loc);
+
+      if Token = Tok_Not then
+         Error_Msg ("`NULL OR` and `NOT NULL` cannot both be given",
+                    Null_Loc);
+         Scan; --  past NOT
+
+         if Token = Tok_Null then
+            Scan; --  past NULL
+         end if;
+
+      --  An anonymous access type always includes null. False is returned
+      --  in this case, so that the flag is never set together with an
+      --  access definition.
+
+      elsif Token = Tok_Access then
+         Error_Msg_SC ("`NULL OR` not allowed for anonymous access type");
+         return False;
+      end if;
+
+      return True;
+   end P_Null_Inclusion;
 
    function P_Subtype_Indication
      (Not_Null_Present : Boolean := False) return Node_Id
@@ -1005,6 +1077,8 @@ package body Ch3 is
       Type_Node : Node_Id;
 
    begin
+      No_Null_Inclusion;
+
       if Token in Tok_Identifier | Tok_Operator_Symbol then
          Type_Node := P_Subtype_Mark;
          return P_Subtype_Indication (Type_Node, Not_Null_Present);
@@ -1058,6 +1132,39 @@ package body Ch3 is
       end if;
    end P_Subtype_Indication;
 
+   ---------------------
+   -- Null_Or_Follows --
+   ---------------------
+
+   function Null_Or_Follows return Boolean is
+      Scan_State : Saved_Scan_State;
+      Result     : Boolean;
+
+   begin
+      if Token /= Tok_Null then
+         return False;
+      end if;
+
+      Save_Scan_State (Scan_State);
+      Scan; --  past NULL
+      Result := Token = Tok_Or;
+      Restore_Scan_State (Scan_State);
+      return Result;
+   end Null_Or_Follows;
+
+   -----------------------
+   -- No_Null_Inclusion --
+   -----------------------
+
+   procedure No_Null_Inclusion is
+   begin
+      if Null_Or_Follows then
+         Error_Msg_SC ("`NULL OR` not allowed here");
+         Scan; --  past NULL
+         Scan; --  past OR
+      end if;
+   end No_Null_Inclusion;
+
    -------------------------
    -- 3.2.2  Subtype Mark --
    -------------------------
@@ -1090,6 +1197,8 @@ package body Ch3 is
          Error_Msg_SC ("anonymous access type definition not allowed here");
          Scan; -- past ACCESS
       end if;
+
+      No_Null_Inclusion;
 
       if Token = Tok_Array then
          Error_Msg_SC ("anonymous array definition not allowed here");
@@ -1311,6 +1420,7 @@ package body Ch3 is
       Init_Loc         : Source_Ptr;
       Con_Loc          : Source_Ptr;
       Not_Null_Present : Boolean := False;
+      Null_Or_Present  : Boolean := False;
 
       Def_Ids : Defining_Identifiers;
       Ident   : Pos;
@@ -1678,6 +1788,7 @@ package body Ch3 is
                else
                   Not_Null_Present := P_Null_Exclusion; --  Ada 2005 (AI-231)
                   Set_Null_Exclusion_Present (Decl_Node, Not_Null_Present);
+                  Set_Null_Inclusion_Present (Decl_Node, P_Null_Inclusion);
 
                   if Token = Tok_Access then
                      Error_Msg_Ada_2005_Extension
@@ -1734,6 +1845,7 @@ package body Ch3 is
             else
                Not_Null_Present := P_Null_Exclusion; --  Ada 2005 (AI-231)
                Set_Null_Exclusion_Present (Decl_Node, Not_Null_Present);
+               Set_Null_Inclusion_Present (Decl_Node, P_Null_Inclusion);
 
                --  Access definition (AI-406) or subtype indication
 
@@ -1865,14 +1977,21 @@ package body Ch3 is
                Set_Name (Decl_Node, P_Name);
             end if;
 
-         --  Subtype indication case
+         --  Subtype indication case, possibly with a null inclusion (GNAT
+         --  extension, AI22-0152-1).
 
          else
+            Null_Or_Present := P_Null_Inclusion;
             Type_Node := P_Subtype_Mark;
 
             --  Object renaming declaration
 
             if Token_Is_Renames then
+               if Null_Or_Present then
+                  Error_Msg_N
+                    ("`NULL OR` not allowed in object renaming", Type_Node);
+               end if;
+
                No_List;
                Decl_Node :=
                  New_Node (N_Object_Renaming_Declaration, Ident_Sloc);
@@ -1884,6 +2003,7 @@ package body Ch3 is
             else
                Decl_Node := New_Node (N_Object_Declaration, Ident_Sloc);
                Set_Null_Exclusion_Present (Decl_Node, Not_Null_Present);
+               Set_Null_Inclusion_Present (Decl_Node, Null_Or_Present);
                Set_Object_Definition
                  (Decl_Node,
                   P_Subtype_Indication (Type_Node, Not_Null_Present));
@@ -2694,6 +2814,9 @@ package body Ch3 is
    --  COMPONENT_DEFINITION ::=
    --    [aliased] [NULL_EXCLUSION] SUBTYPE_INDICATION | ACCESS_DEFINITION
 
+   --  As a GNAT extension (AI22-0152-1), NULL_EXCLUSION may be replaced by
+   --  NULL_INCLUSION.
+
    --  The caller has checked that the initial token is ARRAY
 
    --  Error recovery: can raise Error_Resync
@@ -2943,6 +3066,7 @@ package body Ch3 is
       end if;
 
       Not_Null_Present := P_Null_Exclusion; --  Ada 2005 (AI-231/AI-254)
+      Set_Null_Inclusion_Present (CompDef_Node, P_Null_Inclusion);
 
       --  Ada 2005 (AI-230): Access Definition case
 
@@ -3742,6 +3866,9 @@ package body Ch3 is
    --  COMPONENT_DEFINITION ::=
    --    [aliased] [NULL_EXCLUSION] SUBTYPE_INDICATION | ACCESS_DEFINITION
 
+   --  As a GNAT extension (AI22-0152-1), NULL_EXCLUSION may be replaced by
+   --  NULL_INCLUSION.
+
    --  Error recovery: cannot raise Error_Resync, if an error occurs,
    --  the scan is positioned past the following semicolon.
 
@@ -3805,6 +3932,7 @@ package body Ch3 is
             end if;
 
             Not_Null_Present := P_Null_Exclusion; -- Ada 2005 (AI-231/AI-254)
+            Set_Null_Inclusion_Present (CompDef_Node, P_Null_Inclusion);
 
             --  Ada 2005 (AI-230): Access Definition case
 

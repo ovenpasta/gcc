@@ -4722,6 +4722,16 @@ package body Sem_Ch12 is
       end if;
 
       if Nkind (Spec) = N_Function_Specification then
+
+         --  GNAT extension (AI22-0152-1): null inclusion is not supported
+         --  yet (see Sem_Ch6.Analyze_Subprogram_Specification).
+
+         if Null_Inclusion_Present (Spec) then
+            Error_Msg
+              ("null inclusion is not yet supported",
+               Sloc (Result_Definition (Spec)));
+         end if;
+
          if Nkind (Result_Definition (Spec)) = N_Access_Definition then
             Result_Type := Access_Definition (Spec, Result_Definition (Spec));
             Set_Etype (Id, Result_Type);

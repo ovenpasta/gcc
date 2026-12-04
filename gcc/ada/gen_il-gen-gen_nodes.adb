@@ -572,6 +572,7 @@ begin -- Gen_IL.Gen.Gen_Nodes
         Sy (Aliased_Present, Flag),
         Sy (Constant_Present, Flag),
         Sy (Null_Exclusion_Present, Flag, Default_False),
+        Sy (Null_Inclusion_Present, Flag, Default_False),
         Sy (Object_Definition, Node_Id),
         Sy (Expression, Node_Id, Default_Empty),
         Sy (Has_Init_Expression, Flag),
@@ -616,6 +617,7 @@ begin -- Gen_IL.Gen.Gen_Nodes
    Cc (N_Subtype_Declaration, N_Declaration,
        (Sy (Defining_Identifier, Node_Id),
         Sy (Null_Exclusion_Present, Flag, Default_False),
+        Sy (Null_Inclusion_Present, Flag, Default_False),
         Sy (Subtype_Indication, Node_Id, Default_Empty),
         Sy (Aspect_Specifications, List_Id, Default_No_List),
         Sm (Exception_Junk, Flag),
@@ -630,6 +632,7 @@ begin -- Gen_IL.Gen.Gen_Nodes
         Sy (Defining_Unit_Name, Node_Id),
         Sy (Parameter_Specifications, List_Id, Default_No_List),
         Sy (Null_Exclusion_Present, Flag, Default_False),
+        Sy (Null_Inclusion_Present, Flag, Default_False),
         Sy (Result_Definition, Node_Id)));
 
    Cc (N_Procedure_Specification, N_Subprogram_Specification,
@@ -1207,6 +1210,7 @@ begin -- Gen_IL.Gen.Gen_Nodes
    Cc (N_Component_Definition, Node_Kind,
        (Sy (Aliased_Present, Flag),
         Sy (Null_Exclusion_Present, Flag, Default_False),
+        Sy (Null_Inclusion_Present, Flag, Default_False),
         Sy (Subtype_Indication, Node_Id, Default_Empty),
         Sy (Access_Definition, Node_Id, Default_Empty)));
 
@@ -1431,6 +1435,7 @@ begin -- Gen_IL.Gen.Gen_Nodes
         Sy (In_Present, Flag),
         Sy (Out_Present, Flag),
         Sy (Null_Exclusion_Present, Flag, Default_False),
+        Sy (Null_Inclusion_Present, Flag, Default_False),
         Sy (Parameter_Type, Node_Id),
         Sy (Expression, Node_Id, Default_Empty),
         Sy (Aspect_Specifications, List_Id, Default_No_List),
