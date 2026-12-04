@@ -3695,6 +3695,11 @@ package body Sem_Res is
       --  the name of the actual in a named association must carry the name
       --  of the actual of the subprogram being called.
 
+      Optional_Risky   : Boolean := False;
+      Optional_Hoisted : Boolean := False;
+      --  GNAT extension (AI22-0152-1): set by Order_Optional_Actuals and
+      --  Order_Optional_Default, see Optional_Objects.
+
       procedure Check_Aliased_Parameter;
       --  Check rules on aliased parameters and related accessibility rules
       --  in (RM 3.10.2 (10.2-10.4)).
@@ -4087,6 +4092,14 @@ package body Sem_Res is
             then
                Set_Is_Controlling_Actual (Actval);
             end if;
+
+            --  GNAT extension (AI22-0152-1): a default actual that may
+            --  release an optional object is evaluated before the call, as
+            --  the explicit ones (see Order_Optional_Actuals).
+
+            if Optional_Risky then
+               Order_Optional_Default (F, Actval, Optional_Hoisted);
+            end if;
          end if;
 
          --  If the default expression raises constraint error, then just
@@ -4225,13 +4238,13 @@ package body Sem_Res is
 
       if Present (First_Actual (N)) then
          Check_Prefixed_Call;
-
-         --  GNAT extension (AI22-0152-1): actuals that may release an
-         --  optional object are evaluated before the actuals that are names
-         --  of parts of its value.
-
-         Order_Optional_Actuals (N, Nam);
       end if;
+
+      --  GNAT extension (AI22-0152-1): actuals that may release an optional
+      --  object are evaluated before the actuals that are names of parts of
+      --  its value.
+
+      Order_Optional_Actuals (N, Nam, Optional_Risky, Optional_Hoisted);
 
       A := First_Actual (N);
       F := First_Formal (Nam);
@@ -5357,7 +5370,7 @@ package body Sem_Res is
       --  GNAT extension (AI22-0152-1): aliasing of actuals through optional
       --  objects.
 
-      Check_Optional_Actuals (N, Nam);
+      Check_Optional_Actuals (N, Nam, Recheck => Optional_Hoisted);
    end Resolve_Actuals;
 
    -----------------------

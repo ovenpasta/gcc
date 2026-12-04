@@ -1102,6 +1102,12 @@ package body Sem_Ch5 is
          --  other package.
 
         and then Nkind (Original_Node (Rhs)) not in N_Op
+
+        --  GNAT extension (AI22-0152-1): nor the assignment of a dependent
+        --  expression of a conditional expression that is the source of an
+        --  assignment to an optional object (X := (if C then X else null)).
+
+        and then not Is_Distributed_Assignment (N)
       then
          if Nkind (Lhs) in N_Has_Entity then
             Error_Msg_NE -- CODEFIX

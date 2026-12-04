@@ -45,6 +45,7 @@ with Nlists;         use Nlists;
 with Namet;          use Namet;
 with Nmake;          use Nmake;
 with Opt;            use Opt;
+with Optional_Objects; use Optional_Objects;
 with Rident;         use Rident;
 with Restrict;       use Restrict;
 with Rtsfind;        use Rtsfind;
@@ -5206,6 +5207,11 @@ package body Sem_Ch12 is
             Restore_Env;
             goto Leave;
          end if;
+
+         --  GNAT extension (AI22-0152-1): library units that copy the
+         --  representation of values of a formal type
+
+         Check_Optional_Instantiation (N, Gen_Unit);
 
          Vis_Prims_List := Check_Hidden_Primitives (Renamings);
 
@@ -18271,6 +18277,20 @@ package body Sem_Ch12 is
 
          procedure Save_References_In_Identifier (N : Node_Id) is
          begin
+            --  GNAT extension (AI22-0152-1): the analysis of the generic copy
+            --  wrapped the identifier, which denotes or yields an optional
+            --  object or a value of its designated type, in the dereference
+            --  of the optional object or in the implicit allocation of a
+            --  copy. Save the references of the wrapped identifier: the
+            --  wrapping is done again in the instance.
+
+            while Present
+                    (Optional_Rewritten_Operand (Get_Associated_Node (N)))
+            loop
+               Set_Associated_Node
+                 (N, Optional_Rewritten_Operand (Get_Associated_Node (N)));
+            end loop;
+
             --  The node did not undergo a transformation
 
             if Nkind (N) = Nkind (Get_Associated_Node (N)) then

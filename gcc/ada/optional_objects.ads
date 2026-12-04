@@ -132,27 +132,50 @@ package Optional_Objects is
    --  rather than a copy), analyze it and return True. Otherwise return
    --  False.
 
-   procedure Check_Optional_Actuals (N : Node_Id; Subp : Entity_Id);
+   procedure Check_Optional_Actuals
+     (N       : Node_Id;
+      Subp    : Entity_Id;
+      Recheck : Boolean);
    --  Called by Sem_Res.Resolve_Actuals after the actuals of call N to Subp
    --  have been resolved. If an actual is a part of the value of an optional
-   --  object (it goes through its dereference):
+   --  object (it goes through its dereference, possibly in a dependent
+   --  expression of a conditional expression or in the expression of a
+   --  declare expression, through qualified expressions and conversions):
 
    --  * Report an error if another actual denotes that optional object or
    --    an object that contains it, and one of the two is passed for an out
    --    or in out formal: the call could release the value while the formal
    --    denoting a part of it exists (Swap (X, X.Left)). Indexes that are
-   --    not static are taken as equal.
+   --    not static are taken as equal. An actual of mode in of an elementary
+   --    type is passed by copy, its value is read before the call: it is not
+   --    taken into account (Set (X, X.Count)).
 
-   --  * If Order_Optional_Actuals has evaluated other actuals before (they
-   --    may release or replace the optional object), check again that the
-   --    optional objects in the name of the actual are not null.
+   --  * If Recheck is True (Order_Optional_Actuals or Order_Optional_Default
+   --    have evaluated other actuals before, which may release or replace
+   --    the optional object), check again that the optional objects in the
+   --    name of the actual are not null.
+
+   procedure Check_Optional_Instantiation (N : Node_Id; Gen_Unit : Entity_Id);
+   --  Called after the analysis of the generic actuals of the instantiation
+   --  N of generic package Gen_Unit. Reject the instantiation of one of the
+   --  library units that copy the representation of values of a formal type
+   --  (whose internal pointer would then have two owners) with a type that
+   --  has an optional part (or of an optional wrapper type): Ada.Direct_IO,
+   --  Ada.Sequential_IO, Ada.Storage_IO, Ada.Task_Attributes (only for a type
+   --  that may fit in an address, which it then stores directly), and the
+   --  GNAT units Ada.Containers.Bounded_Holders, GNAT.Dynamic_Tables and
+   --  GNAT.Table (documented as not supporting controlled types). As for
+   --  the stream and image attributes, the default behavior would expose or
+   --  duplicate the internal pointer.
 
    procedure Check_Optional_Renaming (N : Node_Id);
    --  Called for object renaming declaration N after the resolution of its
    --  name. Reject the renaming of a part of the value of an optional object
-   --  (the value could be released while the renaming exists). Renaming the
-   --  optional object itself, or an optional component of an object that
-   --  is not optional, is allowed.
+   --  (the value could be released while the renaming exists), also when
+   --  the name is a qualified expression or a conversion whose operand is a
+   --  conditional or declare expression of which a dependent expression is
+   --  such a part. Renaming the optional object itself, or an optional
+   --  component of an object that is not optional, is allowed.
 
    procedure Check_Optional_Conformance (Designator : Entity_Id);
    --  Called when no declaration has been found for the body of subprogram
@@ -171,7 +194,8 @@ package Optional_Objects is
 
    --  * Access, Unchecked_Access and Unrestricted_Access of a part of the
    --    value of an optional object (the value may be released while the
-   --    access value exists);
+   --    access value exists), looking through conditional expressions as
+   --    for Check_Optional_Renaming;
 
    --  * Image, Wide_Image, Wide_Wide_Image, Img, Put_Image, Read, Write,
    --    Input and Output of a type that has an optional part (or of an
@@ -262,6 +286,17 @@ package Optional_Objects is
    --  are not null, so that the prefix is not evaluated (or captured by a
    --  check) before a call that may release it.
 
+   function Is_Distributed_Assignment (N : Node_Id) return Boolean;
+   --  True if assignment statement N is one of the assignments of the
+   --  dependent expressions of a conditional expression built by Capture_
+   --  Assignment_Source, which replace an assignment whose source is the
+   --  conditional expression. They are marked as coming from the source, so
+   --  that they are processed as the original assignment (legality checks,
+   --  references and modifications of the target, Capture_Assignment_Source
+   --  itself for a nested conditional expression or a target that goes
+   --  through an optional object), but the warning for an assignment of an
+   --  object to itself does not apply to them (X := (if C then X else null)).
+
    function Is_Optional_Aggregate (N : Node_Id) return Boolean;
    --  True if N is an aggregate of an optional wrapper type built by the
    --  compiler, i.e. (_p => <expression>).
@@ -342,6 +377,15 @@ package Optional_Objects is
    --  Typ is an optional wrapper type and N is of its designated type, or
    --  the reverse. If N is overloaded, one of its interpretations must be.
 
+   function Optional_Rewritten_Operand (N : Node_Id) return Node_Id;
+   --  If N is the result of the rewriting of an expression E during its
+   --  analysis or resolution, as the dereference E._p.all of an optional
+   --  object (see Rewrite_Optional_Prefix and Resolve_Optional_Conversion)
+   --  or as the implicit allocation (_p => new T'(E)), return E, otherwise
+   --  Empty. Used by Sem_Ch12.Save_Global_References: the references in E
+   --  are saved in the generic template, the rewriting being done again in
+   --  each instance.
+
    function Optional_Types_Compatible
      (Typ    : Entity_Id;
       Actual : Entity_Id) return Boolean;
@@ -354,14 +398,33 @@ package Optional_Objects is
    function Optional_Objects_Used return Boolean;
    --  True if a null inclusion has been processed in the current compilation
 
-   procedure Order_Optional_Actuals (N : Node_Id; Subp : Entity_Id);
+   procedure Order_Optional_Actuals
+     (N       : Node_Id;
+      Subp    : Entity_Id;
+      Risky   : out Boolean;
+      Hoisted : out Boolean);
    --  Called by Sem_Res.Resolve_Actuals before the actuals of call N to Subp
-   --  are resolved. If an actual whose formal is out or in out, or passed by
-   --  reference, goes through the dereference of an optional object, and
-   --  another actual of mode in may have side effects (a call, which may
-   --  release or replace the optional object), resolve that other actual and
-   --  evaluate it into a temporary first. The name of the first actual and
-   --  its checks are then evaluated afterwards (see Check_Optional_Actuals).
+   --  are resolved. Risky is set if an actual whose formal is out or in out,
+   --  or passed by reference, goes through the dereference of an optional
+   --  object (a risky actual); the default expression of a formal without
+   --  actual is considered as its actual. In this case, every explicit
+   --  actual of mode in that may have side effects (a call, which may
+   --  release or replace the optional object) is resolved and evaluated
+   --  into a temporary first, and Hoisted is set if there is one. The name
+   --  of the risky actual and its checks are then evaluated afterwards (see
+   --  Check_Optional_Actuals). Defaults actuals are processed when they are
+   --  inserted, see Order_Optional_Default.
+
+   procedure Order_Optional_Default
+     (F       : Entity_Id;
+      Actual  : Node_Id;
+      Hoisted : in out Boolean);
+   --  Called by Sem_Res.Resolve_Actuals after the insertion and resolution of
+   --  Actual, the default actual of formal F, in a call for which Order_
+   --  Optional_Actuals has set Risky. If Actual may have side effects, it is
+   --  evaluated into a temporary (before the call, and before the evaluation
+   --  of the names of the risky actuals, which takes place at the call), and
+   --  Hoisted is set.
 
    procedure Process_Null_Inclusion (Ind : Node_Id; Context : Node_Id);
    --  Process subtype indication Ind, preceded by "null or", in Context (see

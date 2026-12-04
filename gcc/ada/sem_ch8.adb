@@ -8294,7 +8294,19 @@ package body Sem_Ch8 is
       --  that it is defined for the type (it may be a private component used
       --  in the expansion of record equality).
 
-      if Present (Entity (Selector_Name (N))) then
+      --  GNAT extension (AI22-0152-1): this does not apply to the selection
+      --  of a component of the value designated by an optional object, whose
+      --  selector has an entity in an instance (it is a global reference of
+      --  the generic template). Analyze_Selected_Component then applies the
+      --  selection to the designated value (the prefix is not of the record
+      --  type of the selector).
+
+      if Present (Entity (Selector_Name (N)))
+        and then not (Present (Etype (P))
+                       and then Is_Optional_Wrapper (Etype (P))
+                       and then Chars (Selector_Name (N)) /=
+                                  Wrapper_Component_Name)
+      then
          if No (Etype (N)) or else Etype (N) = Any_Type then
             declare
                Sel_Name : constant Node_Id   := Selector_Name (N);
