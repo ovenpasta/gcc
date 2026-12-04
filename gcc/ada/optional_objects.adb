@@ -258,14 +258,23 @@ package body Optional_Objects is
    --  null (see Process_Pin_Region).
 
    procedure Pin_Dereference
-     (D     : Node_Id;
-      Slot  : Entity_Id;
-      Repin : Boolean);
+     (D      : Node_Id;
+      Slot   : Entity_Id;
+      Repin  : Boolean;
+      Shared : Boolean := False);
    --  Rewrite the prefix of dereference D (see Process_Pin_Region) so that it
    --  pins the block it designates, recording it in Slot, a variable of the
    --  access type initialized to null. If Repin is True, D may be evaluated
-   --  more than once, possibly for different blocks: the previous pin of
-   --  the slot is removed before a new one is taken.
+   --  more than once, possibly for different blocks (in a loop of the
+   --  region): the previous pin of the slot is removed before a new one is
+   --  taken. If Shared is True, the slot is shared with other dereferences
+   --  of the same name, which designate the same block (it cannot be
+   --  released or replaced while pinned): a block is pinned only if the
+   --  slot is null; if the slot holds another block, the block of the
+   --  first dereference has been released implicitly (detached, and the
+   --  Program_Error raised then has been handled) or the name designates
+   --  another object, while the reference that the first dereference made
+   --  may still be live: Program_Error is raised, the pin is kept.
 
    function Pins_Enabled return Boolean;
 
@@ -360,10 +369,12 @@ package body Optional_Objects is
    --  (used as a holder of the list), and the first declaration made for
    --  the pins (see Wrap_Pinned_Loop).
 
-   Declaration_Slots : Elist_Id := No_Elist;
+   Declaration_Slots  : Elist_Id := No_Elist;
+   Declaration_Scopes : Elist_Id := No_Elist;
    --  The objects that hold the pins of declarations, to be cleaned up by
    --  the enclosing scope if it is left by an exception (see Process_Pin_
-   --  Region and Declaration_Pin_Cleanups).
+   --  Region and Declaration_Pin_Cleanups), and at the same position, the
+   --  entity of that scope, or Empty if it is the scope of the object
 
    Null_Inclusions_Used : Boolean := False;
    --  Set when a null inclusion is processed in the current compilation (in
@@ -482,8 +493,9 @@ package body Optional_Objects is
       Fin_Id   : Entity_Id;
       Ptr_Decl : Node_Id;
       Ptr_Id   : Entity_Id;
-      Rel_Decl : Node_Id;
-      Rel_Id   : Entity_Id;
+      Rel_Decl  : Node_Id;
+      Rel_Id    : Entity_Id;
+      Saved_Rel : Boolean;
       W_Decl   : Node_Id;
       W_Id     : Entity_Id;
 
@@ -605,24 +617,44 @@ package body Optional_Objects is
       --  Generate:
       --    procedure TNID (V : TNIR);
 
-      Rel_Decl :=
-        Make_Subprogram_Declaration (Loc,
-          Specification =>
-            Make_Procedure_Specification (Loc,
-              Defining_Unit_Name       => Rel_Id,
-              Parameter_Specifications => New_List (
-                Make_Parameter_Specification (Loc,
-                  Defining_Identifier =>
-                    Make_Defining_Identifier (Loc, Name_V),
-                  Parameter_Type      => New_Occurrence_Of (Ptr_Id, Loc)))));
-      Insert_Before (Decl, Rel_Decl);
-      Analyze (Rel_Decl);
+      --  The release procedure of a detached block is needed only by the
+      --  interference check. The support of the type follows the state of
+      --  the check where the wrapper is declared (in the unit of the type,
+      --  before its first null inclusion, which is the declaration of the
+      --  type for a type with a component of its own optional type), and
+      --  not where the type is used: the wrapper has a release procedure
+      --  only if the check is not suppressed there; otherwise its Adjust,
+      --  Finalize and equality take no pin and detach no block (see Make_
+      --  Wrapper_Bodies), and no dereference of its values is pinned, even
+      --  in code where the check is not suppressed (Is_Pinnable_Derefe-
+      --  rence): the interference with such values is not detected. With
+      --  the check suppressed, the wrapper is then the same as without the
+      --  interference check.
+
+      Saved_Rel := Interference_Checks_Suppressed (Empty);
+
+      if not Saved_Rel then
+         Rel_Decl :=
+           Make_Subprogram_Declaration (Loc,
+             Specification =>
+               Make_Procedure_Specification (Loc,
+                 Defining_Unit_Name       => Rel_Id,
+                 Parameter_Specifications => New_List (
+                   Make_Parameter_Specification (Loc,
+                     Defining_Identifier =>
+                       Make_Defining_Identifier (Loc, Name_V),
+                     Parameter_Type      =>
+                       New_Occurrence_Of (Ptr_Id, Loc)))));
+         Insert_Before (Decl, Rel_Decl);
+         Analyze (Rel_Decl);
+
+         Set_Optional_Wrapper_Release (W_Id, Rel_Id);
+         Set_Optional_Wrapper_Release (Ptr_Id, Rel_Id);
+      end if;
 
       Set_Optional_Wrapper_Adjust   (W_Id, Adj_Id);
       Set_Optional_Wrapper_Equality (W_Id, Eq_Id);
       Set_Optional_Wrapper_Finalize (W_Id, Fin_Id);
-      Set_Optional_Wrapper_Release  (W_Id, Rel_Id);
-      Set_Optional_Wrapper_Release  (Ptr_Id, Rel_Id);
 
       if Shared then
          Set_Optional_Wrapper (Typ, W_Id);
@@ -720,6 +752,16 @@ package body Optional_Objects is
       --  objects of access-to-subprogram types of System.Soft_Links.
 
       elsif Is_Safe_Run_Time_Entity (Subp) then
+         return False;
+
+      --  The discriminant-checking functions built by the compiler only
+      --  compare discriminant values (see Exp_Ch3.Build_Discr_Checking_
+      --  Funcs), as do the discriminant-dependent size functions.
+
+      elsif Ekind (Subp) = E_Function
+        and then (Is_Discriminant_Check_Function (Subp)
+                   or else Is_Discrim_SO_Function (Subp))
+      then
          return False;
 
       elsif not Is_Subprogram (Subp) or else No (First_Formal (Subp)) then
@@ -998,7 +1040,32 @@ package body Optional_Objects is
 
       Rhs_Copy := New_Copy_Tree (Rhs);
       Set_Parent (Rhs_Copy, N);
-      Preanalyze_Without_Errors (Rhs_Copy);
+
+      --  An aggregate is resolved with the type of the target (the
+      --  designated type for an optional object), so that its components
+      --  are analyzed, and their calls and dereferences are seen
+
+      if Nkind (Rhs) in N_Aggregate
+                      | N_Delta_Aggregate
+                      | N_Extension_Aggregate
+      then
+         declare
+            Status : constant Boolean := Get_Ignore_Errors;
+         begin
+            Set_Ignore_Errors (True);
+
+            if Is_Optional_Wrapper (Typ) then
+               Preanalyze_And_Resolve
+                 (Rhs_Copy, Optional_Designated_Type (Typ));
+            else
+               Preanalyze_And_Resolve (Rhs_Copy, Typ);
+            end if;
+
+            Set_Ignore_Errors (Status);
+         end;
+      else
+         Preanalyze_Without_Errors (Rhs_Copy);
+      end if;
 
       Close_Region :=
         Pins_Enabled
@@ -1439,7 +1506,11 @@ package body Optional_Objects is
                   & "of a mutable object, with optional parts", A, F);
                Error_Msg_N
                  ("\the call could change the discriminant while the formal "
-                  & "exists", A);
+                  & "exists, overwriting the component (and releasing its "
+                  & "optional parts)", A);
+               Error_Msg_N
+                 ("\declare the object with a discriminant constraint, or "
+                  & "pass a copy of the component", A);
             end if;
 
             Next_Actual (A);
@@ -2327,18 +2398,29 @@ package body Optional_Objects is
    function Declaration_Pin_Cleanups (Scop : Entity_Id) return List_Id is
       Elmt   : Elmt_Id;
       Next_E : Elmt_Id;
+      Next_S : Elmt_Id;
       Result : List_Id := No_List;
+      S_Elmt : Elmt_Id;
+      Target : Entity_Id;
 
    begin
       if No (Declaration_Slots) then
          return No_List;
       end if;
 
-      Elmt := First_Elmt (Declaration_Slots);
+      Elmt   := First_Elmt (Declaration_Slots);
+      S_Elmt := First_Elmt (Declaration_Scopes);
       while Present (Elmt) loop
          Next_E := Next_Elmt (Elmt);
+         Next_S := Next_Elmt (S_Elmt);
 
-         if Scope (Node (Elmt)) = Scop then
+         Target := Node (S_Elmt);
+
+         if No (Target) then
+            Target := Scope (Node (Elmt));
+         end if;
+
+         if Target = Scop then
             if No (Result) then
                Result := New_List;
             end if;
@@ -2347,9 +2429,11 @@ package body Optional_Objects is
               Make_Unpin_Statements
                 (Node (Elmt), Base_Type (Etype (Node (Elmt)))));
             Remove_Elmt (Declaration_Slots, Elmt);
+            Remove_Elmt (Declaration_Scopes, S_Elmt);
          end if;
 
-         Elmt := Next_E;
+         Elmt   := Next_E;
+         S_Elmt := Next_S;
       end loop;
 
       return Result;
@@ -2531,6 +2615,15 @@ package body Optional_Objects is
       --  Build the assignment statement Target := Expr, Target being a
       --  component of a wrapper.
 
+      procedure Defer_Abort;
+      --  Rewrite N, the expanded assignment, as a block where abort is
+      --  deferred (RM 9.8(11): an assignment operation to an object with a
+      --  controlled part is abort-deferred), as for an assignment of a
+      --  controlled type (see Exp_Ch5.Expand_N_Assignment_Statement): the
+      --  deep copy of the source, with the user-defined Adjust procedures of
+      --  its parts, and the finalization of the old value of the target. An
+      --  abort could otherwise leave a partial copy, which would leak.
+
       function Swap (Src : Node_Id; Old_Id : Entity_Id) return List_Id;
       --  Build the statements Lhs._p := Src._p; Src._p := Old_Id; with abort
       --  deferred (RM 9.8(11)), so that an abort never leaves the value
@@ -2548,6 +2641,34 @@ package body Optional_Objects is
              Name       => Target,
              Expression => Expr);
       end Assign;
+
+      -----------------
+      -- Defer_Abort --
+      -----------------
+
+      procedure Defer_Abort is
+         Stmt : Node_Id;
+      begin
+         --  Generate:
+         --    begin
+         --       Abort_Defer;
+         --       <N>
+         --    at end
+         --       Abort_Undefer_Direct;
+         --    end;
+
+         if Abort_Allowed
+           and then not Restriction_Active (No_Exception_Propagation)
+         then
+            Stmt := Relocate_Node (N);
+            Rewrite (N,
+              Build_Abort_Undefer_Block (Loc,
+                Stmts   => New_List (
+                  Build_Runtime_Call (Loc, RE_Abort_Defer),
+                  Stmt),
+                Context => N));
+         end if;
+      end Defer_Abort;
 
       ----------
       -- Swap --
@@ -2620,6 +2741,8 @@ package body Optional_Objects is
                 Name                   =>
                   New_Occurrence_Of (Optional_Wrapper_Finalize (W), Loc),
                 Parameter_Associations => New_List (Relocate_Node (Lhs))));
+
+            Defer_Abort;
          end if;
 
          Analyze (N);
@@ -2714,6 +2837,8 @@ package body Optional_Objects is
                         Attribute_Name => Name_Address)),
                 Then_Statements => New_List (Blk)));
          end if;
+
+         Defer_Abort;
       end if;
 
       Analyze (N);
@@ -5136,10 +5261,14 @@ package body Optional_Objects is
       Rel_Id : constant Entity_Id  := Optional_Wrapper_Release (W);
       Typ    : constant Entity_Id  := Optional_Designated_Type (W);
 
-      Checked : constant Boolean := not Interference_Checks_Suppressed (Empty);
+      Checked : constant Boolean := Present (Rel_Id);
       --  True if the interference check is generated in the bodies: the
       --  release check of Finalize, and the pins of Adjust and of the
       --  equality function when the designated type reaches user code.
+      --  This follows the state of the check where the wrapper has been
+      --  declared, which has decided whether it has a release procedure
+      --  (see Build_Wrapper), not the state where the bodies are built
+      --  (the freeze point of the type).
 
       function Comp_Ref (Nam : Name_Id := Name_V) return Node_Id;
       --  Build a reference to Nam._p, Nam being the name of a formal of the
@@ -5296,14 +5425,33 @@ package body Optional_Objects is
 
          --  Generate:
          --    C : TNIR := null;                         --  Decls
-         --    C := Ref._p;                              --  Pins
-         --    if C /= null then Pin (C.all'Address); end if;
+         --    if Ref._p /= null then                    --  Pins
+         --       Pin (Ref._p.all'Address);
+         --       C := Ref._p;
+         --    end if;
          --    <unpin C>                                 --  Unpins
 
+         --  The slot is set after the pin, so that the cleanup removes only
+         --  the pins that have been taken (Pin may raise Storage_Error).
+
+         --  (Not for a wrapper declared with the check suppressed, whose
+         --  blocks are never detached: see Build_Wrapper.)
+
          elsif Is_Optional_Wrapper (U) then
+            if No (Optional_Wrapper_Release (Optional_Access_Type (U))) then
+               return;
+            end if;
+
             declare
                C     : constant Entity_Id := Make_Temporary (Loc, 'C');
                C_Ptr : constant Entity_Id := Optional_Access_Type (U);
+
+               function Ptr_Ref return Node_Id is
+                 (Make_Selected_Component (Loc,
+                    Prefix        => New_Copy_Tree (Ref),
+                    Selector_Name =>
+                      Make_Identifier (Loc, Wrapper_Component_Name)));
+               --  Ref._p
 
             begin
                Append_To (Decls,
@@ -5313,21 +5461,16 @@ package body Optional_Objects is
                    Expression          => Make_Null (Loc)));
 
                Append_To (Pins,
-                 Make_Assignment_Statement (Loc,
-                   Name       => New_Occurrence_Of (C, Loc),
-                   Expression =>
-                     Make_Selected_Component (Loc,
-                       Prefix        => Ref,
-                       Selector_Name =>
-                         Make_Identifier (Loc, Wrapper_Component_Name))));
-               Append_To (Pins,
                  Make_If_Statement (Loc,
                    Condition       =>
                      Make_Op_Ne (Loc,
-                       Left_Opnd  => New_Occurrence_Of (C, Loc),
+                       Left_Opnd  => Ptr_Ref,
                        Right_Opnd => Make_Null (Loc)),
                    Then_Statements => New_List (
-                     Make_Pin_Call (New_Occurrence_Of (C, Loc)))));
+                     Make_Pin_Call (Ptr_Ref),
+                     Make_Assignment_Statement (Loc,
+                       Name       => New_Occurrence_Of (C, Loc),
+                       Expression => Ptr_Ref))));
 
                Append_List_To (Unpins, Make_Unpin_Statements (C, C_Ptr));
             end;
@@ -5363,14 +5506,23 @@ package body Optional_Objects is
          --  recorded in a local array with the same bounds. Generate:
          --    A : array (Ref'Range (1), ...) of TNIR := (others => null);
          --    for J1 in Ref'Range (1) loop ...
-         --       A (J1, ...) := Ref (J1, ...)._p;
-         --       if A (J1, ...) /= null then Pin (...); end if;
+         --       if Ref (J1, ...)._p /= null then
+         --          Pin (Ref (J1, ...)._p.all'Address);
+         --          A (J1, ...) := Ref (J1, ...)._p;
+         --       end if;
          --    end loop;
          --  and the same loops with <unpin A (J1, ...)>.
 
          elsif Is_Array_Type (U)
            and then Is_Optional_Wrapper (Underlying_Type (Component_Type (U)))
          then
+            if No (Optional_Wrapper_Release
+                     (Optional_Access_Type
+                        (Underlying_Type (Component_Type (U)))))
+            then
+               return;
+            end if;
+
             declare
                A      : constant Entity_Id := Make_Temporary (Loc, 'C');
                C_Ptr  : constant Entity_Id :=
@@ -5464,21 +5616,32 @@ package body Optional_Objects is
                     Make_Identifier (Loc, Idx (Dim)));
                end loop;
 
+               --  As above, the element of A is set after the pin
+
                Pin_S := New_List (
-                 Make_Assignment_Statement (Loc,
-                   Name       => New_Copy_Tree (Elm),
-                   Expression =>
-                     Make_Selected_Component (Loc,
-                       Prefix        => E_Ref,
-                       Selector_Name =>
-                         Make_Identifier (Loc, Wrapper_Component_Name))),
                  Make_If_Statement (Loc,
                    Condition       =>
                      Make_Op_Ne (Loc,
-                       Left_Opnd  => New_Copy_Tree (Elm),
+                       Left_Opnd  =>
+                         Make_Selected_Component (Loc,
+                           Prefix        => New_Copy_Tree (E_Ref),
+                           Selector_Name =>
+                             Make_Identifier (Loc, Wrapper_Component_Name)),
                        Right_Opnd => Make_Null (Loc)),
                    Then_Statements => New_List (
-                     Make_Pin_Call (New_Copy_Tree (Elm)))));
+                     Make_Pin_Call
+                       (Make_Selected_Component (Loc,
+                          Prefix        => New_Copy_Tree (E_Ref),
+                          Selector_Name =>
+                            Make_Identifier (Loc, Wrapper_Component_Name))),
+                     Make_Assignment_Statement (Loc,
+                       Name       => New_Copy_Tree (Elm),
+                       Expression =>
+                         Make_Selected_Component (Loc,
+                           Prefix        => E_Ref,
+                           Selector_Name =>
+                             Make_Identifier
+                               (Loc, Wrapper_Component_Name))))));
 
                --  Generate the unpin statements of an element of A (A is not
                --  an entity name, so they are built here):
@@ -5836,22 +5999,30 @@ package body Optional_Objects is
       --  Generate:
 
       --       if Src /= null then
-      --          Pin (Src.all'Address);
       --          declare
+      --             S  : TNIR := null;
       --             C1 : TNIR1 := null;
       --             ...
       --          begin
-      --             C1 := Src.all.Comp1._p;
-      --             if C1 /= null then Pin (C1.all'Address); end if;
-      --             ...
       --             begin
+      --                Pin (Src.all'Address);
+      --                S := Src;
+      --                if Src.all.Comp1._p /= null then
+      --                   Pin (Src.all.Comp1._p.all'Address);
+      --                   C1 := Src.all.Comp1._p;
+      --                end if;
+      --                ...
       --                V._p := new T'(Src.all);
       --             at end
       --                <unpin C1>; ...
-      --                if Unpin (Src.all'Address) then TNID (Src); end if;
+      --                <unpin S>;
       --             end;
       --          end;
       --       end if;
+
+      --  All the pins are taken in the block whose cleanup removes them, and
+      --  a slot is set after its pin: if Pin raises Storage_Error (the table
+      --  cannot grow), the pins already taken are removed, and no other.
 
       if Checked and then Type_May_Run_User_Code (Typ, Copy_Op) then
          declare
@@ -5897,29 +6068,34 @@ package body Optional_Objects is
                end;
             end if;
 
-            Append_To (Unpins,
-              Make_If_Statement (Loc,
-                Condition       =>
-                  Make_Function_Call (Loc,
-                    Name                   =>
-                      New_Occurrence_Of (RTE (RE_Unpin), Loc),
-                    Parameter_Associations => New_List (
-                      Make_Block_Address (New_Occurrence_Of (Src, Loc)))),
-                Then_Statements => New_List (
-                  Make_Procedure_Call_Statement (Loc,
-                    Name                   => New_Occurrence_Of (Rel_Id, Loc),
-                    Parameter_Associations => New_List (
-                      New_Occurrence_Of (Src, Loc))))));
+            declare
+               S : constant Entity_Id := Make_Temporary (Loc, 'S');
+            begin
+               Prepend_To (Pin_Decls,
+                 Make_Object_Declaration (Loc,
+                   Defining_Identifier => S,
+                   Object_Definition   => New_Occurrence_Of (Ptr, Loc),
+                   Expression          => Make_Null (Loc)));
 
-            Append_To (Pins, Make_Pinned_Block (Adj_Stmts, Unpins));
+               Prepend_To (Pins,
+                 Make_Assignment_Statement (Loc,
+                   Name       => New_Occurrence_Of (S, Loc),
+                   Expression => New_Occurrence_Of (Src, Loc)));
+               Prepend_To (Pins,
+                 Make_Pin_Call (New_Occurrence_Of (Src, Loc)));
+
+               Append_List_To (Unpins, Make_Unpin_Statements (S, Ptr));
+            end;
+
+            Append_List_To (Pins, Adj_Stmts);
 
             Adj_Stmts := New_List (
-              Make_Pin_Call (New_Occurrence_Of (Src, Loc)),
               Make_Block_Statement (Loc,
                 Declarations               => Pin_Decls,
                 Handled_Statement_Sequence =>
                   Make_Handled_Sequence_Of_Statements (Loc,
-                    Statements => Pins)));
+                    Statements => New_List (
+                      Make_Pinned_Block (Pins, Unpins)))));
          end;
       end if;
 
@@ -6054,10 +6230,12 @@ package body Optional_Objects is
         Make_Free_Statement (Loc,
           Expression => Make_Identifier (Loc, Name_V)));
 
-      Append_To (Bodies,
-        Make_Body (Rel_Id,
-          Decls => New_List,
-          Stmts => Rel_Stmts));
+      if Checked then
+         Append_To (Bodies,
+           Make_Body (Rel_Id,
+             Decls => New_List,
+             Stmts => Rel_Stmts));
+      end if;
 
       --  Generate:
       --    function TNIE (L, R : TNI) return Boolean is
@@ -6099,18 +6277,23 @@ package body Optional_Objects is
       --  reference). Generate:
 
       --       declare
-      --          PL : TNIR := L._p;
-      --          PR : TNIR := R._p;
+      --          PL : TNIR := null;
+      --          PR : TNIR := null;
       --       begin
-      --          Pin (PL.all'Address);
-      --          Pin (PR.all'Address);
       --          begin
+      --             Pin (L._p.all'Address);
+      --             PL := L._p;
+      --             Pin (R._p.all'Address);
+      --             PR := R._p;
       --             return L._p.all = R._p.all;
       --          at end
       --             <unpin PR>;
       --             <unpin PL>;
       --          end;
       --       end;
+
+      --  (The pins are taken in the block whose cleanup removes them, and a
+      --  slot is set after its pin, as for Adjust.)
 
       if Checked and then Type_May_Run_User_Code (Typ, Equality_Op) then
          declare
@@ -6122,22 +6305,31 @@ package body Optional_Objects is
             Append_List_To (Cleanup, Make_Unpin_Statements (PR, Ptr));
             Append_List_To (Cleanup, Make_Unpin_Statements (PL, Ptr));
 
+            Prepend_To (Eq_Stmts,
+              Make_Assignment_Statement (Loc,
+                Name       => New_Occurrence_Of (PR, Loc),
+                Expression => Comp_Ref (Name_R)));
+            Prepend_To (Eq_Stmts, Make_Pin_Call (Comp_Ref (Name_R)));
+            Prepend_To (Eq_Stmts,
+              Make_Assignment_Statement (Loc,
+                Name       => New_Occurrence_Of (PL, Loc),
+                Expression => Comp_Ref (Name_L)));
+            Prepend_To (Eq_Stmts, Make_Pin_Call (Comp_Ref (Name_L)));
+
             Eq_Stmts := New_List (
               Make_Block_Statement (Loc,
                 Declarations               => New_List (
                   Make_Object_Declaration (Loc,
                     Defining_Identifier => PL,
                     Object_Definition   => New_Occurrence_Of (Ptr, Loc),
-                    Expression          => Comp_Ref (Name_L)),
+                    Expression          => Make_Null (Loc)),
                   Make_Object_Declaration (Loc,
                     Defining_Identifier => PR,
                     Object_Definition   => New_Occurrence_Of (Ptr, Loc),
-                    Expression          => Comp_Ref (Name_R))),
+                    Expression          => Make_Null (Loc))),
                 Handled_Statement_Sequence =>
                   Make_Handled_Sequence_Of_Statements (Loc,
                     Statements => New_List (
-                      Make_Pin_Call (New_Occurrence_Of (PL, Loc)),
-                      Make_Pin_Call (New_Occurrence_Of (PR, Loc)),
                       Make_Pinned_Block (Eq_Stmts, Cleanup)))));
          end;
       end if;
@@ -6595,9 +6787,10 @@ package body Optional_Objects is
    ---------------------
 
    procedure Pin_Dereference
-     (D     : Node_Id;
-      Slot  : Entity_Id;
-      Repin : Boolean)
+     (D      : Node_Id;
+      Slot   : Entity_Id;
+      Repin  : Boolean;
+      Shared : Boolean := False)
    is
       P   : constant Node_Id    := Prefix (D);
       Loc : constant Source_Ptr := Sloc (D);
@@ -6650,7 +6843,35 @@ package body Optional_Objects is
              Reason    => CE_Access_Check_Failed));
       end if;
 
-      if Repin then
+      --  Generate, for a shared slot:
+      --    if Tmp /= Slot then
+      --       if Slot /= null then
+      --          Raise_In_Use;
+      --       end if;
+      --       Pin (Tmp.all'Address);
+      --       Slot := Tmp;
+      --    end if;
+
+      if Shared then
+         Prepend_To (Pin,
+           Make_If_Statement (Loc,
+             Condition       =>
+               Make_Op_Ne (Loc,
+                 Left_Opnd  => New_Occurrence_Of (Slot, Loc),
+                 Right_Opnd => Make_Null (Loc)),
+             Then_Statements => New_List (
+               Make_Procedure_Call_Statement (Loc,
+                 Name =>
+                   New_Occurrence_Of (RTE (RE_Raise_In_Use), Loc)))));
+         Pin := New_List (
+           Make_If_Statement (Loc,
+             Condition       =>
+               Make_Op_Ne (Loc,
+                 Left_Opnd  => New_Occurrence_Of (Tmp, Loc),
+                 Right_Opnd => New_Occurrence_Of (Slot, Loc)),
+             Then_Statements => Pin));
+
+      elsif Repin then
          Prepend_List_To (Pin, Make_Unpin_Statements (Slot, Ptr));
          Pin := New_List (
            Make_If_Statement (Loc,
@@ -6909,6 +7130,31 @@ package body Optional_Objects is
       --  exists, its bounds or discriminants) may be relied upon by other
       --  dereferences of the region.
 
+      function In_Sequenced_Operand (D : Node_Id) return Boolean;
+      --  True if dereference D reads the pointer of the optional object (its
+      --  prefix is the component of a wrapper, not a pointer captured
+      --  before) and is in an operand L that contains no call that may
+      --  execute user code, and that the language evaluates completely
+      --  before the rest of the construct that contains it, which is then
+      --  evaluated depending on the value of L: the left operand of a
+      --  short-circuit control form (RM 4.5.1(7)), the condition of an if
+      --  expression or the selector of a case expression (RM 4.5.7(20/3,
+      --  21/3)), and the conditions and selectors of the if, case, exit and
+      --  loop statements into which the expander turns such expressions
+      --  (RM 5.3(5), 5.4(11), 5.5(9), 5.7(4)). L is of an elementary type
+      --  (Boolean or discrete). A membership test is not included: with a
+      --  single choice, its operands are evaluated in an arbitrary order.
+
+      --  Elision E5. The references derived from D (the pointer, the
+      --  address of a part) are used only for the evaluation of L, whose
+      --  value is a copy: they die when the value of L is computed, and no
+      --  user code runs while they live (there is no such call in L, and
+      --  the calls of the rest of the construct come after L). Unlike the
+      --  operands of an operator, evaluated in an arbitrary order (where
+      --  the back end may compute an address before a call and read it
+      --  after the call, see Is_Read_By_Value), the rest of the construct
+      --  depends on the value of L, so no read of L can be moved after it.
+
       function In_Null_Check (D : Node_Id) return Boolean;
       --  True if dereference D is in an action of the region that checks
       --  that a value of the access type of an optional wrapper is not null
@@ -6950,6 +7196,56 @@ package body Optional_Objects is
       --  Process one node for Scan
 
       procedure Scan_Nodes is new Traverse_Proc (Visit);
+
+      --------------------------
+      -- In_Sequenced_Operand --
+      --------------------------
+
+      function In_Sequenced_Operand (D : Node_Id) return Boolean is
+         Child : Node_Id := D;
+         Par   : Node_Id;
+
+      begin
+         if Nkind (Prefix (D)) /= N_Selected_Component
+           or else Chars (Selector_Name (Prefix (D))) /=
+                     Wrapper_Component_Name
+         then
+            return False;
+         end if;
+
+         loop
+            Par := Parent (Child);
+
+            if No (Par) then
+               return False;
+
+            elsif (Nkind (Par) in N_And_Then | N_Or_Else
+                    and then Child = Left_Opnd (Par))
+              or else (Nkind (Par) = N_If_Expression
+                        and then Child = First (Expressions (Par)))
+              or else (Nkind (Par) = N_Case_Expression
+                        and then Child = Expression (Par))
+              or else (Nkind (Par) in N_Elsif_Part
+                                    | N_Exit_Statement
+                                    | N_If_Statement
+                                    | N_Iteration_Scheme
+                        and then Child = Condition (Par))
+              or else (Nkind (Par) = N_Case_Statement
+                        and then Child = Expression (Par))
+            then
+               return Present (Etype (Child))
+                 and then Is_Elementary_Type (Etype (Child))
+                 and then not Has_User_Code_Call (Child);
+
+            --  The root of the region (which may be the construct)
+
+            elsif Par = N then
+               return False;
+            end if;
+
+            Child := Par;
+         end loop;
+      end In_Sequenced_Operand;
 
       -------------------
       -- In_Null_Check --
@@ -7151,7 +7447,18 @@ package body Optional_Objects is
              Name       => New_Occurrence_Of (Slot, Loc),
              Expression => New_Occurrence_Of (Tmp, Loc)));
 
-         Prepend_List_To (Stmts, Make_Unpin_Statements (Slot, Ptr));
+         --  As for a shared slot (see Pin_Dereference)
+
+         Prepend_To (Stmts,
+           Make_If_Statement (Loc,
+             Condition       =>
+               Make_Op_Ne (Loc,
+                 Left_Opnd  => New_Occurrence_Of (Slot, Loc),
+                 Right_Opnd => Make_Null (Loc)),
+             Then_Statements => New_List (
+               Make_Procedure_Call_Statement (Loc,
+                 Name =>
+                   New_Occurrence_Of (RTE (RE_Raise_In_Use), Loc)))));
 
          if not Access_Checks_Suppressed (Ptr) then
             Prepend_To (Stmts,
@@ -7202,6 +7509,8 @@ package body Optional_Objects is
          Unpinned : Elist_Id := New_Elmt_List;
          Unpins   : List_Id;
          With_Exc : Boolean;
+         Outer    : Boolean;
+         Encl_Id  : Entity_Id := Empty;
 
       begin
          --  For a declaration in the declarative part of a block or body,
@@ -7210,7 +7519,21 @@ package body Optional_Objects is
          --  are then declared at the start of the declarative part, so that
          --  they are initialized whenever the cleanup runs.
 
+         --  A declaration elsewhere (in a statement list, which the front
+         --  end wraps in a block with the statements that follow it, in a
+         --  package nested in a subprogram, or in the declarative part of a
+         --  package body nested in a subprogram) is in the scope of the
+         --  innermost enclosing block or body, whose cleanup runs when it
+         --  is left by an exception propagated by the declaration (that
+         --  exception is not handled by the handlers of that block or body
+         --  before: it propagates out of the declarative part, or out of
+         --  the wrapping block, or out of the package). The slots are then
+         --  declared at the start of the declarative part of that block or
+         --  body, in its scope. A declaration at library level has no such
+         --  scope (the elaboration of the program fails).
+
          With_Exc := False;
+         Outer    := False;
 
          if Is_Decl and then Is_List_Member (N) then
             Encl := Parent (N);
@@ -7220,11 +7543,39 @@ package body Optional_Objects is
                             | N_Subprogram_Body
                             | N_Task_Body
                 and then List_Containing (N) = Declarations (Encl);
+
+            if not With_Exc then
+               while Present (Encl)
+                 and then Nkind (Encl) not in N_Block_Statement
+                                            | N_Entry_Body
+                                            | N_Subprogram_Body
+                                            | N_Task_Body
+               loop
+                  Encl := Parent (Encl);
+               end loop;
+
+               if Present (Encl) then
+                  if Nkind (Encl) = N_Block_Statement then
+                     if Present (Identifier (Encl))
+                       and then Is_Entity_Name (Identifier (Encl))
+                     then
+                        Encl_Id := Entity (Identifier (Encl));
+                     end if;
+                  else
+                     Encl_Id := Unique_Defining_Entity (Encl);
+                  end if;
+
+                  Outer := Present (Encl_Id);
+               end if;
+            end if;
          end if;
 
          --  Declare the slots. The dereferences of a same name share a slot:
          --  the block pinned by the first one cannot be released or replaced
-         --  in the region, so the name designates it in the others too.
+         --  in the region, so the name designates it in the others too (see
+         --  Pin_Dereference for the case where it is released implicitly).
+         --  Not the dereferences in a loop of the region, which may be
+         --  evaluated again for another block: each has its own slot.
 
          Elmt := First_Elmt (L);
          while Present (Elmt) loop
@@ -7233,8 +7584,10 @@ package body Optional_Objects is
                Prev_S : Elmt_Id := First_Elmt (Slots);
             begin
                while Prev_D /= Elmt loop
-                  exit when Same_Name
-                              (Prefix (Node (Prev_D)), Prefix (Node (Elmt)));
+                  exit when not In_Loop (Node (Elmt))
+                    and then not In_Loop (Node (Prev_D))
+                    and then Same_Name
+                               (Prefix (Node (Prev_D)), Prefix (Node (Elmt)));
                   Next_Elmt (Prev_D);
                   Next_Elmt (Prev_S);
                end loop;
@@ -7267,6 +7620,16 @@ package body Optional_Objects is
             if With_Exc then
                Insert_Before (First (List_Containing (N)), Slot_Dcl);
                Append_New_Elmt (Slot, Declaration_Slots);
+               Append_New_Elmt (Empty, Declaration_Scopes);
+
+            elsif Outer then
+               if No (Declarations (Encl)) then
+                  Set_Declarations (Encl, New_List);
+               end if;
+
+               Prepend_To (Declarations (Encl), Slot_Dcl);
+               Append_New_Elmt (Slot, Declaration_Slots);
+               Append_New_Elmt (Encl_Id, Declaration_Scopes);
 
             elsif Is_Empty_List
                     (Scope_Stack.Table (Scop).Actions_To_Be_Wrapped (Before))
@@ -7316,13 +7679,12 @@ package body Optional_Objects is
                   Prepend_Elmt (Node (Slot_Elmt), H_Slots);
                else
                   Pin_Dereference
-                    (D     => Node (Elmt),
-                     Slot  => Node (Slot_Elmt),
-                     Repin =>
-                       In_Loop (Node (Elmt))
-                         or else (Present (Shared)
-                                   and then Contains
-                                              (Shared, Node (Slot_Elmt))));
+                    (D      => Node (Elmt),
+                     Slot   => Node (Slot_Elmt),
+                     Repin  => In_Loop (Node (Elmt)),
+                     Shared =>
+                       Present (Shared)
+                         and then Contains (Shared, Node (Slot_Elmt)));
                end if;
 
                if not Contains (Unpinned, Node (Slot_Elmt)) then
@@ -7343,10 +7705,12 @@ package body Optional_Objects is
             --  have evaluated:
 
             --    Tmp : constant TNIR := Ptr;
-            --    [constraint_error when Tmp = null]
-            --    <unpin Slot if it holds another block>
-            --    Pin (Tmp.all'Address);
-            --    Slot := Tmp;
+            --    if Tmp /= Slot then
+            --       [constraint_error when Tmp = null]
+            --       <Program_Error if Slot holds another block>
+            --       Pin (Tmp.all'Address);
+            --       Slot := Tmp;
+            --    end if;
 
             --  so they are evaluated once, and the construct and its copy
             --  read Tmp. This happens for the name of an actual (evaluated
@@ -7590,6 +7954,7 @@ package body Optional_Objects is
                             or else In_Copy_In (D)))
               or else In_Null_Check (D)
               or else Is_Fresh_Root (D)
+              or else In_Sequenced_Operand (D)
             then
                Remove_Elmt (Derefs, Elmt);
 
