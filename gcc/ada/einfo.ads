@@ -3136,6 +3136,28 @@ package Einfo is
 --       out parameter, or if there is some other IN OUT parameter then this
 --       flag is not set in any of them. Used in generation of warnings.
 
+--    Is_Optional_Wrapper [base type only]
+--       Defined in all type entities. GNAT extension (AI22-0152-1, optional
+--       objects). Set for the internal record type generated to represent
+--       a null inclusion "null or T" (see package Optional_Objects). This
+--       wrapper has a single component _p of the access type described under
+--       Is_Optional_Wrapper_Access, which owns the designated T value, or is
+--       null. The wrapper is a controlled type with relaxed finalization (the
+--       flags Is_Controlled_Active and Has_Relaxed_Finalization are set) and
+--       its Adjust (deep copy) and Finalize (release) procedures are given by
+--       the fields Optional_Wrapper_Adjust and Optional_Wrapper_Finalize; they
+--       are not primitive operations found by name. The designated type is
+--       given by Optional_Objects.Optional_Designated_Type.
+
+--    Is_Optional_Wrapper_Access
+--       Defined in all type entities. GNAT extension (AI22-0152-1). Set for
+--       the internal access type of the component of an optional wrapper (see
+--       Is_Optional_Wrapper). The objects it designates are allocated and
+--       released only by the Adjust and Finalize procedures of the wrapper,
+--       so the access type never has a finalization collection: the function
+--       Sem_Util.No_Heap_Finalization returns True for it, as if pragma
+--       No_Heap_Finalization applied, whatever its accessibility level.
+
 --    Is_Ordinary_Fixed_Point_Type (synthesized)
 --       Applies to all entities, true for ordinary fixed point types and
 --       subtypes.
@@ -3981,6 +4003,28 @@ package Einfo is
 --       binder ensure a consistent view of any given type or object. If pragma
 --       Optimize_Alignment (Off) mode applies to the type/object, then neither
 --       of the flags Optimize_Alignment_Space/Optimize_Alignment_Time is set.
+
+--    Optional_Wrapper
+--       Defined in all type entities. GNAT extension (AI22-0152-1). Set for a
+--       record or array type T (its first subtype), or for the incomplete view
+--       of such a type, that has been used in a null inclusion "null or T":
+--       denotes the optional wrapper type generated for T (see flag
+--       Is_Optional_Wrapper), which is reused by the null inclusions that
+--       follow when its scope is still active. When an incomplete view is
+--       completed, the field is copied to the full view.
+
+--    Optional_Wrapper_Adjust [base type only]
+--       Defined in all type entities. Set for an optional wrapper type (see
+--       flag Is_Optional_Wrapper): denotes its Adjust procedure, which
+--       replaces the designated value by a newly allocated copy (deep copy).
+--       Returned by Exp_Util.Find_Controlled_Prim_Op for Name_Adjust.
+
+--    Optional_Wrapper_Finalize [base type only]
+--       Defined in all type entities. Set for an optional wrapper type (see
+--       flag Is_Optional_Wrapper): denotes its Finalize procedure, which
+--       finalizes and deallocates the designated value, if any, and sets the
+--       component to null. Returned by Exp_Util.Find_Controlled_Prim_Op for
+--       Name_Finalize.
 
 --    Original_Access_Type
 --       Defined in E_Access_Subprogram_Type entities. Set only if the access
@@ -5158,6 +5202,8 @@ package Einfo is
    --    Is_Generic_Actual_Type
    --    Is_Independent
    --    Is_Non_Static_Subtype
+   --    Is_Optional_Wrapper                  (base type only)
+   --    Is_Optional_Wrapper_Access
    --    Is_Packed                            (base type only)
    --    Is_Private_Composite
    --    Is_RACW_Stub_Type
@@ -5172,6 +5218,9 @@ package Einfo is
    --    Needs_Construction
    --    Optimize_Alignment_Space
    --    Optimize_Alignment_Time
+   --    Optional_Wrapper
+   --    Optional_Wrapper_Adjust              (base type only)
+   --    Optional_Wrapper_Finalize            (base type only)
    --    Partial_View_Has_Unknown_Discr
    --    Size_Depends_On_Discriminant
    --    Size_Known_At_Compile_Time
