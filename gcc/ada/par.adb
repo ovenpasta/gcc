@@ -783,7 +783,8 @@ function Par (Configuration_Pragmas : Boolean) return List_Id is
       function P_Null_Inclusion return Boolean;
       --  GNAT extension (AI22-0152-1, optional objects): Parse the
       --  null-including part "null or". A True result indicates that it was
-      --  present (and is not followed by ACCESS, which is diagnosed here).
+      --  present (and is not followed by ACCESS or ARRAY, which are diagnosed
+      --  here).
       --  NULL is scanned out only if it is followed by OR, so other uses of
       --  NULL are left to the caller.
 

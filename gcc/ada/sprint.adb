@@ -1041,6 +1041,13 @@ package body Sprint is
             Write_Str_With_Col_Check ("function");
             Write_Param_Specs (Node);
             Write_Str_With_Col_Check (" return ");
+
+            --  GNAT extension (AI22-0152-1)
+
+            if Null_Inclusion_In_Return_Present (Node) then
+               Write_Str ("null or ");
+            end if;
+
             Sprint_Node (Result_Definition (Node));
 
          when N_Access_Procedure_Definition =>

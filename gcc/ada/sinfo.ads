@@ -2107,6 +2107,13 @@ package Sinfo is
    --    indication carries a null-exclusion indicator, which is distinct from
    --    the null-exclusion indicator that may precede the access keyword.
 
+   --  Null_Inclusion_In_Return_Present
+   --    GNAT extension (AI22-0152-1), see Null_Inclusion_Present. Present in
+   --    N_Access_Function_Definition. Set if the result subtype mark is
+   --    preceded by "null or" (the counterpart of the separate flag
+   --    Null_Exclusion_In_Return_Present). Never set if the result is an
+   --    access definition.
+
    --  Null_Inclusion_Present
    --    GNAT extension (AI22-0152-1, optional objects), allowed only if all
    --    extensions are enabled (-gnatX0). Present in N_Component_Definition,
@@ -2115,7 +2122,8 @@ package Sinfo is
    --    subtype indication or subtype mark is preceded by the null-inclusion
    --    part "null or", the counterpart of the null exclusion "not null"
    --    recorded by Null_Exclusion_Present; at most one of the two flags is
-   --    set. Never set if the node has an access definition instead.
+   --    set. Never set if the node has an access definition or an array
+   --    type definition instead.
 
    --  Original_Pragma
    --    When aspects with assertion level associations are transformed in to
@@ -3732,6 +3740,7 @@ package Sinfo is
       --  Sloc points to ACCESS
       --  Null_Exclusion_Present
       --  Null_Exclusion_In_Return_Present
+      --  Null_Inclusion_In_Return_Present
       --  Protected_Present
       --  Parameter_Specifications (set to No_List if no formal part)
       --  Result_Definition result subtype (subtype mark or access def)

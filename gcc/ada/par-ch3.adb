@@ -1034,6 +1034,10 @@ package body Ch3 is
    --  a legal program. The lookahead below only consumes NULL when OR
    --  follows; otherwise the scan state is restored and False is returned.
 
+   --  The errors below are all posted on NULL, so that the messages that
+   --  the caller may give for the same construct come later on the same
+   --  line and are suppressed as redundant (unless -gnatf is given).
+
    --  Error recovery: cannot raise Error_Resync
 
    function P_Null_Inclusion return Boolean is
@@ -1050,21 +1054,33 @@ package body Ch3 is
 
       Error_Msg_GNAT_Extension ("null inclusion", Null_Loc);
 
+      --  NULL OR NOT [NULL]: diagnose and skip
+
       if Token = Tok_Not then
-         Error_Msg ("`NULL OR` and `NOT NULL` cannot both be given",
-                    Null_Loc);
          Scan; --  past NOT
 
          if Token = Tok_Null then
+            Error_Msg ("`NULL OR` and `NOT NULL` cannot both be given",
+                       Null_Loc);
             Scan; --  past NULL
+         else
+            Error_Msg ("`NOT` not allowed after `NULL OR`", Null_Loc);
          end if;
+      end if;
 
-      --  An anonymous access type always includes null. False is returned
-      --  in this case, so that the flag is never set together with an
-      --  access definition.
+      --  An anonymous access type always includes null, and an anonymous
+      --  array type is not a subtype indication. False is returned in these
+      --  cases, so that the flag is never set together with an access
+      --  definition or an array type definition.
 
-      elsif Token = Tok_Access then
-         Error_Msg_SC ("`NULL OR` not allowed for anonymous access type");
+      if Token = Tok_Access then
+         Error_Msg
+           ("`NULL OR` not allowed for anonymous access type", Null_Loc);
+         return False;
+
+      elsif Token = Tok_Array then
+         Error_Msg
+           ("`NULL OR` not allowed for anonymous array type", Null_Loc);
          return False;
       end if;
 
@@ -4478,6 +4494,8 @@ package body Ch3 is
          TF_Return;
 
          Result_Not_Null := P_Null_Exclusion;     --  Ada 2005 (AI-231)
+         Set_Null_Inclusion_In_Return_Present      --  GNAT extension
+           (Type_Def_Node, P_Null_Inclusion);
 
          --  Ada 2005 (AI-318-02)
 

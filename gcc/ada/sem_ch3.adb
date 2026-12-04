@@ -1151,6 +1151,15 @@ package body Sem_Ch3 is
             end;
 
          else
+            --  GNAT extension (AI22-0152-1): null inclusion is not supported
+            --  yet (see Analyze_Component_Declaration).
+
+            if Null_Inclusion_In_Return_Present (T_Def) then
+               Error_Msg
+                 ("null inclusion is not yet supported",
+                  Sloc (Result_Definition (T_Def)));
+            end if;
+
             Analyze (Result_Definition (T_Def));
 
             declare

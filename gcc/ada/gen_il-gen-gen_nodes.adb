@@ -650,6 +650,7 @@ begin -- Gen_IL.Gen.Gen_Nodes
         Sy (Protected_Present, Flag),
         Sy (Parameter_Specifications, List_Id, Default_No_List),
         Sy (Null_Exclusion_In_Return_Present, Flag),
+        Sy (Null_Inclusion_In_Return_Present, Flag, Default_False),
         Sy (Result_Definition, Node_Id)));
 
    Cc (N_Access_Procedure_Definition, N_Access_To_Subprogram_Definition,

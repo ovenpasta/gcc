@@ -330,6 +330,7 @@ package Gen_IL.Fields is
       Null_Exclusion_Present,
       Null_Exclusion_In_Return_Present,
       Null_Inclusion_Present,
+      Null_Inclusion_In_Return_Present,
       Null_Present,
       Null_Record_Present,
       Null_Statement,
