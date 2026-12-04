@@ -1,0 +1,92 @@
+------------------------------------------------------------------------------
+--                                                                          --
+--                         GNAT RUN-TIME COMPONENTS                         --
+--                                                                          --
+--                  S Y S T E M . O P T I O N A L _ P I N S                 --
+--                                                                          --
+--                                 S p e c                                  --
+--                                                                          --
+--             Copyright (C) 2026, Free Software Foundation, Inc.           --
+--                                                                          --
+-- GNAT is free software;  you can  redistribute it  and/or modify it under --
+-- terms of the  GNU General Public License as published  by the Free Soft- --
+-- ware  Foundation;  either version 3,  or (at your option) any later ver- --
+-- sion.  GNAT is distributed in the hope that it will be useful, but WITH- --
+-- OUT ANY WARRANTY;  without even the  implied warranty of MERCHANTABILITY --
+-- or FITNESS FOR A PARTICULAR PURPOSE.                                     --
+--                                                                          --
+-- As a special exception under Section 7 of GPL version 3, you are granted --
+-- additional permissions described in the GCC Runtime Library Exception,   --
+-- version 3.1, as published by the Free Software Foundation.               --
+--                                                                          --
+-- You should have received a copy of the GNU General Public License and    --
+-- a copy of the GCC Runtime Library Exception along with this program;     --
+-- see the files COPYING3 and COPYING.RUNTIME respectively.  If not, see    --
+-- <http://www.gnu.org/licenses/>.                                          --
+--                                                                          --
+-- GNAT was originally developed  by the GNAT team at  New York University. --
+-- Extensive contributions were provided by Ada Core Technologies Inc.      --
+--                                                                          --
+------------------------------------------------------------------------------
+
+--  Interference check of optional objects (GNAT extension, AI22-0152-1).
+
+--  The value of an optional object is held in a heap block that the object
+--  owns. While a reference into a block is live (a by-reference actual, a
+--  loop over a part of the value, the address of a part held by an
+--  expression while a call runs), the compiled code "pins" the block, and
+--  unpins it when the reference dies (normally, by exception or by abort).
+--  Releasing or replacing a pinned block raises Program_Error.
+
+--  The pins are kept in a table per task (thread-local storage), keyed by
+--  the address of the block: the representation of optional objects does
+--  not depend on the check, and units compiled with and without the check
+--  can be mixed. Pins of one task are not seen by the other tasks.
+
+--  The table is an open-addressing hash table with linear probing. It is
+--  held in thread-local storage while it has at most 12 entries (no heap
+--  allocation), and on the heap beyond (doubling when three quarters full,
+--  returned when the last pin is removed). Pin, Unpin and the lookups are
+--  O(1) expected.
+
+--  None of the operations is an abort completion point: with the GCC
+--  zero-cost exception mechanism, an abort is only delivered at polling
+--  points, so the table is never left in an inconsistent state.
+
+package System.Optional_Pins is
+   pragma Preelaborate;
+
+   Pin_Count : Natural := 0;
+   pragma Thread_Local_Storage (Pin_Count);
+   --  Number of pins held by the current task. The compiled code reads it
+   --  before calling Check_Release or Detach: when it is 0 (no pin at all),
+   --  a release needs no other check.
+
+   procedure Pin (Block : Address);
+   --  Add a pin on the block at address Block. Nothing is done if Block is
+   --  Null_Address.
+
+   function Unpin (Block : Address) return Boolean;
+   --  Remove a pin of the block at address Block (added by Pin). Return True
+   --  if the block has been detached (see Detach) and this was its last pin:
+   --  the caller must then finalize and free it. Nothing is done and False is
+   --  returned if Block is Null_Address.
+
+   procedure Check_Release (Block : Address);
+   --  Raise Program_Error ("optional object is in use") if the block at
+   --  address Block is pinned by the current task. Called before an explicit
+   --  release or replacement of the value of an optional object, before
+   --  anything is changed.
+
+   function Detach (Block : Address) return Boolean;
+   --  Called for an implicit release of the block at address Block (the
+   --  finalization of its owner). If the block is pinned by the current task,
+   --  mark it as detached and return True: the caller sets its owner to null
+   --  and raises Program_Error (see Raise_In_Use), and the block is finalized
+   --  and freed when its last pin is removed. Otherwise return False.
+
+   procedure Raise_In_Use;
+   pragma No_Return (Raise_In_Use);
+   --  Raise Program_Error with the message "optional object is in use"
+
+end System.Optional_Pins;

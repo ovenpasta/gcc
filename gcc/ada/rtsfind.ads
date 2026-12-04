@@ -298,6 +298,7 @@ package Rtsfind is
       System_Mantissa,
       System_Memory,
       System_Multiprocessors,
+      System_Optional_Pins,
       System_Pack_03,
       System_Pack_05,
       System_Pack_06,
@@ -1029,6 +1030,13 @@ package Rtsfind is
      RE_Free,                            -- System.Memory
 
      RE_CPU_Range,                       -- System.Multiprocessors
+
+     RE_Check_Release,                   -- System.Optional_Pins
+     RE_Detach,                          -- System.Optional_Pins
+     RE_Pin,                             -- System.Optional_Pins
+     RE_Pin_Count,                       -- System.Optional_Pins
+     RE_Raise_In_Use,                    -- System.Optional_Pins
+     RE_Unpin,                           -- System.Optional_Pins
 
      RE_Bits_03,                         -- System.Pack_03
      RE_Get_03,                          -- System.Pack_03
@@ -2697,6 +2705,13 @@ package Rtsfind is
      RE_Free                             => System_Memory,
 
      RE_CPU_Range                        => System_Multiprocessors,
+
+     RE_Check_Release                    => System_Optional_Pins,
+     RE_Detach                           => System_Optional_Pins,
+     RE_Pin                              => System_Optional_Pins,
+     RE_Pin_Count                        => System_Optional_Pins,
+     RE_Raise_In_Use                     => System_Optional_Pins,
+     RE_Unpin                            => System_Optional_Pins,
 
      RE_Bits_03                          => System_Pack_03,
      RE_Get_03                           => System_Pack_03,

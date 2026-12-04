@@ -660,6 +660,7 @@ GNATRTL_NONTASKING_OBJS= \
   s-memcop$(objext) \
   s-memory$(objext) \
   s-multip$(objext) \
+  s-optpin$(objext) \
   s-os_lib$(objext) \
   s-oscons$(objext) \
   s-oslock$(objext) \
