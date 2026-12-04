@@ -54,6 +54,7 @@ with Namet;          use Namet;
 with Nlists;         use Nlists;
 with Nmake;          use Nmake;
 with Opt;            use Opt;
+with Optional_Objects; use Optional_Objects;
 with Restrict;       use Restrict;
 with Rident;         use Rident;
 with Rtsfind;        use Rtsfind;
@@ -2177,6 +2178,20 @@ package body Exp_Ch6 is
                       Selector_Name => New_Copy (Selector_Name (Obj)));
                   Reset_Analyzed_Flags (Lhs);
 
+               --  GNAT extension (AI22-0152-1): the actual is a part of the
+               --  value of an optional object, which the call may have
+               --  released or replaced: evaluate its name again, with its
+               --  checks, instead of using the renaming made before the call.
+
+               elsif Is_Object (Var)
+                 and then Present (Renamed_Object (Var))
+                 and then Nkind (Renamed_Object (Var)) in N_Subexpr
+                 and then Has_Optional_Dereference (Renamed_Object (Var))
+               then
+                  Lhs := New_Copy_Tree (Renamed_Object (Var));
+                  Append_List_To (Post_Call,
+                    Make_Optional_Null_Checks (Lhs));
+
                else
                   Lhs := New_Occurrence_Of (Var, Loc);
                end if;
@@ -2863,6 +2878,16 @@ package body Exp_Ch6 is
             --  considerations.
 
             elsif Requires_Atomic_Or_Volatile_Copy then
+               Add_Call_By_Copy_Code;
+
+            --  GNAT extension (AI22-0152-1): an elementary actual that is a
+            --  part of the value of an optional object is copied back after
+            --  the call with a new evaluation of its name (the call may have
+            --  released or replaced the optional object), see above.
+
+            elsif Is_Elementary_Type (E_Formal)
+              and then Has_Optional_Dereference (Actual)
+            then
                Add_Call_By_Copy_Code;
 
             --  Add call-by-copy code for the case of scalar out parameters

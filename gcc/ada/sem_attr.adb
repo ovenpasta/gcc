@@ -3445,6 +3445,13 @@ package body Sem_Attr is
          P := Original_Node (P_Old);
       end if;
 
+      --  GNAT extension (AI22-0152-1): attributes that are not supported for
+      --  optional objects.
+
+      if not Check_Optional_Attribute (N, P_Type) then
+         raise Bad_Attribute;
+      end if;
+
       --  Remaining processing depends on attribute
 
       case Attr_Id is

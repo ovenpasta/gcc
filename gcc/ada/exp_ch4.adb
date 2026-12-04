@@ -5457,6 +5457,29 @@ package body Exp_Ch4 is
             Stmts    : List_Id;
 
          begin
+            --  GNAT extension (AI22-0152-1): an aggregate of an optional
+            --  wrapper type, (_p => null) or (_p => new T'(V)), has been
+            --  expanded in the context of the case expression. A new one is
+            --  built so that the object it initializes below (a temporary,
+            --  a return object or a declared object) is built in place,
+            --  without adjustment (deep copy).
+
+            if Is_Optional_Wrapper (Typ)
+              and then Is_Optional_Aggregate (Alt_Expr)
+            then
+               Alt_Expr :=
+                 Make_Aggregate (Alt_Loc,
+                   Component_Associations => New_List (
+                     Make_Component_Association (Alt_Loc,
+                       Choices    => New_List (
+                         Make_Identifier (Alt_Loc, Wrapper_Component_Name)),
+                       Expression =>
+                         New_Copy_Tree
+                           (Expression
+                             (First (Component_Associations (Alt_Expr)))))));
+               Set_Parent (Alt_Expr, Alt);
+            end if;
+
             --  Generate:
             --    lhs := AX;
 
@@ -5515,6 +5538,23 @@ package body Exp_Ch4 is
 
                   if Nkind (Alt_Expr) in N_Raise_Constraint_Error then
                      Set_Etype (Alt_Expr, Target_Typ);
+
+                  --  GNAT extension (AI22-0152-1): an aggregate of an optional
+                  --  wrapper type (null or a newly allocated value, see above)
+                  --  is built in a temporary, which is finalized.
+
+                  elsif Is_Optional_Wrapper (Typ)
+                    and then Is_Optional_Aggregate (Alt_Expr)
+                  then
+                     Obj := Make_Temporary (Loc, 'C', Alt_Expr);
+
+                     Insert_Conditional_Object_Declaration
+                       (Obj, Typ, Alt_Expr, Const => True);
+
+                     Alt_Expr :=
+                       Make_Attribute_Reference (Alt_Loc,
+                         Prefix         => New_Occurrence_Of (Obj, Alt_Loc),
+                         Attribute_Name => Name_Unrestricted_Access);
                   else
                      Alt_Expr :=
                        Make_Attribute_Reference (Alt_Loc,

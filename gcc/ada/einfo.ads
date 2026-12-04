@@ -1869,6 +1869,16 @@ package Einfo is
 --       clause has been processed for the type. Used to prevent multiple
 --       Object_Size clauses for a given entity.
 
+--    Has_Optional_Component [base type only]
+--       Defined in all type entities. GNAT extension (AI22-0152-1, optional
+--       objects). Set for a record or array type that has a subcomponent of
+--       an optional wrapper type (see Is_Optional_Wrapper), i.e. that owns
+--       storage through a null inclusion "null or T". Propagated like the
+--       flag Has_Controlled_Component (which is also set for such types).
+--       Used by the expansion of assignments of such types, whose source
+--       may lie in storage owned by the target (N := N.Next, see Optional_
+--       Objects.Expand_Owned_Source_Assignment).
+
 --    Has_Out_Or_In_Out_Parameter
 --       Present in subprograms, generic subprograms, entries, and entry
 --       families. Set if they have at least one OUT or IN OUT parameter
@@ -5181,6 +5191,7 @@ package Einfo is
    --    Has_Inherited_Invariants             (base type only)
    --    Has_Non_Standard_Rep                 (base type only)
    --    Has_Object_Size_Clause
+   --    Has_Optional_Component               (base type only)
    --    Has_Own_DIC                          (base type only)
    --    Has_Own_Invariants                   (base type only)
    --    Has_Pragma_Preelab_Init

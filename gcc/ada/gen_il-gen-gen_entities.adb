@@ -482,6 +482,7 @@ begin -- Gen_IL.Gen.Gen_Entities
         Sm (Has_Inherited_DIC, Flag, Base_Type_Only),
         Sm (Has_Inherited_Invariants, Flag, Base_Type_Only),
         Sm (Has_Object_Size_Clause, Flag),
+        Sm (Has_Optional_Component, Flag, Base_Type_Only),
         Sm (Has_Own_DIC, Flag, Base_Type_Only),
         Sm (Has_Own_Invariants, Flag, Base_Type_Only),
         Sm (Has_Pragma_Unreferenced_Objects, Flag),

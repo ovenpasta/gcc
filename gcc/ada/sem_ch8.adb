@@ -44,6 +44,7 @@ with Namet.Sp;       use Namet.Sp;
 with Nlists;         use Nlists;
 with Nmake;          use Nmake;
 with Opt;            use Opt;
+with Optional_Objects; use Optional_Objects;
 with Output;         use Output;
 with Restrict;       use Restrict;
 with Rident;         use Rident;
@@ -1585,6 +1586,11 @@ package body Sem_Ch8 is
       then
          Set_Treat_As_Volatile (Id, True);
       end if;
+
+      --  GNAT extension (AI22-0152-1): a part of the value of an optional
+      --  object cannot be renamed.
+
+      Check_Optional_Renaming (N);
 
       --  Now make the link to the renamed object
 

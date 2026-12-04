@@ -605,6 +605,7 @@ package Gen_IL.Fields is
       Has_Nested_Subprogram,
       Has_Non_Standard_Rep,
       Has_Object_Size_Clause,
+      Has_Optional_Component,
       Has_Out_Or_In_Out_Parameter,
       Has_Own_DIC,
       Has_Own_Invariants,

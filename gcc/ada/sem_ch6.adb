@@ -5591,6 +5591,11 @@ package body Sem_Ch6 is
 
          if Nkind (Designator) = N_Defining_Operator_Symbol then
             Valid_Operator_Definition (Designator);
+
+            --  GNAT extension (AI22-0152-1): user-defined equality on
+            --  optional objects is not supported yet.
+
+            Check_Optional_Equality (Designator);
          end if;
 
          May_Need_Actuals (Designator);

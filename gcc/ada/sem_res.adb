@@ -4225,6 +4225,12 @@ package body Sem_Res is
 
       if Present (First_Actual (N)) then
          Check_Prefixed_Call;
+
+         --  GNAT extension (AI22-0152-1): actuals that may release an
+         --  optional object are evaluated before the actuals that are names
+         --  of parts of its value.
+
+         Order_Optional_Actuals (N, Nam);
       end if;
 
       A := First_Actual (N);
@@ -5347,6 +5353,11 @@ package body Sem_Res is
             Next_Formal (Real_F);
          end if;
       end loop;
+
+      --  GNAT extension (AI22-0152-1): aliasing of actuals through optional
+      --  objects.
+
+      Check_Optional_Actuals (N, Nam);
    end Resolve_Actuals;
 
    -----------------------
@@ -9810,6 +9821,11 @@ package body Sem_Res is
          end loop;
       end if;
 
+      --  GNAT extension (AI22-0152-1): indexes that may release an optional
+      --  object of the prefix are evaluated first.
+
+      Hoist_Optional_Indexes (N);
+
       Resolve_Implicit_Dereference (Pref);
       Analyze_Dimension (N);
 
@@ -11895,6 +11911,11 @@ package body Sem_Res is
       else
          Array_Type := Etype (Pref);
       end if;
+
+      --  GNAT extension (AI22-0152-1): bounds that may release an optional
+      --  object of the prefix are evaluated first.
+
+      Hoist_Optional_Indexes (N);
 
       Resolve (Pref, Array_Type);
 

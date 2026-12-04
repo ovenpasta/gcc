@@ -23605,6 +23605,16 @@ package body Sem_Ch3 is
                 and then Has_Relaxed_Finalization (Etype (Component));
          end if;
 
+         --  GNAT extension (AI22-0152-1): subcomponents of optional wrapper
+         --  types, which own storage (see also Freeze.Freeze_Record_Type).
+
+         if Ekind (Component) = E_Component
+           and then (Has_Optional_Component (Etype (Component))
+                      or else Is_Optional_Wrapper (Etype (Component)))
+         then
+            Set_Has_Optional_Component (T);
+         end if;
+
          Next_Entity (Component);
       end loop;
 

@@ -51,6 +51,7 @@ with Namet;          use Namet;
 with Nmake;          use Nmake;
 with Nlists;         use Nlists;
 with Opt;            use Opt;
+with Optional_Objects; use Optional_Objects;
 with Restrict;       use Restrict;
 with Rident;         use Rident;
 with Rtsfind;        use Rtsfind;
@@ -2496,6 +2497,28 @@ package body Exp_Attr is
    --  Start of processing for Expand_N_Attribute_Reference
 
    begin
+      --  GNAT extension (AI22-0152-1): the image and stream attributes of
+      --  types with optional parts, which are rejected outside of instances
+      --  (see Optional_Objects.Check_Optional_Attribute), raise Program_Error
+      --  in instances.
+
+      if Unsupported_Optional_Attribute (N) then
+         if Is_Procedure_Attribute_Name (Attribute_Name (N)) then
+            Rewrite (N,
+              Make_Raise_Program_Error (Loc,
+                Reason => PE_Stream_Operation_Not_Allowed));
+            Analyze (N);
+         else
+            Rewrite (N,
+              Make_Raise_Program_Error (Loc,
+                Reason => PE_Stream_Operation_Not_Allowed));
+            Set_Etype (N, Typ);
+            Analyze_And_Resolve (N, Typ);
+         end if;
+
+         return;
+      end if;
+
       --  Do required validity checking, if enabled.
       --
       --  Skip check for output parameters of an Asm instruction (since their

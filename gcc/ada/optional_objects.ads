@@ -108,12 +108,85 @@ package Optional_Objects is
    --  Finalize bodies have not been built yet, append them to the freeze
    --  actions of Typ.
 
+   function Capture_Assignment_Source (N : Node_Id) return Boolean;
+   --  Called by Sem_Ch5.Analyze_Assignment for assignment statement N, before
+   --  its target and its source are analyzed. If the target goes through the
+   --  dereference of an optional object and the source may have side effects
+   --  (function calls, which may release or replace the optional object),
+   --  rewrite N so that the source is evaluated first, and the target with
+   --  its checks only afterwards:
+
+   --    declare
+   --       Tmp : constant <type of the target> := Rhs;
+   --    begin
+   --       Lhs := Tmp;
+   --    end;
+
+   --  analyze the result and return True. If the target is of an optional
+   --  wrapper type, Tmp is a variable whose value is moved into the target
+   --  (see Expand_Optional_Assignment). Also, if the target is of an
+   --  optional wrapper type or of a type with optional parts and the source
+   --  is a conditional expression, rewrite N as an if or case statement
+   --  that assigns each dependent expression (each of them is then assigned
+   --  with the appropriate protocol, for example a move of a new value
+   --  rather than a copy), analyze it and return True. Otherwise return
+   --  False.
+
+   procedure Check_Optional_Actuals (N : Node_Id; Subp : Entity_Id);
+   --  Called by Sem_Res.Resolve_Actuals after the actuals of call N to Subp
+   --  have been resolved. If an actual is a part of the value of an optional
+   --  object (it goes through its dereference):
+
+   --  * Report an error if another actual denotes that optional object or
+   --    an object that contains it, and one of the two is passed for an out
+   --    or in out formal: the call could release the value while the formal
+   --    denoting a part of it exists (Swap (X, X.Left)). Indexes that are
+   --    not static are taken as equal.
+
+   --  * If Order_Optional_Actuals has evaluated other actuals before (they
+   --    may release or replace the optional object), check again that the
+   --    optional objects in the name of the actual are not null.
+
+   procedure Check_Optional_Renaming (N : Node_Id);
+   --  Called for object renaming declaration N after the resolution of its
+   --  name. Reject the renaming of a part of the value of an optional object
+   --  (the value could be released while the renaming exists). Renaming the
+   --  optional object itself, or an optional component of an object that
+   --  is not optional, is allowed.
+
    procedure Check_Optional_Conformance (Designator : Entity_Id);
    --  Called when no declaration has been found for the body of subprogram
    --  Designator. If a declaration of the same scope without completion
    --  differs from it only by null inclusions in its profile, report that
    --  they do not conform (the optional wrapper being a distinct type, the
    --  body would otherwise silently declare another subprogram).
+
+   function Check_Optional_Attribute
+     (N   : Node_Id;
+      Typ : Entity_Id) return Boolean;
+   --  Called by Sem_Attr.Analyze_Attribute for attribute reference N, whose
+   --  prefix has been analyzed and is of type Typ (or denotes type Typ).
+   --  Report an error and return False for an attribute that is not
+   --  supported with optional objects:
+
+   --  * Access, Unchecked_Access and Unrestricted_Access of a part of the
+   --    value of an optional object (the value may be released while the
+   --    access value exists);
+
+   --  * Image, Wide_Image, Wide_Wide_Image, Img, Put_Image, Read, Write,
+   --    Input and Output of a type that has an optional part (or of an
+   --    optional object), unless the attribute is specified for the type or
+   --    for the enclosing types of that part: the default implementation
+   --    would show or stream the internal pointer. In an instance, no error
+   --    is reported and the attribute raises Program_Error (see
+   --    Unsupported_Optional_Attribute).
+
+   --  Return True otherwise.
+
+   procedure Check_Optional_Equality (Designator : Entity_Id);
+   --  Called after the analysis of the specification of function Designator.
+   --  Reject a user-defined "=" or "/=" whose operands are of an optional
+   --  wrapper type (not yet supported).
 
    procedure Check_Optional_Completion (Inc_T : Entity_Id; N : Node_Id);
    --  Called when the incomplete type Inc_T, which has an optional wrapper, is
@@ -154,9 +227,40 @@ package Optional_Objects is
    --  the case of the implicit allocation (_p => new T'(V))), declared for
    --  the statement: the new value is moved, not copied.
 
+   procedure Expand_Owned_Source_Assignment (N : Node_Id);
+   --  Expand assignment statement N, whose target is of a type with optional
+   --  subcomponents (flag Has_Optional_Component) and for which Source_May_
+   --  Be_Owned has returned True. The standard protocol for controlled types
+   --  finalizes the target before copying the source, which reads released
+   --  storage when the source is part of a value owned by the target (N :=
+   --  N.Next). The source is copied first (canonical semantics of RM 7.6
+   --  with an anonymous object):
+
+   --    declare
+   --       Tmp : <type of Rhs> := Rhs;    --  deep copy
+   --    begin
+   --       Lhs := Tmp;                    --  standard protocol
+   --    end;                              --  Tmp is finalized
+
    procedure Expand_Optional_Equality (N : Node_Id);
    --  Expand node N, an equality operator whose operands are of an optional
    --  wrapper type, possibly with one null operand.
+
+   function Has_Optional_Dereference (N : Node_Id) return Boolean;
+   --  True if N is a name that denotes a part of the value of an optional
+   --  object, i.e. one of its prefixes (or N itself) is the dereference
+   --  P._p.all of an optional object P (see Is_Optional_Dereference).
+
+   procedure Hoist_Optional_Indexes (N : Node_Id);
+   --  N is an indexed component whose prefix and index expressions have been
+   --  resolved, or a slice whose prefix and range have been analyzed but not
+   --  resolved (the range is then resolved here). If its prefix goes through
+   --  the dereference of an optional object, or N denotes an optional
+   --  object, evaluate the index expressions or bounds that may have side
+   --  effects (calls, which may release or replace the optional object) into
+   --  temporaries, then check again that the optional objects of the prefix
+   --  are not null, so that the prefix is not evaluated (or captured by a
+   --  check) before a call that may release it.
 
    function Is_Optional_Aggregate (N : Node_Id) return Boolean;
    --  True if N is an aggregate of an optional wrapper type built by the
@@ -198,9 +302,34 @@ package Optional_Objects is
    --  Return a call to the equality function of optional wrapper type W with
    --  operands Lhs and Rhs, for the equality of an enclosing type.
 
+   function Make_Optional_Null_Checks (Nam : Node_Id) return List_Id;
+   --  Return the list of the checks (raise Constraint_Error if null) of the
+   --  optional objects whose value name Nam goes through, outermost first,
+   --  for a new evaluation of Nam (empty if access checks are suppressed).
+   --  Used for the copy back of a parameter passed by copy, after the call
+   --  (which may have released or replaced an optional object).
+
+   function Needs_Optional_Conversion
+     (N    : Node_Id;
+      Subp : Entity_Id) return Boolean;
+   --  N is a subprogram call, and Subp one of its interpretations. True if an
+   --  actual of N has not the type of the corresponding formal of Subp, but
+   --  can be converted to it (between T and null or T). Used to prefer the
+   --  interpretations that need no such conversion (Sem_Type.Disambiguate).
+
    function Optional_Access_Type (W : Entity_Id) return Entity_Id;
    --  Given an optional wrapper type W, return the access type of its
    --  component.
+
+   function Optional_Conditional_Type (T1, T2 : Entity_Id) return Entity_Id;
+   --  T1 and T2 are the types of two dependent expressions of a conditional
+   --  expression, which are not compatible. If one of them is an optional
+   --  wrapper type and the other its designated type, return the first;
+   --  if one of them is the type of the null literal and the other one is a
+   --  type that has an optional wrapper (or the type of an aggregate),
+   --  return the wrapper (or the type of the aggregate); otherwise return
+   --  Empty. The expected type then determines how each dependent expression
+   --  is converted (see Resolve_Optional_Conversion).
 
    function Optional_Designated_Type (W : Entity_Id) return Entity_Id;
    --  Given an optional wrapper type W, return the type designated by its
@@ -221,6 +350,18 @@ package Optional_Objects is
    --  type is covered by Typ. Used by Sem_Type.Has_Compatible_Type, so that
    --  overload resolution keeps the interpretations whose types differ only
    --  by an optional wrapper.
+
+   function Optional_Objects_Used return Boolean;
+   --  True if a null inclusion has been processed in the current compilation
+
+   procedure Order_Optional_Actuals (N : Node_Id; Subp : Entity_Id);
+   --  Called by Sem_Res.Resolve_Actuals before the actuals of call N to Subp
+   --  are resolved. If an actual whose formal is out or in out, or passed by
+   --  reference, goes through the dereference of an optional object, and
+   --  another actual of mode in may have side effects (a call, which may
+   --  release or replace the optional object), resolve that other actual and
+   --  evaluate it into a temporary first. The name of the first actual and
+   --  its checks are then evaluated afterwards (see Check_Optional_Actuals).
 
    procedure Process_Null_Inclusion (Ind : Node_Id; Context : Node_Id);
    --  Process subtype indication Ind, preceded by "null or", in Context (see
@@ -248,6 +389,22 @@ package Optional_Objects is
    --  wrapper type. Rewrite P as P._p.all and analyze it, so that the
    --  enclosing construct applies to the designated value (with an access
    --  check when P is null).
+
+   function Source_May_Be_Owned (N : Node_Id) return Boolean;
+   --  N is an assignment statement whose target is of a type with optional
+   --  subcomponents. Return True if its source may lie in storage owned by
+   --  the target, conservatively: the source is a name that goes through a
+   --  dereference (of an optional object or of an access value), or whose
+   --  prefix is a formal parameter, unless the target and the source are
+   --  parts of two distinct stand-alone objects. False for the result of a
+   --  function call, and for parts of stand-alone objects that are not
+   --  reached through a dereference.
+
+   function Unsupported_Optional_Attribute (N : Node_Id) return Boolean;
+   --  True if attribute reference N, which has been analyzed, is one of the
+   --  image or stream attributes of a type with optional parts that are not
+   --  supported (see Check_Optional_Attribute). In an instance, it is then
+   --  expanded as raising Program_Error.
 
    function Wrapper_Component_Name return Name_Id;
    --  Return the name of the component of optional wrappers ("_p"), which

@@ -3794,7 +3794,18 @@ package body Errout is
       then
          Get_Name_String (Unit_File_Name (Get_Source_Unit (Error_Msg_Node_1)));
          Set_Msg_Str (" defined");
-         Set_Msg_Insertion_Line_Number (Sloc (Error_Msg_Node_1), Flag);
+
+         --  GNAT extension (AI22-0152-1): an optional wrapper, shown as
+         --  null or T, is located at the declaration of T.
+
+         if Nkind (Error_Msg_Node_1) in N_Entity
+           and then Is_Type (Error_Msg_Node_1)
+           and then Is_Optional_Wrapper (Error_Msg_Node_1)
+         then
+            Set_Msg_Insertion_Line_Number (Sloc (Ent), Flag);
+         else
+            Set_Msg_Insertion_Line_Number (Sloc (Error_Msg_Node_1), Flag);
+         end if;
 
       --  If it did come from a predefined file, deal with the case where
       --  this was a file with a generic instantiation from elsewhere.

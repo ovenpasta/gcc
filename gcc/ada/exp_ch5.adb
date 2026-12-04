@@ -2450,6 +2450,21 @@ package body Exp_Ch5 is
       then
          Expand_Optional_Assignment (N);
          return;
+
+      --  GNAT extension (AI22-0152-1): assignment of a composite type with
+      --  optional subcomponents. The protocol for controlled types finalizes
+      --  the target first, so the source is copied first when it may be a
+      --  part of the value of the target (N := N.Next). This is done before
+      --  the call to the primitive _assign of a tagged type, not in it.
+
+      elsif Has_Optional_Component (Typ)
+        and then Chars (Current_Scope) /= Name_uAssign
+        and then not No_Ctrl_Actions (N)
+        and then not No_Finalize_Actions (N)
+        and then Source_May_Be_Owned (N)
+      then
+         Expand_Owned_Source_Assignment (N);
+         return;
       end if;
 
       --  Ada 2005 (AI-327): Handle assignment to priority of protected object

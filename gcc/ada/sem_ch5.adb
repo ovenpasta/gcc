@@ -425,6 +425,15 @@ package body Sem_Ch5 is
          Full_Analysis      := False;
       end if;
 
+      --  GNAT extension (AI22-0152-1): if the target goes through the
+      --  dereference of an optional object and the source may release or
+      --  replace that object, evaluate the source first, then the target
+      --  with its checks (which are inserted when the target is analyzed).
+
+      if Capture_Assignment_Source (N) then
+         goto Leave;
+      end if;
+
       Analyze (Lhs);
 
       --  Ensure that we never do an assignment on a variable marked as

@@ -8369,6 +8369,12 @@ package body Sem_Ch4 is
             return T1;
          end if;
 
+      --  GNAT extension (AI22-0152-1): null, values of a type and optional
+      --  objects of that type.
+
+      elsif Present (Optional_Conditional_Type (T1, T2)) then
+         return Optional_Conditional_Type (T1, T2);
+
       --  Otherwise no type is possible
 
       else

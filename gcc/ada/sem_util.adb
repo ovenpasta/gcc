@@ -27614,6 +27614,14 @@ package body Sem_Util is
          Set_Has_Controlled_Component (Typ);
       end if;
 
+      --  GNAT extension (AI22-0152-1): likewise for optional wrappers
+
+      if Has_Optional_Component (From_Typ)
+        or else (Comp and then Is_Optional_Wrapper (From_Typ))
+      then
+         Set_Has_Optional_Component (Typ);
+      end if;
+
       if Has_Relaxed_Finalization (From_Typ) then
          Set_Has_Relaxed_Finalization (Typ);
       end if;

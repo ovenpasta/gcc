@@ -1919,6 +1919,25 @@ package body Sem_Type is
          end if;
       end if;
 
+      --  GNAT extension (AI22-0152-1): an interpretation of a call whose
+      --  actuals have the types of the formals is preferred to one that
+      --  needs the implicit conversion of an actual to or from an optional
+      --  object.
+
+      if Optional_Objects_Used and then Nkind (N) in N_Subprogram_Call then
+         declare
+            Conv1 : constant Boolean := Needs_Optional_Conversion (N, Nam1);
+            Conv2 : constant Boolean := Needs_Optional_Conversion (N, Nam2);
+
+         begin
+            if Conv1 and then not Conv2 then
+               return It2;
+            elsif Conv2 and then not Conv1 then
+               return It1;
+            end if;
+         end;
+      end if;
+
       --  If the context is universal, the predefined operator is preferred.
       --  This includes bounds in numeric type declarations, and expressions
       --  in type conversions. If no interpretation yields a universal type,

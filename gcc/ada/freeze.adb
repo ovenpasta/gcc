@@ -5954,6 +5954,15 @@ package body Freeze is
                       and then Has_Relaxed_Finalization (Etype (Comp));
                end if;
 
+               --  GNAT extension (AI22-0152-1): subcomponents of optional
+               --  wrapper types, which own storage.
+
+               if Has_Optional_Component (Etype (Comp))
+                 or else Is_Optional_Wrapper (Etype (Comp))
+               then
+                  Set_Has_Optional_Component (Rec);
+               end if;
+
                if Has_Unchecked_Union (Etype (Comp)) then
                   Set_Has_Unchecked_Union (Rec);
                end if;
