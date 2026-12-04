@@ -188,15 +188,21 @@ package body Optional_Objects is
    --  taken as such expressions, so that the dereferences of a name are all
    --  pinned or none is.
 
+   function Is_Known_Safe_Type (T : Entity_Id) return Boolean;
+   --  True if T is one of the language-defined types with controlled parts
+   --  whose operations (copy, finalization, equality, the subprograms of
+   --  their packages) execute no user code: Unbounded_String and its wide
+   --  variants, the wide sets and mappings of characters, big numbers.
+
    function Is_Pinnable_Dereference (N : Node_Id) return Boolean;
    --  True if N is a dereference of a value of the access type of an optional
    --  wrapper, other than the prefix of an Address attribute (the address of
    --  a block, used as the key of the table of pins).
 
    function Is_Safe_Run_Time_Entity (E : Entity_Id) return Boolean;
-   --  True if E is declared in the run-time library, outside of an instance
-   --  of a generic unit and of the units whose subprograms may call user
-   --  code (tasking, finalization, storage pools, streams...).
+   --  True if E, a subprogram or an object (whose value is a subprogram to
+   --  call, or a storage pool), is declared in the run-time library and is
+   --  known not to execute user code (see the body for the rules).
 
    function Is_Statement_Temporary (Obj : Node_Id; N : Node_Id) return Boolean;
    --  True if Obj is a name denoting an object whose value assignment
@@ -3937,6 +3943,29 @@ package body Optional_Objects is
         and then Is_Optional_Wrapper (Entity (N));
    end Is_Optional_Wrapper_Reference;
 
+   ------------------------
+   -- Is_Known_Safe_Type --
+   ------------------------
+
+   function Is_Known_Safe_Type (T : Entity_Id) return Boolean is
+      Typ : constant Entity_Id := Base_Type (T);
+   begin
+      if Is_Class_Wide_Type (Typ) or else not In_Internal_Unit (Typ) then
+         return False;
+      end if;
+
+      Get_Name_String (Unit_Name (Get_Source_Unit (Typ)));
+
+      return Name_Buffer (1 .. Name_Len) in
+               "ada.strings.unbounded%s"
+             | "ada.strings.wide_unbounded%s"
+             | "ada.strings.wide_wide_unbounded%s"
+             | "ada.strings.wide_maps%s"
+             | "ada.strings.wide_wide_maps%s"
+             | "ada.numerics.big_numbers.big_integers%s"
+             | "ada.numerics.big_numbers.big_reals%s";
+   end Is_Known_Safe_Type;
+
    -----------------------------
    -- Is_Pinnable_Dereference --
    -----------------------------
@@ -4129,20 +4158,292 @@ package body Optional_Objects is
    -----------------------------
 
    function Is_Safe_Run_Time_Entity (E : Entity_Id) return Boolean is
-      S : Entity_Id := E;
+
+      --  A call to the run-time library (the predefined and GNAT units) is
+      --  treated as possibly executing user code, unless it is known not
+      --  to: the units that can call user code that was registered or
+      --  supplied by the program are excluded, and so are the subprograms
+      --  through which user code can be passed or reached:
+
+      --    * a formal (or result) of an access-to-subprogram type, named or
+      --      anonymous (Ada.Strings.Fixed.Translate with a mapping function,
+      --      Ada.Directories.Search, GNAT.Heap_Sort...);
+
+      --    * a formal (or result) of a tagged, class-wide, interface, task
+      --      or protected type, or of a type with a part of such a type or
+      --      of a private type whose full view is not known, unless the type
+      --      is one of the language-defined types whose operations execute
+      --      no user code (Unbounded_String...): the subprogram may dispatch
+      --      to user code, including by redispatching on a view conversion;
+      --      a type with controlled parts declared by the library is tagged
+      --      and is excluded too, unless it is one of these types;
+
+      --    * a subprogram of an instance made outside the library of a
+      --      generic unit of the library, if the generic has a formal
+      --      subprogram or a formal package, or if an actual type would be
+      --      excluded by the rule above (Ada.Containers, GNAT.Heap_Sort_G,
+      --      GNAT.Table with a controlled component...).
+
+      --  Intrinsic subprograms (operators, shifts, conversions...) execute
+      --  no user code. The objects of System.Soft_Links that the expanded
+      --  code calls are known; another soft link may be set by the program
+      --  and is excluded.
+
+      Visited : Elist_Id := No_Elist;
+      --  The types being checked by Type_Is_Safe (recursive types)
+
+      function Unit_Of (Ent : Entity_Id) return String;
+      --  The name of the unit that declares Ent, in lower case
+
+      function Starts (Nam : String; Pref : String) return Boolean is
+        (Nam'Length >= Pref'Length
+          and then Nam (Nam'First .. Nam'First + Pref'Length - 1) = Pref);
+
+      function In_Unsafe_Unit (Ent : Entity_Id) return Boolean;
+      --  True if Ent is declared in a unit that can call user code that was
+      --  registered or supplied by the program, or that lets other tasks
+      --  run user code synchronized with the current task
+
+      function Type_Is_Safe (T : Entity_Id) return Boolean;
+      --  True if a formal or result of type T cannot be used to reach user
+      --  code (see above)
+
+      function Instance_Is_Safe (Inst : Entity_Id) return Boolean;
+      --  Inst is an instance made outside the library: True if the generic
+      --  has neither formal subprograms nor formal packages and every actual
+      --  type is safe
+
+      function Subprogram_Is_Safe (Subp : Entity_Id) return Boolean;
+      --  True if no formal or result of Subp is of an unsafe type
+
+      -------------
+      -- Unit_Of --
+      -------------
+
+      function Unit_Of (Ent : Entity_Id) return String is
+      begin
+         Get_Name_String (Unit_Name (Get_Source_Unit (Ent)));
+         return Name_Buffer (1 .. Name_Len);
+      end Unit_Of;
+
+      --------------------
+      -- In_Unsafe_Unit --
+      --------------------
+
+      function In_Unsafe_Unit (Ent : Entity_Id) return Boolean is
+         Nam : constant String := Unit_Of (Ent);
+      begin
+         return Starts (Nam, "ada.asynchronous_task_control")
+           or else Starts (Nam, "ada.calendar.delays")
+           or else Starts (Nam, "ada.dispatching")
+           or else Starts (Nam, "ada.dynamic_priorities")
+           or else Starts (Nam, "ada.execution_time")
+           or else Starts (Nam, "ada.finalization")
+           or else Starts (Nam, "ada.interrupts")
+           or else Starts (Nam, "ada.real_time.delays")
+           or else Starts (Nam, "ada.real_time.timing_events")
+           or else Starts (Nam, "ada.streams")
+           or else Starts (Nam, "ada.strings.text_buffers")
+           or else Starts (Nam, "ada.synchronous_barriers")
+           or else Starts (Nam, "ada.synchronous_task_control")
+           or else Starts (Nam, "ada.task_attributes")
+           or else Starts (Nam, "ada.task_identification")
+           or else Starts (Nam, "ada.task_termination")
+           or else Starts (Nam, "gnat.exception_actions")
+           or else Starts (Nam, "gnat.threads")
+           or else Starts (Nam, "system.finalization")
+           or else Starts (Nam, "system.interrupts")
+           or else Starts (Nam, "system.partition_interface")
+           or else Starts (Nam, "system.put_images")
+           or else Starts (Nam, "system.rpc")
+           or else Starts (Nam, "system.storage_pools")
+           or else Starts (Nam, "system.stream_attributes")
+           or else Starts (Nam, "system.strings.stream_ops")
+           or else Starts (Nam, "system.task_primitives")
+           or else Starts (Nam, "system.tasking");
+      end In_Unsafe_Unit;
+
+      ------------------
+      -- Type_Is_Safe --
+      ------------------
+
+      function Type_Is_Safe (T : Entity_Id) return Boolean is
+         Comp : Entity_Id;
+         U    : Entity_Id;
+
+      begin
+         if No (T) then
+            return False;
+         end if;
+
+         U := Underlying_Type (T);
+
+         if No (U) then
+            return False;
+
+         elsif Is_Access_Type (U) then
+            return not Is_Access_Subprogram_Type (U);
+
+         elsif Is_Elementary_Type (U) then
+            return True;
+
+         elsif Is_Known_Safe_Type (T) or else Is_Known_Safe_Type (U) then
+            return True;
+
+         elsif Is_Class_Wide_Type (U)
+           or else Is_Tagged_Type (U)
+           or else Is_Interface (U)
+           or else Is_Concurrent_Type (U)
+         then
+            return False;
+
+         elsif Present (Visited) and then Contains (Visited, Base_Type (U))
+         then
+            return True;
+         end if;
+
+         Append_New_Elmt (Base_Type (U), Visited);
+
+         if Is_Array_Type (U) then
+            return Type_Is_Safe (Component_Type (U));
+
+         elsif Is_Record_Type (U) then
+            Comp := First_Component_Or_Discriminant (U);
+            while Present (Comp) loop
+               if not Type_Is_Safe (Etype (Comp)) then
+                  return False;
+               end if;
+
+               Next_Component_Or_Discriminant (Comp);
+            end loop;
+
+            return True;
+         end if;
+
+         return False;
+      end Type_Is_Safe;
+
+      ----------------------
+      -- Instance_Is_Safe --
+      ----------------------
+
+      function Instance_Is_Safe (Inst : Entity_Id) return Boolean is
+         Holder : Entity_Id := Inst;
+         Ent    : Entity_Id;
+
+      begin
+         --  The actuals of the instance of a generic subprogram are declared
+         --  in its wrapper package
+
+         if Ekind (Inst) in E_Function | E_Procedure
+           and then Present (Scope (Inst))
+           and then Ekind (Scope (Inst)) = E_Package
+           and then Is_Wrapper_Package (Scope (Inst))
+         then
+            Holder := Scope (Inst);
+         end if;
+
+         Ent := First_Entity (Holder);
+         while Present (Ent) loop
+            if Is_Type (Ent) and then Is_Generic_Actual_Type (Ent) then
+               if not Type_Is_Safe (Ent) then
+                  return False;
+               end if;
+
+            elsif Is_Overloadable (Ent)
+              and then Is_Generic_Actual_Subprogram (Ent)
+            then
+               return False;
+
+            --  The actual of a formal package (not the renaming of the
+            --  instance by the name of the generic unit)
+
+            elsif Ekind (Ent) = E_Package
+              and then Present (Renamed_Entity (Ent))
+              and then Renamed_Entity (Ent) not in Inst | Holder
+            then
+               return False;
+
+            elsif Ekind (Ent) in E_Constant | E_Variable
+              and then not Type_Is_Safe (Etype (Ent))
+            then
+               return False;
+            end if;
+
+            Next_Entity (Ent);
+         end loop;
+
+         return True;
+      end Instance_Is_Safe;
+
+      ------------------------
+      -- Subprogram_Is_Safe --
+      ------------------------
+
+      function Subprogram_Is_Safe (Subp : Entity_Id) return Boolean is
+         Form : Entity_Id;
+      begin
+         Form := First_Formal (Subp);
+         while Present (Form) loop
+            if not Type_Is_Safe (Etype (Form)) then
+               return False;
+            end if;
+
+            Next_Formal (Form);
+         end loop;
+
+         return Ekind (Subp) /= E_Function or else Type_Is_Safe (Etype (Subp));
+      end Subprogram_Is_Safe;
+
+      --  Local variables
+
+      S : Entity_Id;
+
+   --  Start of processing for Is_Safe_Run_Time_Entity
 
    begin
       if not In_Internal_Unit (E) then
          return False;
       end if;
 
-      --  Instances of generic units of the library may call user code,
-      --  except those made in the library itself
+      --  Calls through the soft links that the expanded code makes: the
+      --  tasking run time sets them to its own subprograms
 
+      if Ekind (E) in E_Constant | E_Variable then
+         if Starts (Unit_Of (E), "system.soft_links%") then
+            Get_Name_String (Chars (E));
+
+            return Name_Buffer (1 .. Name_Len) in "abort_defer"
+                                                | "abort_undefer"
+                                                | "lock_task"
+                                                | "unlock_task"
+                                                | "check_abort_status"
+                                                | "get_current_excep"
+                                                | "get_jmpbuf_address"
+                                                | "set_jmpbuf_address"
+                                                | "get_sec_stack"
+                                                | "set_sec_stack"
+                                                | "get_stack_info"
+                                                | "initialize_rts_lock"
+                                                | "finalize_rts_lock"
+                                                | "acquire_rts_lock"
+                                                | "release_rts_lock"
+                                                | "task_name";
+         end if;
+
+         --  Other objects (storage pools of the library)
+
+         return not In_Unsafe_Unit (E);
+      end if;
+
+      --  Instances of generic units of the library made by the program
+
+      S := E;
       while Present (S) and then S /= Standard_Standard loop
          if Ekind (S) in E_Function | E_Package | E_Procedure
            and then Is_Generic_Instance (S)
            and then not In_Internal_Unit (S)
+           and then not Instance_Is_Safe (S)
          then
             return False;
          end if;
@@ -4150,46 +4451,37 @@ package body Optional_Objects is
          S := Scope (S);
       end loop;
 
-      --  Units that call user code: tasking (entry calls, activation),
-      --  finalization masters and collections, storage pools, streams and
-      --  text buffers (dispatching to user types), interrupts and events.
+      --  The subprograms of System.Finalization_Primitives that finalize
+      --  objects call their finalization procedures, the others do not
 
-      Get_Name_String (Unit_Name (Get_Source_Unit (E)));
+      if Starts (Unit_Of (E), "system.finalization_primitives%") then
+         Get_Name_String (Chars (E));
+         return Name_Len < 8 or else Name_Buffer (1 .. 8) /= "finalize";
 
-      declare
-         Nam : constant String := Name_Buffer (1 .. Name_Len);
+      elsif In_Unsafe_Unit (E) then
+         return False;
 
-         function Starts (Pref : String) return Boolean is
-           (Nam'Length >= Pref'Length
-             and then Nam (Nam'First .. Nam'First + Pref'Length - 1) = Pref);
+      --  The subprograms that raise an exception execute the exception
+      --  actions registered by the program (GNAT.Exception_Actions)
 
-      begin
-         --  The subprograms of System.Finalization_Primitives that finalize
-         --  objects call their finalization procedures, the others do not
-
-         if Starts ("system.finalization_primitives") then
-            Get_Name_String (Chars (E));
-            return Name_Len < 8 or else Name_Buffer (1 .. 8) /= "finalize";
-         end if;
+      elsif Starts (Unit_Of (E), "ada.exceptions%")
+        or else Starts (Unit_Of (E), "system.assertions%")
+      then
+         Get_Name_String (Chars (E));
 
          return not
-           (Starts ("ada.dispatching")
-             or else Starts ("ada.execution_time")
-             or else Starts ("ada.finalization")
-             or else Starts ("ada.interrupts")
-             or else Starts ("ada.real_time.timing_events")
-             or else Starts ("ada.streams")
-             or else Starts ("ada.strings.text_buffers")
-             or else Starts ("ada.synchronous")
-             or else Starts ("ada.task_termination")
-             or else Starts ("system.finalization")
-             or else Starts ("system.interrupts")
-             or else Starts ("system.put_images")
-             or else Starts ("system.storage_pools")
-             or else Starts ("system.stream_attributes")
-             or else Starts ("system.strings.stream_ops")
-             or else Starts ("system.tasking"));
-      end;
+           ((Name_Len >= 5 and then Name_Buffer (1 .. 5) = "raise")
+             or else
+            (Name_Len >= 7 and then Name_Buffer (1 .. 7) = "reraise"));
+
+      elsif Is_Intrinsic_Subprogram (E) then
+         return True;
+
+      elsif Is_Subprogram_Or_Entry (E) then
+         return Subprogram_Is_Safe (E);
+      end if;
+
+      return False;
    end Is_Safe_Run_Time_Entity;
 
    ----------------------------
@@ -7474,6 +7766,9 @@ package body Optional_Objects is
 
          if Is_Optional_Wrapper (U) then
             return Check (Optional_Designated_Type (U));
+
+         elsif Is_Known_Safe_Type (T) or else Is_Known_Safe_Type (U) then
+            return False;
 
          elsif Is_Concurrent_Type (U) then
             return Op /= Equality_Op;
