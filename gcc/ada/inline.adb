@@ -4309,6 +4309,41 @@ package body Inline is
            and then Is_Intrinsic_Subprogram (Conv);
       end Is_Unchecked_Conversion;
 
+      function Contains_Null_Inclusion (D : Node_Id) return Boolean;
+      --  True if declaration D contains a null inclusion (GNAT extension,
+      --  AI22-0152-1).
+
+      -----------------------------
+      -- Contains_Null_Inclusion --
+      -----------------------------
+
+      function Contains_Null_Inclusion (D : Node_Id) return Boolean is
+         function Check_Node (N : Node_Id) return Traverse_Result;
+         --  Abandon the traversal if N has a null inclusion
+
+         ----------------
+         -- Check_Node --
+         ----------------
+
+         function Check_Node (N : Node_Id) return Traverse_Result is
+         begin
+            if Nkind (N) in N_Component_Definition
+                          | N_Object_Declaration
+                          | N_Subtype_Declaration
+              and then Null_Inclusion_Present (N)
+            then
+               return Abandon;
+            end if;
+
+            return OK;
+         end Check_Node;
+
+         function Traverse is new Traverse_Func (Check_Node);
+
+      begin
+         return Traverse (D) = Abandon;
+      end Contains_Null_Inclusion;
+
       --  Local variables
 
       Decl : Node_Id;
@@ -4361,6 +4396,17 @@ package body Inline is
          elsif Nkind (Decl) = N_Subprogram_Body then
             Cannot_Inline
               ("cannot inline & (nested subprogram)?", Decl, Subp);
+            return True;
+
+         --  GNAT extension (AI22-0152-1): a null inclusion generates a type
+         --  with Adjust and Finalize procedures, i.e. nested subprogram
+         --  bodies, or refers to such a type declared in the unit of the
+         --  subprogram, which cannot be used from an inlined copy in another
+         --  unit.
+
+         elsif Contains_Null_Inclusion (Decl) then
+            Cannot_Inline
+              ("cannot inline & (null inclusion)?", Decl, Subp);
             return True;
 
          elsif Nkind (Decl) = N_Function_Instantiation

@@ -7745,10 +7745,15 @@ package body Freeze is
             --  None of this applies to access to subprograms, for which there
             --  are clearly no pools.
 
+            --  GNAT extension (AI22-0152-1): the access type of an optional
+            --  wrapper always uses the standard storage pool, which is what
+            --  the generated deallocation assumes (see Optional_Objects).
+
             if Present (Default_Pool)
               and then Is_Base_Type (E)
               and then not Has_Storage_Size_Clause (E)
               and then No (Associated_Storage_Pool (E))
+              and then not Is_Optional_Wrapper_Access (E)
             then
                --  Case of pragma Default_Storage_Pool (null)
 

@@ -3505,14 +3505,6 @@ package body Sem_Ch3 is
 
       elsif Ekind (Prev) = E_Incomplete_Type then
          Process_Incomplete_Dependents (N, T, Prev);
-
-         --  GNAT extension (AI22-0152-1): move an optional wrapper of the
-         --  incomplete view to the full view.
-
-         if Present (Optional_Wrapper (Prev)) then
-            Complete_Optional_Wrapper (T, Prev);
-         end if;
-
          Generate_Reference (Prev, Def_Id, 'c');
          Set_Completion_Referenced (Def_Id);
 
@@ -3521,6 +3513,19 @@ package body Sem_Ch3 is
 
       else
          Generate_Definition (Def_Id);
+      end if;
+
+      --  GNAT extension (AI22-0152-1): if the type, or its incomplete view,
+      --  has an optional wrapper, record the wrapper on the full type and
+      --  check the full type, now that its kind and limitedness are known.
+
+      if Ekind (Prev) = E_Incomplete_Type
+        and then Present (Optional_Wrapper (Prev))
+      then
+         Complete_Optional_Wrapper (T, Prev);
+
+      elsif Present (Optional_Wrapper (T)) then
+         Complete_Optional_Wrapper (T, Empty);
       end if;
 
       if Chars (Scope (Def_Id)) = Name_System
@@ -18928,6 +18933,13 @@ package body Sem_Ch3 is
             Set_Is_Public (Id, Is_Public (Prev));
             Set_Is_Internal (Id);
             New_Id := Prev;
+
+            --  GNAT extension (AI22-0152-1): only some completions of an
+            --  incomplete type used in a null inclusion are supported.
+
+            if Present (Optional_Wrapper (Prev)) then
+               Check_Optional_Completion (Prev, N);
+            end if;
 
             --  If the incomplete view is tagged, a class_wide type has been
             --  created already. Use it for the private type as well, in order

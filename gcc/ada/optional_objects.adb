@@ -29,6 +29,7 @@ with Einfo.Utils;    use Einfo.Utils;
 with Errout;         use Errout;
 with Exp_Ch7;        use Exp_Ch7;
 with Exp_Util;       use Exp_Util;
+with Ghost;          use Ghost;
 with Lib;            use Lib;
 with Namet;          use Namet;
 with Nlists;         use Nlists;
@@ -57,22 +58,29 @@ package body Optional_Objects is
    --  wrapper W have been built.
 
    function Build_Wrapper
-     (Typ   : Entity_Id;
-      Desig : Entity_Id;
-      Decl  : Node_Id;
-      Loc   : Source_Ptr) return Entity_Id;
+     (Typ    : Entity_Id;
+      Desig  : Entity_Id;
+      Decl   : Node_Id;
+      Loc    : Source_Ptr;
+      Shared : Boolean) return Entity_Id;
    --  Build, insert before declaration Decl and analyze the access type, the
    --  wrapper type and the declarations of the Adjust and Finalize procedures
-   --  of the optional wrapper of type Typ, whose access type designates Desig
-   --  (Typ itself or its incomplete view). Record the wrapper as the optional
-   --  wrapper of Typ and return it.
+   --  of an optional wrapper of type Typ, whose access type designates Desig
+   --  (Typ itself or its incomplete view), and return the wrapper. If Shared
+   --  is True, the wrapper gets the Ghost mode of Typ and is recorded as the
+   --  optional wrapper of Typ, for reuse by other null inclusions. Otherwise
+   --  it belongs to the ignored Ghost code being analyzed, is removed with
+   --  it, and is not recorded.
 
    function Check_Wrapped_Type (Typ : Entity_Id; Loc : Source_Ptr)
      return Boolean;
    --  Check that type Typ, denoted by the subtype mark of a null inclusion,
    --  is of a kind for which an optional wrapper can be generated, otherwise
-   --  post an error at Loc and return False. The check is partial for an
-   --  incomplete type without full view, see Complete_Optional_Wrapper.
+   --  post an error at Loc and return False. Only the tagged check is done
+   --  for an incomplete type without full view, and a record type that is
+   --  being declared is not known to be limited through its components yet;
+   --  the check is then repeated on the full type, see Check_Optional_
+   --  Completion and Complete_Optional_Wrapper.
 
    function Existing_Wrapper (Typ : Entity_Id) return Entity_Id;
    --  Return the optional wrapper of Typ (or of its incomplete view) if there
@@ -81,6 +89,10 @@ package body Optional_Objects is
    function In_Current_Unit (Typ : Entity_Id; N : Node_Id) return Boolean;
    --  True if type Typ is declared in the compilation unit containing node N,
    --  in its spec (if N is in a body) or in one of its subunits.
+
+   function In_Ignored_Ghost_Scope (E : Entity_Id) return Boolean;
+   --  True if entity E is declared in an ignored Ghost scope, whose code is
+   --  removed at the end of the compilation (see Ghost).
 
    function Insertion_Point (Context : Node_Id) return Node_Id;
    --  Return the declaration, contained in a declarative list, before which
@@ -97,6 +109,9 @@ package body Optional_Objects is
 
    function Wrapper_Component_Name return Name_Id;
    --  Return the name of the component of optional wrappers ("_p")
+
+   Component_Name : Name_Id := No_Name;
+   --  Cache for Wrapper_Component_Name
 
    ------------------
    -- Bodies_Built --
@@ -130,9 +145,13 @@ package body Optional_Objects is
          W := Optional_Wrapper (First_Subtype (Typ));
       end if;
 
+      --  A wrapper declared in an ignored Ghost scope is removed with that
+      --  scope, together with all its uses, so it gets no bodies.
+
       if Present (W)
         and then Base_Type (Optional_Designated_Type (W)) = Base_Type (Typ)
         and then not Bodies_Built (W)
+        and then not In_Ignored_Ghost_Scope (W)
       then
          Append_Freeze_Actions (Typ, Make_Wrapper_Bodies (W));
       end if;
@@ -143,10 +162,11 @@ package body Optional_Objects is
    -------------------
 
    function Build_Wrapper
-     (Typ   : Entity_Id;
-      Desig : Entity_Id;
-      Decl  : Node_Id;
-      Loc   : Source_Ptr) return Entity_Id
+     (Typ    : Entity_Id;
+      Desig  : Entity_Id;
+      Decl   : Node_Id;
+      Loc    : Source_Ptr;
+      Shared : Boolean) return Entity_Id
    is
       function Make_Spec (Proc_Id : Entity_Id; W : Entity_Id) return Node_Id;
       --  Build the declaration of procedure Proc_Id (V : in out W)
@@ -174,6 +194,9 @@ package body Optional_Objects is
 
       --  Local variables
 
+      Saved_Ghost_Config : constant Ghost_Config_Type := Ghost_Config;
+      --  Save the Ghost-related attributes to restore on exit
+
       Index : Nat := 0;
       W_Nam : Name_Id;
 
@@ -189,6 +212,15 @@ package body Optional_Objects is
    --  Start of processing for Build_Wrapper
 
    begin
+      --  A shared wrapper is used by all the null inclusions of Typ, so it
+      --  must not inherit the Ghost mode of the declaration being analyzed
+      --  (an ignored Ghost object would make it ignored Ghost code, removed
+      --  at the end of the compilation): give it the Ghost mode of Typ.
+
+      if Shared then
+         Set_Ghost_Mode (Typ);
+      end if;
+
       --  The names are derived from the name of the type, so that they are
       --  the same in all the compilations that analyze a given package spec.
       --  A serial number is added if the name is already used in the scope
@@ -247,13 +279,14 @@ package body Optional_Objects is
       Insert_Before (Decl, W_Decl);
       Analyze (W_Decl);
 
-      --  The wrapper is a controlled type with relaxed finalization. These
-      --  flags must be set before the wrapper or an enclosing type is frozen.
+      --  The wrapper is a controlled type with strict finalization (relaxed
+      --  finalization would propagate to the enclosing types, whose access
+      --  types would then get no finalization collection). These flags must
+      --  be set before the wrapper or an enclosing type is frozen.
 
-      Set_Is_Internal              (W_Id);
-      Set_Is_Optional_Wrapper      (W_Id);
-      Set_Is_Controlled_Active     (W_Id);
-      Set_Has_Relaxed_Finalization (W_Id);
+      Set_Is_Internal          (W_Id);
+      Set_Is_Optional_Wrapper  (W_Id);
+      Set_Is_Controlled_Active (W_Id);
 
       --  Generate:
       --    procedure TNIA (V : in out TNI);
@@ -269,8 +302,12 @@ package body Optional_Objects is
 
       Set_Optional_Wrapper_Adjust   (W_Id, Adj_Id);
       Set_Optional_Wrapper_Finalize (W_Id, Fin_Id);
-      Set_Optional_Wrapper          (Typ, W_Id);
 
+      if Shared then
+         Set_Optional_Wrapper (Typ, W_Id);
+      end if;
+
+      Restore_Ghost_Region (Saved_Ghost_Config);
       return W_Id;
    end Build_Wrapper;
 
@@ -339,21 +376,61 @@ package body Optional_Objects is
    end Check_Wrapped_Type;
 
    -------------------------------
+   -- Check_Optional_Completion --
+   -------------------------------
+
+   procedure Check_Optional_Completion (Inc_T : Entity_Id; N : Node_Id) is
+      W : constant Entity_Id := Optional_Wrapper (Inc_T);
+
+   begin
+      --  The error is reported at the first null inclusion of the type, which
+      --  is the location of the wrapper.
+
+      case Nkind (N) is
+         when N_Private_Extension_Declaration
+            | N_Private_Type_Declaration
+         =>
+            Error_Msg
+              ("null inclusion is not yet supported for private types",
+               Sloc (W));
+
+         when N_Task_Type_Declaration =>
+            Error_Msg
+              ("null inclusion is not yet supported for task types", Sloc (W));
+
+         when N_Protected_Type_Declaration =>
+            Error_Msg
+              ("null inclusion is not yet supported for protected types",
+               Sloc (W));
+
+         --  Full type declarations are checked after their analysis, see
+         --  Complete_Optional_Wrapper.
+
+         when others =>
+            null;
+      end case;
+   end Check_Optional_Completion;
+
+   -------------------------------
    -- Complete_Optional_Wrapper --
    -------------------------------
 
    procedure Complete_Optional_Wrapper (Full_T : Entity_Id; Inc_T : Entity_Id)
    is
-      W : constant Entity_Id := Optional_Wrapper (Inc_T);
+      W : Entity_Id := Optional_Wrapper (Full_T);
 
       Ignore : Boolean;
 
    begin
-      if No (Optional_Wrapper (Full_T)) then
+      --  The wrapper of the incomplete view also becomes the wrapper of the
+      --  full view (the incomplete view keeps it).
+
+      if No (W) then
+         W := Optional_Wrapper (Inc_T);
          Set_Optional_Wrapper (Full_T, W);
       end if;
 
-      --  An error is reported at the first null inclusion of the type, which
+      --  The error is reported at the first null inclusion of the type, which
       --  is the location of the wrapper.
 
       Ignore := Check_Wrapped_Type (Full_T, Sloc (W));
@@ -380,10 +457,34 @@ package body Optional_Objects is
         and then not In_Open_Scopes (Enclosing_Dynamic_Scope (W))
       then
          return Empty;
+
+      --  A wrapper declared in an ignored Ghost scope is removed with it
+
+      elsif Present (W) and then In_Ignored_Ghost_Scope (W) then
+         return Empty;
       end if;
 
       return W;
    end Existing_Wrapper;
+
+   ----------------------------
+   -- In_Ignored_Ghost_Scope --
+   ----------------------------
+
+   function In_Ignored_Ghost_Scope (E : Entity_Id) return Boolean is
+      S : Entity_Id := Scope (E);
+
+   begin
+      while Present (S) and then S /= Standard_Standard loop
+         if Is_Ignored_Ghost_Entity (S) then
+            return True;
+         end if;
+
+         S := Scope (S);
+      end loop;
+
+      return False;
+   end In_Ignored_Ghost_Scope;
 
    ---------------------
    -- In_Current_Unit --
@@ -512,19 +613,50 @@ package body Optional_Objects is
       --  inclusion).
 
       --  The wrapper declarations cannot be inserted in a generic template,
-      --  and would be duplicated in instances.
+      --  and would be duplicated in instances. Inside_A_Generic alone is not
+      --  enough: it is also set when the body of a subprogram is analyzed
+      --  for front-end inlining (Inline.Build_Body_To_Inline), which must be
+      --  processed normally.
 
-      if Inside_A_Generic or else In_Instance then
+      if In_Instance
+        or else (Inside_A_Generic
+                  and then (Is_Generic_Unit (Current_Scope)
+                             or else In_Generic_Scope (Current_Scope)))
+      then
          Error_Msg
            ("null inclusion is not yet supported in generic units", Loc);
          return False;
 
-      --  The wrapper is a controlled type
+      --  The wrapper is a controlled type, which allocates its value with
+      --  the standard storage pool (see Freeze.Freeze_Entity).
 
       elsif Restriction_Active (No_Finalization) then
          Error_Msg
            ("null inclusion not allowed with restriction No_Finalization",
             Loc);
+         return False;
+
+      elsif Restriction_Active (No_Allocators) then
+         Error_Msg
+           ("null inclusion not allowed with restriction No_Allocators", Loc);
+         return False;
+
+      elsif Restriction_Active (No_Implicit_Heap_Allocations) then
+         Error_Msg
+           ("null inclusion not allowed with restriction "
+            & "No_Implicit_Heap_Allocations", Loc);
+         return False;
+
+      elsif Restriction_Active (No_Standard_Storage_Pools) then
+         Error_Msg
+           ("null inclusion not allowed with restriction "
+            & "No_Standard_Storage_Pools", Loc);
+         return False;
+
+      elsif Present (Default_Pool) and then Nkind (Default_Pool) = N_Null then
+         Error_Msg
+           ("null inclusion needs heap storage, not allowed with pragma "
+            & "Default_Storage_Pool (null)", Loc);
          return False;
 
       elsif No (Insertion_Point (Context)) then
@@ -619,6 +751,11 @@ package body Optional_Objects is
       Self_Typ : Entity_Id := Empty)
    is
       Loc : constant Source_Ptr := Sloc (Ind);
+
+      Shared : constant Boolean := Ghost_Config.Ghost_Mode /= Ignore;
+      --  A wrapper created in ignored Ghost code is removed with that code,
+      --  so it must not be reused by other null inclusions.
+
       Typ : Entity_Id;
       W   : Entity_Id;
 
@@ -635,26 +772,40 @@ package body Optional_Objects is
          if Present (Self_Typ) then
             W :=
               Build_Wrapper
-                (Typ   => Typ,
-                 Desig => Incomplete_View (Self_Typ),
-                 Decl  => Insertion_Point (Context),
-                 Loc   => Loc);
+                (Typ    => Typ,
+                 Desig  => Incomplete_View (Self_Typ),
+                 Decl   => Insertion_Point (Context),
+                 Loc    => Loc,
+                 Shared => Shared);
          else
             W :=
               Build_Wrapper
-                (Typ   => Typ,
-                 Desig => Typ,
-                 Decl  => Insertion_Point (Context),
-                 Loc   => Loc);
+                (Typ    => Typ,
+                 Desig  => Typ,
+                 Decl   => Insertion_Point (Context),
+                 Loc    => Loc,
+                 Shared => Shared);
          end if;
 
-         --  If the type is already frozen, the bodies are inserted now.
-         --  Otherwise they are built when the type is frozen, see procedure
-         --  Build_Pending_Wrapper_Bodies.
+         --  If the type is already frozen, the bodies are inserted now, in
+         --  the Ghost mode of the wrapper. Otherwise they are built when the
+         --  type is frozen, see Build_Pending_Wrapper_Bodies (not for a
+         --  wrapper that is not shared, which is never frozen in code that
+         --  is kept).
 
          if Expander_Active and then Is_Fully_Frozen (Typ) then
-            Insert_List_Before_And_Analyze
-              (Insertion_Point (Context), Make_Wrapper_Bodies (W));
+            declare
+               Saved_Ghost_Config : constant Ghost_Config_Type :=
+                 Ghost_Config;
+            begin
+               if Shared then
+                  Set_Ghost_Mode (Typ);
+               end if;
+
+               Insert_List_Before_And_Analyze
+                 (Insertion_Point (Context), Make_Wrapper_Bodies (W));
+               Restore_Ghost_Region (Saved_Ghost_Config);
+            end;
          end if;
       end if;
 
@@ -790,9 +941,12 @@ package body Optional_Objects is
       --    end TNIF;
 
       --  This is what Expand_Unc_Deallocation generates, without the parts
-      --  for tagged, concurrent and storage pool types, and without exception
-      --  and abort handling (the wrapper has relaxed finalization). The access
-      --  type has no finalization collection, so there is nothing to detach.
+      --  for tagged and concurrent types and for storage pools (the access
+      --  type always uses the standard storage pool, whatever the pragma
+      --  Default_Storage_Pool, see Freeze.Freeze_Entity), and without the
+      --  exception and abort handling, which is done by the callers of
+      --  Finalize. The access type has no finalization collection, so there
+      --  is nothing to detach.
 
       if Needs_Finalization (Typ) then
          Obj_Ref :=
@@ -810,7 +964,6 @@ package body Optional_Objects is
       Free_Stmt :=
         Make_Free_Statement (Loc,
           Expression => New_Occurrence_Of (Old_Ptr, Loc));
-      Set_Storage_Pool (Free_Stmt, Associated_Storage_Pool (Ptr));
       Append_To (Then_Stmts, Free_Stmt);
 
       Append_To (Bodies,
@@ -859,10 +1012,17 @@ package body Optional_Objects is
 
    procedure Process_Null_Inclusion (Ind : Node_Id; Context : Node_Id) is
    begin
-      if not Is_Optional_Wrapper_Reference (Ind)
-        and then Legal_Null_Inclusion (Ind, Context)
-      then
+      if Is_Optional_Wrapper_Reference (Ind) then
+         null;
+
+      elsif Legal_Null_Inclusion (Ind, Context) then
          Make_Null_Inclusion (Ind, Context);
+
+      --  After an error, replace the subtype indication by Any_Type to avoid
+      --  cascaded errors on the declaration and its uses.
+
+      else
+         Rewrite (Ind, New_Occurrence_Of (Any_Type, Sloc (Ind)));
       end if;
    end Process_Null_Inclusion;
 
@@ -872,7 +1032,11 @@ package body Optional_Objects is
 
    function Wrapper_Component_Name return Name_Id is
    begin
-      return Name_Find ("_p");
+      if Component_Name = No_Name then
+         Component_Name := Name_Find ("_p");
+      end if;
+
+      return Component_Name;
    end Wrapper_Component_Name;
 
 end Optional_Objects;

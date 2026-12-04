@@ -174,6 +174,13 @@ package body Sprint is
    procedure Indent_End;
    --  Decrease indentation level
 
+   function Null_Inclusion_Indication (Ind : Node_Id) return Node_Id;
+   --  GNAT extension (AI22-0152-1). Called for a node whose flag
+   --  Null_Inclusion_Present is set, Ind being its subtype indication.
+   --  Returns the original subtype indication if Ind has been replaced by a
+   --  reference to Any_Type after the null inclusion was rejected, so that
+   --  the source text is printed, and Ind otherwise.
+
    function Null_Inclusion_Printed (Ind : Node_Id) return Boolean;
    --  GNAT extension (AI22-0152-1). Called for a node whose flag
    --  Null_Inclusion_Present is set, Ind being its subtype indication.
@@ -422,6 +429,22 @@ package body Sprint is
    begin
       Indent := Indent - 3;
    end Indent_End;
+
+   -------------------------------
+   -- Null_Inclusion_Indication --
+   -------------------------------
+
+   function Null_Inclusion_Indication (Ind : Node_Id) return Node_Id is
+   begin
+      if Is_Rewrite_Substitution (Ind)
+        and then Is_Entity_Name (Ind)
+        and then Entity (Ind) = Any_Type
+      then
+         return Original_Node (Ind);
+      else
+         return Ind;
+      end if;
+   end Null_Inclusion_Indication;
 
    ----------------------------
    -- Null_Inclusion_Printed --
@@ -1448,13 +1471,16 @@ package body Sprint is
 
                --  GNAT extension (AI22-0152-1)
 
-               if Null_Inclusion_Present (Node)
-                 and then Null_Inclusion_Printed (Subtype_Indication (Node))
-               then
-                  Write_Str ("null or ");
-               end if;
+               if Null_Inclusion_Present (Node) then
+                  if Null_Inclusion_Printed (Subtype_Indication (Node)) then
+                     Write_Str ("null or ");
+                  end if;
 
-               Sprint_Node (Subtype_Indication (Node));
+                  Sprint_Node
+                    (Null_Inclusion_Indication (Subtype_Indication (Node)));
+               else
+                  Sprint_Node (Subtype_Indication (Node));
+               end if;
 
             else
                Write_Str (" ??? ");
@@ -2516,7 +2542,11 @@ package body Sprint is
                   --  unconstrained.
 
                   declare
-                     Odef : constant Node_Id := Object_Definition (Node);
+                     Odef : constant Node_Id :=
+                       (if Null_Inclusion_Present (Node)
+                        then Null_Inclusion_Indication
+                               (Object_Definition (Node))
+                        else Object_Definition (Node));
 
                   begin
                      if Nkind (Odef) = N_Identifier
@@ -3493,13 +3523,17 @@ package body Sprint is
 
             --  GNAT extension (AI22-0152-1)
 
-            if Null_Inclusion_Present (Node)
-              and then Null_Inclusion_Printed (Subtype_Indication (Node))
-            then
-               Write_Str ("null or ");
+            if Null_Inclusion_Present (Node) then
+               if Null_Inclusion_Printed (Subtype_Indication (Node)) then
+                  Write_Str ("null or ");
+               end if;
+
+               Sprint_Node
+                 (Null_Inclusion_Indication (Subtype_Indication (Node)));
+            else
+               Sprint_Node (Subtype_Indication (Node));
             end if;
 
-            Sprint_Node (Subtype_Indication (Node));
             Write_Char (';');
 
          when N_Subtype_Indication =>

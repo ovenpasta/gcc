@@ -42,7 +42,7 @@
 --    procedure TNIA (V : in out TNI);    --  Adjust: deep copy
 --    procedure TNIF (V : in out TNI);    --  Finalize: release
 
---  The wrapper is a controlled type with relaxed finalization, so the
+--  The wrapper is a controlled type (with strict finalization), so the
 --  existing finalization machinery deals with objects and components of
 --  wrapper types (deep adjustment and finalization of enclosing records and
 --  arrays, scope exit, exception propagation). Its Adjust and Finalize
@@ -60,7 +60,8 @@
 --  ("Left : null or Tree" inside Tree) is processed before the components
 --  are analyzed, and the access type then designates an incomplete view of
 --  the record type (see Sem_Ch3.Check_Anonymous_Access_Component). The
---  wrapper of an incomplete type is moved to its full view on completion.
+--  wrapper of an incomplete type is also recorded on its full view when the
+--  type is completed, and the full view is checked then.
 
 --  Only untagged, nonlimited record and array types declared in the current
 --  compilation unit are supported for now, without constraint, outside of
@@ -76,10 +77,19 @@ package Optional_Objects is
    --  Finalize bodies have not been built yet, append them to the freeze
    --  actions of Typ.
 
-   procedure Complete_Optional_Wrapper (Full_T : Entity_Id; Inc_T : Entity_Id);
+   procedure Check_Optional_Completion (Inc_T : Entity_Id; N : Node_Id);
    --  Called when the incomplete type Inc_T, which has an optional wrapper, is
-   --  completed by the full type declaration of Full_T. Moves the wrapper to
-   --  Full_T and checks that Full_T is a type supported in null inclusions.
+   --  completed by declaration N. Reject the completion if it is a private
+   --  type or extension, a task type or a protected type. Full type
+   --  declarations are checked by Complete_Optional_Wrapper.
+
+   procedure Complete_Optional_Wrapper (Full_T : Entity_Id; Inc_T : Entity_Id);
+   --  Called after the analysis of the full type declaration of Full_T, if
+   --  Full_T or its incomplete view Inc_T (Empty if none) has an optional
+   --  wrapper. Record the wrapper of Inc_T also as the wrapper of Full_T, and
+   --  check that Full_T is a type supported in null inclusions; this is where
+   --  a record type with a self-referencing optional component is found to
+   --  be limited because of a limited component.
 
    function Is_Optional_Wrapper_Reference (N : Node_Id) return Boolean;
    --  True if N is a reference to an optional wrapper type, as produced by
