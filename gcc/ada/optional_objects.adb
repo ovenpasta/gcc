@@ -447,55 +447,6 @@ package body Optional_Objects is
       --  as a dependent expression of a conditional expression), whose
       --  bounds are given by the constraint of the target.
 
-      -------------------
-      -- Needs_Context --
-      -------------------
-
-      function Needs_Context (Expr : Node_Id) return Boolean is
-         Alt   : Node_Id;
-         Assoc : Node_Id;
-
-      begin
-         case Nkind (Expr) is
-            when N_Aggregate =>
-               if Present (Component_Associations (Expr)) then
-                  Assoc := Last (Component_Associations (Expr));
-
-                  return Nkind (Assoc) = N_Component_Association
-                    and then Nkind (First (Choices (Assoc))) = N_Others_Choice;
-               end if;
-
-               return False;
-
-            when N_If_Expression =>
-               Alt := Next (First (Expressions (Expr)));
-               while Present (Alt) loop
-                  if Needs_Context (Alt) then
-                     return True;
-                  end if;
-
-                  Next (Alt);
-               end loop;
-
-               return False;
-
-            when N_Case_Expression =>
-               Alt := First (Alternatives (Expr));
-               while Present (Alt) loop
-                  if Needs_Context (Expression (Alt)) then
-                     return True;
-                  end if;
-
-                  Next (Alt);
-               end loop;
-
-               return False;
-
-            when others =>
-               return False;
-         end case;
-      end Needs_Context;
-
       ----------------------------
       -- Distribute_Conditional --
       ----------------------------
@@ -586,9 +537,60 @@ package body Optional_Objects is
          Analyze (N);
       end Distribute_Conditional;
 
+      -------------------
+      -- Needs_Context --
+      -------------------
+
+      function Needs_Context (Expr : Node_Id) return Boolean is
+         Alt   : Node_Id;
+         Assoc : Node_Id;
+
+      begin
+         case Nkind (Expr) is
+            when N_Aggregate =>
+               if Present (Component_Associations (Expr)) then
+                  Assoc := Last (Component_Associations (Expr));
+
+                  return Nkind (Assoc) = N_Component_Association
+                    and then Nkind (First (Choices (Assoc))) = N_Others_Choice;
+               end if;
+
+               return False;
+
+            when N_If_Expression =>
+               Alt := Next (First (Expressions (Expr)));
+               while Present (Alt) loop
+                  if Needs_Context (Alt) then
+                     return True;
+                  end if;
+
+                  Next (Alt);
+               end loop;
+
+               return False;
+
+            when N_Case_Expression =>
+               Alt := First (Alternatives (Expr));
+               while Present (Alt) loop
+                  if Needs_Context (Expression (Alt)) then
+                     return True;
+                  end if;
+
+                  Next (Alt);
+               end loop;
+
+               return False;
+
+            when others =>
+               return False;
+         end case;
+      end Needs_Context;
+
       --  Local variables
 
       Blk      : Node_Id;
+      Decls    : List_Id;
+      Indic    : Node_Id;
       Lhs_Copy : Node_Id;
       Rhs_Copy : Node_Id;
       Subt     : Entity_Id;
@@ -688,13 +690,96 @@ package body Optional_Objects is
          Subt := Typ;
       end if;
 
+      Decls := New_List;
+      Indic := New_Occurrence_Of (Subt, Loc);
+
       --  An aggregate with an others choice needs the constraint of the
-      --  target. KNOWN GAP: if that constraint is not known statically (a
-      --  slice, or a component whose subtype depends on a discriminant),
-      --  the source is not captured.
+      --  target. For a slice, its bounds are evaluated first (into the
+      --  constants Lo and Hi, which also replace them in the target):
+
+      --       Lo  : constant Index := Low_Bound;
+      --       Hi  : constant Index := High_Bound;
+      --       Tmp : constant Arr (Lo .. Hi) := Rhs;
+      --    begin
+      --       Prefix (Lo .. Hi) := Tmp;
+
+      --  Otherwise the constraint of the target is used if the target has
+      --  no side effects (it is then evaluated twice, before and after the
+      --  source): Tmp : constant Arr (Lhs'Range [(J)], ...) := Rhs;
 
       if not Is_Constrained (Subt) and then Needs_Context (Rhs) then
-         return False;
+         if Nkind (Lhs) = N_Slice
+           and then Nkind (Discrete_Range (Lhs)) = N_Range
+           and then Is_Array_Type (Typ)
+         then
+            declare
+               Index_Typ : constant Entity_Id :=
+                 Base_Type (Etype (First_Index (Typ)));
+               Hi        : constant Entity_Id := Make_Temporary (Loc, 'H');
+               Lo        : constant Entity_Id := Make_Temporary (Loc, 'L');
+               Rng       : constant Node_Id   := Discrete_Range (Lhs);
+
+            begin
+               Append_To (Decls,
+                 Make_Object_Declaration (Loc,
+                   Defining_Identifier => Lo,
+                   Constant_Present    => True,
+                   Object_Definition   => New_Occurrence_Of (Index_Typ, Loc),
+                   Expression          => Low_Bound (Rng)));
+               Append_To (Decls,
+                 Make_Object_Declaration (Loc,
+                   Defining_Identifier => Hi,
+                   Constant_Present    => True,
+                   Object_Definition   => New_Occurrence_Of (Index_Typ, Loc),
+                   Expression          => High_Bound (Rng)));
+
+               Set_Discrete_Range (Lhs,
+                 Make_Range (Loc,
+                   Low_Bound  => New_Occurrence_Of (Lo, Loc),
+                   High_Bound => New_Occurrence_Of (Hi, Loc)));
+
+               Indic :=
+                 Make_Subtype_Indication (Loc,
+                   Subtype_Mark => New_Occurrence_Of (Subt, Loc),
+                   Constraint   =>
+                     Make_Index_Or_Discriminant_Constraint (Loc,
+                       Constraints => New_List (
+                         Make_Range (Loc,
+                           Low_Bound  => New_Occurrence_Of (Lo, Loc),
+                           High_Bound => New_Occurrence_Of (Hi, Loc)))));
+            end;
+
+         elsif Is_Array_Type (Typ) and then Has_No_Side_Effects (Lhs_Copy)
+         then
+            declare
+               Constraints : constant List_Id := New_List;
+
+            begin
+               for J in 1 .. Number_Dimensions (Typ) loop
+                  Append_To (Constraints,
+                    Make_Attribute_Reference (Loc,
+                      Prefix         => New_Copy_Tree (Lhs),
+                      Attribute_Name => Name_Range,
+                      Expressions    => New_List (
+                        Make_Integer_Literal (Loc, J))));
+               end loop;
+
+               Indic :=
+                 Make_Subtype_Indication (Loc,
+                   Subtype_Mark => New_Occurrence_Of (Subt, Loc),
+                   Constraint   =>
+                     Make_Index_Or_Discriminant_Constraint (Loc,
+                       Constraints => Constraints));
+            end;
+
+         --  KNOWN GAP: a target with side effects that is not a slice and
+         --  whose constraint is not static (a component whose subtype
+         --  depends on a discriminant, in a prefix with side effects): the
+         --  source is not captured.
+
+         else
+            return False;
+         end if;
       end if;
 
       --  Generate:
@@ -710,14 +795,16 @@ package body Optional_Objects is
          Append_New_Elmt (Tmp, Movable_Temporaries);
       end if;
 
+      Append_To (Decls,
+        Make_Object_Declaration (Loc,
+          Defining_Identifier => Tmp,
+          Constant_Present    => not Is_Optional_Wrapper (Typ),
+          Object_Definition   => Indic,
+          Expression          => Rhs));
+
       Blk :=
         Make_Block_Statement (Loc,
-          Declarations               => New_List (
-            Make_Object_Declaration (Loc,
-              Defining_Identifier => Tmp,
-              Constant_Present    => not Is_Optional_Wrapper (Typ),
-              Object_Definition   => New_Occurrence_Of (Subt, Loc),
-              Expression          => Rhs)),
+          Declarations               => Decls,
           Handled_Statement_Sequence =>
             Make_Handled_Sequence_Of_Statements (Loc,
               Statements => New_List (
@@ -729,149 +816,6 @@ package body Optional_Objects is
       Analyze (N);
       return True;
    end Capture_Assignment_Source;
-
-   -----------------------------
-   -- Check_Optional_Renaming --
-   -----------------------------
-
-   procedure Check_Optional_Renaming (N : Node_Id) is
-   begin
-      if Null_Inclusions_Used
-        and then (Comes_From_Source (N)
-                   or else Present (Corresponding_Generic_Association (N)))
-        and then Has_Optional_Dereference (Name (N))
-      then
-         Error_Msg_N ("cannot rename part of optional object", Name (N));
-      end if;
-   end Check_Optional_Renaming;
-
-   ------------------------
-   -- Check_Wrapped_Type --
-   ------------------------
-
-   function Check_Wrapped_Type (Typ : Entity_Id; Loc : Source_Ptr)
-     return Boolean
-   is
-      procedure Error (Msg : String);
-      --  Post error message Msg at Loc
-
-      -----------
-      -- Error --
-      -----------
-
-      procedure Error (Msg : String) is
-      begin
-         Error_Msg (Msg, Loc);
-      end Error;
-
-   --  Start of processing for Check_Wrapped_Type
-
-   begin
-      if Is_Optional_Wrapper (Typ) then
-         Error ("null inclusion not allowed for subtype that includes null");
-
-      elsif Is_Class_Wide_Type (Typ) then
-         Error ("null inclusion is not yet supported for class-wide types");
-
-      elsif Is_Tagged_Type (Typ) then
-         Error ("null inclusion is not yet supported for tagged types");
-
-      --  The kind of an incomplete type is known only when it is completed
-
-      elsif Is_Incomplete_Type (Typ) and then No (Full_View (Typ)) then
-         return True;
-
-      elsif Is_Task_Type (Typ) then
-         Error ("null inclusion is not yet supported for task types");
-
-      elsif Is_Protected_Type (Typ) then
-         Error ("null inclusion is not yet supported for protected types");
-
-      elsif Is_Access_Type (Typ) then
-         Error ("null inclusion is not yet supported for access types");
-
-      elsif Is_Elementary_Type (Typ) then
-         Error ("null inclusion is not yet supported for elementary types");
-
-      elsif Is_Private_Type (Typ) or else Has_Private_Declaration (Typ) then
-         Error ("null inclusion is not yet supported for private types");
-
-      elsif Is_Limited_Type (Typ) then
-         Error ("null inclusion is not yet supported for limited types");
-
-      elsif not Is_Record_Type (Typ) and then not Is_Array_Type (Typ) then
-         Error ("null inclusion is not yet supported for this type");
-
-      else
-         return True;
-      end if;
-
-      return False;
-   end Check_Wrapped_Type;
-
-   ------------------------------
-   -- Check_Optional_Attribute --
-   ------------------------------
-
-   function Check_Optional_Attribute
-     (N   : Node_Id;
-      Typ : Entity_Id) return Boolean
-   is
-      Attr : constant Attribute_Id := Get_Attribute_Id (Attribute_Name (N));
-
-   begin
-      if not Null_Inclusions_Used or else not Comes_From_Source (N) then
-         return True;
-      end if;
-
-      case Attr is
-         when Attribute_Access
-            | Attribute_Unchecked_Access
-            | Attribute_Unrestricted_Access
-         =>
-            if Has_Optional_Dereference (Prefix (N)) then
-               Error_Msg_N
-                 ("cannot take access of part of optional object",
-                  Prefix (N));
-               return False;
-            end if;
-
-         when Attribute_Image
-            | Attribute_Img
-            | Attribute_Input
-            | Attribute_Output
-            | Attribute_Put_Image
-            | Attribute_Read
-            | Attribute_Wide_Image
-            | Attribute_Wide_Wide_Image
-            | Attribute_Write
-         =>
-            if not In_Instance
-              and then Present (Typ)
-              and then Is_Type (Typ)
-              and then Has_Default_Optional_Part (Typ, Attr)
-            then
-               Error_Msg_Name_1 := Attribute_Name (N);
-
-               if Is_Optional_Wrapper (Typ) then
-                  Error_Msg_N
-                    ("attribute % is not yet supported for optional objects",
-                     N);
-               else
-                  Error_Msg_NE
-                    ("attribute % is not yet supported for type & with "
-                     & "optional components", N, Typ);
-               end if;
-
-               return False;
-            end if;
-
-         when others =>
-            null;
-      end case;
-
-      return True;
-   end Check_Optional_Attribute;
 
    ----------------------------
    -- Check_Optional_Actuals --
@@ -1127,34 +1071,69 @@ package body Optional_Objects is
       end;
    end Check_Optional_Actuals;
 
-   -----------------------------
-   -- Check_Optional_Equality --
-   -----------------------------
+   ------------------------------
+   -- Check_Optional_Attribute --
+   ------------------------------
 
-   procedure Check_Optional_Equality (Designator : Entity_Id) is
-      Formal : Entity_Id;
+   function Check_Optional_Attribute
+     (N   : Node_Id;
+      Typ : Entity_Id) return Boolean
+   is
+      Attr : constant Attribute_Id := Get_Attribute_Id (Attribute_Name (N));
 
    begin
-      if Null_Inclusions_Used
-        and then Comes_From_Source (Designator)
-        and then Chars (Designator) in Name_Op_Eq | Name_Op_Ne
-      then
-         Formal := First_Formal (Designator);
-         while Present (Formal) loop
-            if Present (Etype (Formal))
-              and then Is_Type (Etype (Formal))
-              and then Is_Optional_Wrapper (Etype (Formal))
-            then
+      if not Null_Inclusions_Used or else not Comes_From_Source (N) then
+         return True;
+      end if;
+
+      case Attr is
+         when Attribute_Access
+            | Attribute_Unchecked_Access
+            | Attribute_Unrestricted_Access
+         =>
+            if Has_Optional_Dereference (Prefix (N)) then
                Error_Msg_N
-                 ("user-defined equality on optional objects is not yet "
-                  & "supported", Designator);
-               return;
+                 ("cannot take access of part of optional object",
+                  Prefix (N));
+               return False;
             end if;
 
-            Next_Formal (Formal);
-         end loop;
-      end if;
-   end Check_Optional_Equality;
+         when Attribute_Image
+            | Attribute_Img
+            | Attribute_Input
+            | Attribute_Output
+            | Attribute_Put_Image
+            | Attribute_Read
+            | Attribute_Wide_Image
+            | Attribute_Wide_Wide_Image
+            | Attribute_Write
+         =>
+            if not In_Instance
+              and then Present (Typ)
+              and then Is_Type (Typ)
+              and then Has_Default_Optional_Part (Typ, Attr)
+            then
+               Error_Msg_Name_1 := Attribute_Name (N);
+
+               if Is_Optional_Wrapper (Typ) then
+                  Error_Msg_N
+                    ("attribute % is not yet supported for optional objects",
+                     N);
+               else
+                  Error_Msg_NE
+                    ("attribute % is not yet supported for type & with "
+                     & "optional components", N, Typ);
+               end if;
+
+               return False;
+            end if;
+
+         when others =>
+            null;
+      end case;
+
+      return True;
+   end Check_Optional_Attribute;
 
    -------------------------------
    -- Check_Optional_Completion --
@@ -1308,6 +1287,114 @@ package body Optional_Objects is
       end loop;
    end Check_Optional_Conformance;
 
+   -----------------------------
+   -- Check_Optional_Equality --
+   -----------------------------
+
+   procedure Check_Optional_Equality (Designator : Entity_Id) is
+      Formal : Entity_Id;
+
+   begin
+      if Null_Inclusions_Used
+        and then Comes_From_Source (Designator)
+        and then Chars (Designator) in Name_Op_Eq | Name_Op_Ne
+      then
+         Formal := First_Formal (Designator);
+         while Present (Formal) loop
+            if Present (Etype (Formal))
+              and then Is_Type (Etype (Formal))
+              and then Is_Optional_Wrapper (Etype (Formal))
+            then
+               Error_Msg_N
+                 ("user-defined equality on optional objects is not yet "
+                  & "supported", Designator);
+               return;
+            end if;
+
+            Next_Formal (Formal);
+         end loop;
+      end if;
+   end Check_Optional_Equality;
+
+   -----------------------------
+   -- Check_Optional_Renaming --
+   -----------------------------
+
+   procedure Check_Optional_Renaming (N : Node_Id) is
+   begin
+      if Null_Inclusions_Used
+        and then (Comes_From_Source (N)
+                   or else Present (Corresponding_Generic_Association (N)))
+        and then Has_Optional_Dereference (Name (N))
+      then
+         Error_Msg_N ("cannot rename part of optional object", Name (N));
+      end if;
+   end Check_Optional_Renaming;
+
+   ------------------------
+   -- Check_Wrapped_Type --
+   ------------------------
+
+   function Check_Wrapped_Type (Typ : Entity_Id; Loc : Source_Ptr)
+     return Boolean
+   is
+      procedure Error (Msg : String);
+      --  Post error message Msg at Loc
+
+      -----------
+      -- Error --
+      -----------
+
+      procedure Error (Msg : String) is
+      begin
+         Error_Msg (Msg, Loc);
+      end Error;
+
+   --  Start of processing for Check_Wrapped_Type
+
+   begin
+      if Is_Optional_Wrapper (Typ) then
+         Error ("null inclusion not allowed for subtype that includes null");
+
+      elsif Is_Class_Wide_Type (Typ) then
+         Error ("null inclusion is not yet supported for class-wide types");
+
+      elsif Is_Tagged_Type (Typ) then
+         Error ("null inclusion is not yet supported for tagged types");
+
+      --  The kind of an incomplete type is known only when it is completed
+
+      elsif Is_Incomplete_Type (Typ) and then No (Full_View (Typ)) then
+         return True;
+
+      elsif Is_Task_Type (Typ) then
+         Error ("null inclusion is not yet supported for task types");
+
+      elsif Is_Protected_Type (Typ) then
+         Error ("null inclusion is not yet supported for protected types");
+
+      elsif Is_Access_Type (Typ) then
+         Error ("null inclusion is not yet supported for access types");
+
+      elsif Is_Elementary_Type (Typ) then
+         Error ("null inclusion is not yet supported for elementary types");
+
+      elsif Is_Private_Type (Typ) or else Has_Private_Declaration (Typ) then
+         Error ("null inclusion is not yet supported for private types");
+
+      elsif Is_Limited_Type (Typ) then
+         Error ("null inclusion is not yet supported for limited types");
+
+      elsif not Is_Record_Type (Typ) and then not Is_Array_Type (Typ) then
+         Error ("null inclusion is not yet supported for this type");
+
+      else
+         return True;
+      end if;
+
+      return False;
+   end Check_Wrapped_Type;
+
    -------------------------------
    -- Complete_Optional_Wrapper --
    -------------------------------
@@ -1332,6 +1419,37 @@ package body Optional_Objects is
 
       Ignore := Check_Wrapped_Type (Full_T, Sloc (W));
    end Complete_Optional_Wrapper;
+
+   ----------------------
+   -- Existing_Wrapper --
+   ----------------------
+
+   function Existing_Wrapper (Typ : Entity_Id) return Entity_Id is
+      W : Entity_Id := Optional_Wrapper (Typ);
+
+   begin
+      if No (W) and then Present (Incomplete_View (Typ)) then
+         W := Optional_Wrapper (Incomplete_View (Typ));
+      end if;
+
+      --  A wrapper declared in a subprogram, block or task body can only be
+      --  used while that dynamic scope is active (the wrapper is not used by
+      --  name, so its visibility does not matter).
+
+      if Present (W)
+        and then not Is_Library_Level_Entity (W)
+        and then not In_Open_Scopes (Enclosing_Dynamic_Scope (W))
+      then
+         return Empty;
+
+      --  A wrapper declared in an ignored Ghost scope is removed with it
+
+      elsif Present (W) and then In_Ignored_Ghost_Scope (W) then
+         return Empty;
+      end if;
+
+      return W;
+   end Existing_Wrapper;
 
    --------------------------------
    -- Expand_Optional_Assignment --
@@ -1513,44 +1631,6 @@ package body Optional_Objects is
       Analyze (N);
    end Expand_Optional_Assignment;
 
-   ------------------------------------
-   -- Expand_Owned_Source_Assignment --
-   ------------------------------------
-
-   procedure Expand_Owned_Source_Assignment (N : Node_Id) is
-      Loc : constant Source_Ptr := Sloc (N);
-      Lhs : constant Node_Id    := Name (N);
-      Rhs : constant Node_Id    := Expression (N);
-      Tmp : constant Entity_Id  := Make_Temporary (Loc, 'S', Rhs);
-
-   begin
-      --  Generate:
-      --    declare
-      --       Tmp : <type of Rhs> := Rhs;
-      --    begin
-      --       Lhs := Tmp;
-      --    end;
-
-      --  The new assignment is not processed again: its source is a part of
-      --  a stand-alone object that is not reached through a dereference.
-
-      Rewrite (N,
-        Make_Block_Statement (Loc,
-          Declarations               => New_List (
-            Make_Object_Declaration (Loc,
-              Defining_Identifier => Tmp,
-              Object_Definition   => New_Occurrence_Of (Etype (Rhs), Loc),
-              Expression          => Rhs)),
-          Handled_Statement_Sequence =>
-            Make_Handled_Sequence_Of_Statements (Loc,
-              Statements => New_List (
-                Make_Assignment_Statement (Loc,
-                  Name       => Lhs,
-                  Expression => New_Occurrence_Of (Tmp, Loc))))));
-
-      Analyze (N);
-   end Expand_Owned_Source_Assignment;
-
    ------------------------------
    -- Expand_Optional_Equality --
    ------------------------------
@@ -1638,36 +1718,43 @@ package body Optional_Objects is
       Analyze_And_Resolve (N, Typ);
    end Expand_Optional_Equality;
 
-   ----------------------
-   -- Existing_Wrapper --
-   ----------------------
+   ------------------------------------
+   -- Expand_Owned_Source_Assignment --
+   ------------------------------------
 
-   function Existing_Wrapper (Typ : Entity_Id) return Entity_Id is
-      W : Entity_Id := Optional_Wrapper (Typ);
+   procedure Expand_Owned_Source_Assignment (N : Node_Id) is
+      Loc : constant Source_Ptr := Sloc (N);
+      Lhs : constant Node_Id    := Name (N);
+      Rhs : constant Node_Id    := Expression (N);
+      Tmp : constant Entity_Id  := Make_Temporary (Loc, 'S', Rhs);
 
    begin
-      if No (W) and then Present (Incomplete_View (Typ)) then
-         W := Optional_Wrapper (Incomplete_View (Typ));
-      end if;
+      --  Generate:
+      --    declare
+      --       Tmp : <type of Rhs> := Rhs;
+      --    begin
+      --       Lhs := Tmp;
+      --    end;
 
-      --  A wrapper declared in a subprogram, block or task body can only be
-      --  used while that dynamic scope is active (the wrapper is not used by
-      --  name, so its visibility does not matter).
+      --  The new assignment is not processed again: its source is a part of
+      --  a stand-alone object that is not reached through a dereference.
 
-      if Present (W)
-        and then not Is_Library_Level_Entity (W)
-        and then not In_Open_Scopes (Enclosing_Dynamic_Scope (W))
-      then
-         return Empty;
+      Rewrite (N,
+        Make_Block_Statement (Loc,
+          Declarations               => New_List (
+            Make_Object_Declaration (Loc,
+              Defining_Identifier => Tmp,
+              Object_Definition   => New_Occurrence_Of (Etype (Rhs), Loc),
+              Expression          => Rhs)),
+          Handled_Statement_Sequence =>
+            Make_Handled_Sequence_Of_Statements (Loc,
+              Statements => New_List (
+                Make_Assignment_Statement (Loc,
+                  Name       => Lhs,
+                  Expression => New_Occurrence_Of (Tmp, Loc))))));
 
-      --  A wrapper declared in an ignored Ghost scope is removed with it
-
-      elsif Present (W) and then In_Ignored_Ghost_Scope (W) then
-         return Empty;
-      end if;
-
-      return W;
-   end Existing_Wrapper;
+      Analyze (N);
+   end Expand_Owned_Source_Assignment;
 
    -------------------------------
    -- Has_Default_Optional_Part --
@@ -1931,23 +2018,76 @@ package body Optional_Objects is
    end Has_Optional_Dereference;
 
    ----------------------------
-   -- In_Ignored_Ghost_Scope --
+   -- Hoist_Optional_Indexes --
    ----------------------------
 
-   function In_Ignored_Ghost_Scope (E : Entity_Id) return Boolean is
-      S : Entity_Id := Scope (E);
+   procedure Hoist_Optional_Indexes (N : Node_Id) is
+      Hoisted : Boolean := False;
+
+      procedure Hoist (Expr : Node_Id);
+      --  Evaluate Expr into a temporary if it may have side effects
+
+      -----------
+      -- Hoist --
+      -----------
+
+      procedure Hoist (Expr : Node_Id) is
+      begin
+         if Present (Expr)
+           and then Nkind (Expr) in N_Subexpr
+           and then not Side_Effect_Free (Expr)
+         then
+            Remove_Side_Effects (Expr);
+            Hoisted := True;
+         end if;
+      end Hoist;
+
+      --  Local variables
+
+      Expr : Node_Id;
+
+   --  Start of processing for Hoist_Optional_Indexes
 
    begin
-      while Present (S) and then S /= Standard_Standard loop
-         if Is_Ignored_Ghost_Entity (S) then
-            return True;
-         end if;
+      if not Expander_Active
+        or else not Null_Inclusions_Used
+        or else not (Has_Optional_Dereference (Prefix (N))
+                      or else (Present (Etype (N))
+                                and then Is_Optional_Wrapper (Etype (N))))
+      then
+         return;
+      end if;
 
-         S := Scope (S);
-      end loop;
+      if Nkind (N) = N_Indexed_Component then
+         Expr := First (Expressions (N));
+         while Present (Expr) loop
+            Hoist (Expr);
+            Next (Expr);
+         end loop;
 
-      return False;
-   end In_Ignored_Ghost_Scope;
+      --  The bounds of a slice are resolved (with the index type of the
+      --  prefix, as in Sem_Res.Resolve_Slice) before the prefix, so that
+      --  the actual subtype of the prefix is not built before they are
+      --  evaluated.
+
+      elsif Nkind (N) = N_Slice
+        and then Nkind (Discrete_Range (N)) = N_Range
+        and then not Is_Overloaded (Prefix (N))
+        and then Is_Array_Type (Etype (Prefix (N)))
+        and then
+          (not Has_No_Side_Effects (Low_Bound (Discrete_Range (N)))
+            or else not Has_No_Side_Effects (High_Bound (Discrete_Range (N))))
+      then
+         Resolve (Discrete_Range (N),
+           Base_Type (Etype (First_Index (Etype (Prefix (N))))));
+         Hoist (Low_Bound (Discrete_Range (N)));
+         Hoist (High_Bound (Discrete_Range (N)));
+      end if;
+
+      if Hoisted then
+         Recheck_Optional_Dereferences (Prefix (N));
+      end if;
+   end Hoist_Optional_Indexes;
 
    ---------------------
    -- In_Current_Unit --
@@ -1982,6 +2122,25 @@ package body Optional_Objects is
       return Nkind (Unit (CU)) in N_Package_Body | N_Subprogram_Body
         and then Spec_Lib_Unit (CU) = Cunit (Typ_Unit);
    end In_Current_Unit;
+
+   ----------------------------
+   -- In_Ignored_Ghost_Scope --
+   ----------------------------
+
+   function In_Ignored_Ghost_Scope (E : Entity_Id) return Boolean is
+      S : Entity_Id := Scope (E);
+
+   begin
+      while Present (S) and then S /= Standard_Standard loop
+         if Is_Ignored_Ghost_Entity (S) then
+            return True;
+         end if;
+
+         S := Scope (S);
+      end loop;
+
+      return False;
+   end In_Ignored_Ghost_Scope;
 
    ---------------------
    -- Insertion_Point --
@@ -2131,6 +2290,19 @@ package body Optional_Objects is
         and then Is_Optional_Wrapper (Etype (Prefix (Prefix (N))));
    end Is_Optional_Dereference;
 
+   -----------------------------------
+   -- Is_Optional_Wrapper_Reference --
+   -----------------------------------
+
+   function Is_Optional_Wrapper_Reference (N : Node_Id) return Boolean is
+   begin
+      return Nkind (N) in N_Identifier | N_Expanded_Name
+        and then not Comes_From_Source (N)
+        and then Present (Entity (N))
+        and then Is_Type (Entity (N))
+        and then Is_Optional_Wrapper (Entity (N));
+   end Is_Optional_Wrapper_Reference;
+
    ---------------------
    -- Is_Risky_Actual --
    ---------------------
@@ -2152,19 +2324,6 @@ package body Optional_Objects is
         and then (Ekind (F) /= E_In_Parameter
                    or else not Is_Elementary_Type (Etype (F)));
    end Is_Risky_Actual;
-
-   -----------------------------------
-   -- Is_Optional_Wrapper_Reference --
-   -----------------------------------
-
-   function Is_Optional_Wrapper_Reference (N : Node_Id) return Boolean is
-   begin
-      return Nkind (N) in N_Identifier | N_Expanded_Name
-        and then not Comes_From_Source (N)
-        and then Present (Entity (N))
-        and then Is_Type (Entity (N))
-        and then Is_Optional_Wrapper (Entity (N));
-   end Is_Optional_Wrapper_Reference;
 
    ----------------------------
    -- Is_Statement_Temporary --
@@ -2232,78 +2391,6 @@ package body Optional_Objects is
                    Scope_Stack.Table (Scope_Stack.Last).Actions_To_Be_Wrapped
                      (Before);
    end Is_Statement_Temporary;
-
-   ----------------------------
-   -- Hoist_Optional_Indexes --
-   ----------------------------
-
-   procedure Hoist_Optional_Indexes (N : Node_Id) is
-      Hoisted : Boolean := False;
-
-      procedure Hoist (Expr : Node_Id);
-      --  Evaluate Expr into a temporary if it may have side effects
-
-      -----------
-      -- Hoist --
-      -----------
-
-      procedure Hoist (Expr : Node_Id) is
-      begin
-         if Present (Expr)
-           and then Nkind (Expr) in N_Subexpr
-           and then not Side_Effect_Free (Expr)
-         then
-            Remove_Side_Effects (Expr);
-            Hoisted := True;
-         end if;
-      end Hoist;
-
-      --  Local variables
-
-      Expr : Node_Id;
-
-   --  Start of processing for Hoist_Optional_Indexes
-
-   begin
-      if not Expander_Active
-        or else not Null_Inclusions_Used
-        or else not (Has_Optional_Dereference (Prefix (N))
-                      or else (Present (Etype (N))
-                                and then Is_Optional_Wrapper (Etype (N))))
-      then
-         return;
-      end if;
-
-      if Nkind (N) = N_Indexed_Component then
-         Expr := First (Expressions (N));
-         while Present (Expr) loop
-            Hoist (Expr);
-            Next (Expr);
-         end loop;
-
-      --  The bounds of a slice are resolved (with the index type of the
-      --  prefix, as in Sem_Res.Resolve_Slice) before the prefix, so that
-      --  the actual subtype of the prefix is not built before they are
-      --  evaluated.
-
-      elsif Nkind (N) = N_Slice
-        and then Nkind (Discrete_Range (N)) = N_Range
-        and then not Is_Overloaded (Prefix (N))
-        and then Is_Array_Type (Etype (Prefix (N)))
-        and then
-          (not Has_No_Side_Effects (Low_Bound (Discrete_Range (N)))
-            or else not Has_No_Side_Effects (High_Bound (Discrete_Range (N))))
-      then
-         Resolve (Discrete_Range (N),
-           Base_Type (Etype (First_Index (Etype (Prefix (N))))));
-         Hoist (Low_Bound (Discrete_Range (N)));
-         Hoist (High_Bound (Discrete_Range (N)));
-      end if;
-
-      if Hoisted then
-         Recheck_Optional_Dereferences (Prefix (N));
-      end if;
-   end Hoist_Optional_Indexes;
 
    --------------------------
    -- Legal_Null_Inclusion --
@@ -2602,6 +2689,60 @@ package body Optional_Objects is
             New_Occurrence_Of (Optional_Wrapper_Equality (W), Sloc (Lhs)),
           Parameter_Associations => New_List (Lhs, Rhs));
    end Make_Optional_Equality_Call;
+
+   -------------------------------
+   -- Make_Optional_Null_Checks --
+   -------------------------------
+
+   function Make_Optional_Null_Checks (Nam : Node_Id) return List_Id is
+      Checks : constant List_Id := New_List;
+      P      : Node_Id := Nam;
+      Owner  : Node_Id;
+
+   begin
+      loop
+         case Nkind (P) is
+            when N_Indexed_Component
+               | N_Selected_Component
+               | N_Slice
+            =>
+               P := Prefix (P);
+
+            when N_Qualified_Expression
+               | N_Type_Conversion
+               | N_Unchecked_Type_Conversion
+            =>
+               P := Expression (P);
+
+            when N_Explicit_Dereference =>
+               Owner := Optional_Deref_Owner (P);
+               exit when No (Owner);
+
+               --  Generate:
+               --    [constraint_error when Owner._p = null]
+
+               if not Access_Checks_Suppressed
+                        (Optional_Access_Type (Etype (Owner)))
+               then
+                  Prepend_To (Checks,
+                    Make_Raise_Constraint_Error (Sloc (P),
+                      Condition =>
+                        Make_Op_Eq (Sloc (P),
+                          Left_Opnd  =>
+                            Make_Component_Ref (New_Copy_Tree (Owner)),
+                          Right_Opnd => Make_Null (Sloc (P))),
+                      Reason    => CE_Access_Check_Failed));
+               end if;
+
+               P := Owner;
+
+            when others =>
+               exit;
+         end case;
+      end loop;
+
+      return Checks;
+   end Make_Optional_Null_Checks;
 
    -------------------------
    -- Make_Wrapper_Bodies --
@@ -2905,147 +3046,6 @@ package body Optional_Objects is
       return Etype (First_Component (Base_Type (W)));
    end Optional_Access_Type;
 
-   ----------------------------
-   -- Optional_Conversion_OK --
-   ----------------------------
-
-   function Optional_Conversion_OK (Typ : Entity_Id; N : Node_Id)
-     return Boolean
-   is
-      I  : Interp_Index;
-      It : Interp;
-
-   begin
-      --  The implicit allocation of a copy is not a variable, it cannot be
-      --  the actual of an out or in out parameter.
-
-      if Present (Typ)
-        and then Is_Optional_Wrapper (Typ)
-        and then Is_Actual_Out_Or_In_Out_Parameter (N)
-      then
-         return False;
-
-      --  An aggregate whose expected type is not a wrapper type is never
-      --  converted: it is an aggregate of that type (an aggregate expected
-      --  as a wrapper is handled by Resolve_Optional_Conversion).
-
-      elsif Nkind (N) in N_Aggregate
-                       | N_Delta_Aggregate
-                       | N_Extension_Aggregate
-        and then not Is_Optional_Wrapper (Typ)
-      then
-         return False;
-
-      elsif not Is_Overloaded (N) then
-         return Optional_Types_Compatible (Typ, Etype (N));
-
-      --  If N is overloaded and a wrapper is expected, the interpretation
-      --  is chosen when the qualified expression T'(N) is resolved (see
-      --  Resolve_Optional_Conversion).
-
-      elsif Present (Typ) and then Is_Optional_Wrapper (Typ) then
-         Get_First_Interp (N, I, It);
-         while Present (It.Typ) loop
-            if Optional_Types_Compatible (Typ, It.Typ) then
-               return True;
-            end if;
-
-            Get_Next_Interp (I, It);
-         end loop;
-      end if;
-
-      return False;
-   end Optional_Conversion_OK;
-
-   -------------------------------
-   -- Make_Optional_Null_Checks --
-   -------------------------------
-
-   function Make_Optional_Null_Checks (Nam : Node_Id) return List_Id is
-      Checks : constant List_Id := New_List;
-      P      : Node_Id := Nam;
-      Owner  : Node_Id;
-
-   begin
-      loop
-         case Nkind (P) is
-            when N_Indexed_Component
-               | N_Selected_Component
-               | N_Slice
-            =>
-               P := Prefix (P);
-
-            when N_Qualified_Expression
-               | N_Type_Conversion
-               | N_Unchecked_Type_Conversion
-            =>
-               P := Expression (P);
-
-            when N_Explicit_Dereference =>
-               Owner := Optional_Deref_Owner (P);
-               exit when No (Owner);
-
-               --  Generate:
-               --    [constraint_error when Owner._p = null]
-
-               if not Access_Checks_Suppressed
-                        (Optional_Access_Type (Etype (Owner)))
-               then
-                  Prepend_To (Checks,
-                    Make_Raise_Constraint_Error (Sloc (P),
-                      Condition =>
-                        Make_Op_Eq (Sloc (P),
-                          Left_Opnd  =>
-                            Make_Component_Ref (New_Copy_Tree (Owner)),
-                          Right_Opnd => Make_Null (Sloc (P))),
-                      Reason    => CE_Access_Check_Failed));
-               end if;
-
-               P := Owner;
-
-            when others =>
-               exit;
-         end case;
-      end loop;
-
-      return Checks;
-   end Make_Optional_Null_Checks;
-
-   --------------------------
-   -- Optional_Deref_Owner --
-   --------------------------
-
-   function Optional_Deref_Owner (D : Node_Id) return Node_Id is
-      P : Node_Id;
-
-   begin
-      if Nkind (D) /= N_Explicit_Dereference then
-         return Empty;
-
-      elsif Is_Optional_Dereference (D) then
-         return Prefix (Prefix (D));
-      end if;
-
-      --  The side effects of P._p may have been removed by the check of the
-      --  dereference, leaving Rnn.all
-
-      P := Prefix (D);
-
-      if Is_Rewrite_Substitution (P) then
-         P := Original_Node (P);
-
-         if Nkind (P) = N_Selected_Component
-           and then Chars (Selector_Name (P)) = Wrapper_Component_Name
-           and then Present (Etype (Prefix (P)))
-           and then Is_Optional_Wrapper (Etype (Prefix (P)))
-         then
-            return Prefix (P);
-         end if;
-      end if;
-
-      return Empty;
-   end Optional_Deref_Owner;
-
    -------------------------------
    -- Optional_Conditional_Type --
    -------------------------------
@@ -3103,6 +3103,93 @@ package body Optional_Objects is
       return Empty;
    end Optional_Conditional_Type;
 
+   ----------------------------
+   -- Optional_Conversion_OK --
+   ----------------------------
+
+   function Optional_Conversion_OK (Typ : Entity_Id; N : Node_Id)
+     return Boolean
+   is
+      I  : Interp_Index;
+      It : Interp;
+
+   begin
+      --  The implicit allocation of a copy is not a variable, it cannot be
+      --  the actual of an out or in out parameter.
+
+      if Present (Typ)
+        and then Is_Optional_Wrapper (Typ)
+        and then Is_Actual_Out_Or_In_Out_Parameter (N)
+      then
+         return False;
+
+      --  An aggregate whose expected type is not a wrapper type is never
+      --  converted: it is an aggregate of that type (an aggregate expected
+      --  as a wrapper is handled by Resolve_Optional_Conversion).
+
+      elsif Nkind (N) in N_Aggregate
+                       | N_Delta_Aggregate
+                       | N_Extension_Aggregate
+        and then not Is_Optional_Wrapper (Typ)
+      then
+         return False;
+
+      elsif not Is_Overloaded (N) then
+         return Optional_Types_Compatible (Typ, Etype (N));
+
+      --  If N is overloaded and a wrapper is expected, the interpretation
+      --  is chosen when the qualified expression T'(N) is resolved (see
+      --  Resolve_Optional_Conversion).
+
+      elsif Present (Typ) and then Is_Optional_Wrapper (Typ) then
+         Get_First_Interp (N, I, It);
+         while Present (It.Typ) loop
+            if Optional_Types_Compatible (Typ, It.Typ) then
+               return True;
+            end if;
+
+            Get_Next_Interp (I, It);
+         end loop;
+      end if;
+
+      return False;
+   end Optional_Conversion_OK;
+
+   --------------------------
+   -- Optional_Deref_Owner --
+   --------------------------
+
+   function Optional_Deref_Owner (D : Node_Id) return Node_Id is
+      P : Node_Id;
+
+   begin
+      if Nkind (D) /= N_Explicit_Dereference then
+         return Empty;
+
+      elsif Is_Optional_Dereference (D) then
+         return Prefix (Prefix (D));
+      end if;
+
+      --  The side effects of P._p may have been removed by the check of the
+      --  dereference, leaving Rnn.all
+
+      P := Prefix (D);
+
+      if Is_Rewrite_Substitution (P) then
+         P := Original_Node (P);
+
+         if Nkind (P) = N_Selected_Component
+           and then Chars (Selector_Name (P)) = Wrapper_Component_Name
+           and then Present (Etype (Prefix (P)))
+           and then Is_Optional_Wrapper (Etype (Prefix (P)))
+         then
+            return Prefix (P);
+         end if;
+      end if;
+
+      return Empty;
+   end Optional_Deref_Owner;
+
    ------------------------------
    -- Optional_Designated_Type --
    ------------------------------
@@ -3111,6 +3198,15 @@ package body Optional_Objects is
    begin
       return Designated_Type (Optional_Access_Type (W));
    end Optional_Designated_Type;
+
+   ---------------------------
+   -- Optional_Objects_Used --
+   ---------------------------
+
+   function Optional_Objects_Used return Boolean is
+   begin
+      return Null_Inclusions_Used;
+   end Optional_Objects_Used;
 
    -------------------------------
    -- Optional_Types_Compatible --
@@ -3139,15 +3235,6 @@ package body Optional_Objects is
          return False;
       end if;
    end Optional_Types_Compatible;
-
-   ---------------------------
-   -- Optional_Objects_Used --
-   ---------------------------
-
-   function Optional_Objects_Used return Boolean is
-   begin
-      return Null_Inclusions_Used;
-   end Optional_Objects_Used;
 
    ----------------------------
    -- Order_Optional_Actuals --
@@ -3271,6 +3358,61 @@ package body Optional_Objects is
       end if;
    end Process_Null_Inclusion;
 
+   -----------------------------------
+   -- Recheck_Optional_Dereferences --
+   -----------------------------------
+
+   procedure Recheck_Optional_Dereferences (N : Node_Id) is
+      Derefs : Elist_Id := No_Elist;
+
+      function Collect (Nod : Node_Id) return Traverse_Result;
+      --  Record Nod if it is the dereference of an optional object
+
+      -------------
+      -- Collect --
+      -------------
+
+      function Collect (Nod : Node_Id) return Traverse_Result is
+      begin
+         if Present (Optional_Deref_Owner (Nod)) then
+            Append_New_Elmt (Nod, Derefs);
+         end if;
+
+         return OK;
+      end Collect;
+
+      procedure Collect_All is new Traverse_Proc (Collect);
+
+      Elmt : Elmt_Id;
+      Rev  : Elist_Id := No_Elist;
+
+   --  Start of processing for Recheck_Optional_Dereferences
+
+   begin
+      Collect_All (N);
+
+      --  The traversal finds the outer dereferences of a prefix chain last
+
+      if Present (Derefs) then
+         Elmt := First_Elmt (Derefs);
+         while Present (Elmt) loop
+            if No (Rev) then
+               Rev := New_Elmt_List (Node (Elmt));
+            else
+               Prepend_Elmt (Node (Elmt), Rev);
+            end if;
+
+            Next_Elmt (Elmt);
+         end loop;
+
+         Elmt := First_Elmt (Rev);
+         while Present (Elmt) loop
+            Apply_Access_Check (Node (Elmt));
+            Next_Elmt (Elmt);
+         end loop;
+      end if;
+   end Recheck_Optional_Dereferences;
+
    ---------------------------------
    -- Resolve_Optional_Conversion --
    ---------------------------------
@@ -3386,110 +3528,6 @@ package body Optional_Objects is
       Analyze (P);
    end Rewrite_Optional_Prefix;
 
-   ------------------------------------
-   -- Unsupported_Optional_Attribute --
-   ------------------------------------
-
-   function Unsupported_Optional_Attribute (N : Node_Id) return Boolean is
-      P : constant Node_Id := Prefix (N);
-      T : Entity_Id;
-
-   begin
-      if not Null_Inclusions_Used
-        or else Nkind (N) /= N_Attribute_Reference
-        or else Get_Attribute_Id (Attribute_Name (N)) not in
-                  Attribute_Image
-                | Attribute_Img
-                | Attribute_Input
-                | Attribute_Output
-                | Attribute_Put_Image
-                | Attribute_Read
-                | Attribute_Wide_Image
-                | Attribute_Wide_Wide_Image
-                | Attribute_Write
-      then
-         return False;
-      end if;
-
-      if Is_Entity_Name (P) and then Is_Type (Entity (P)) then
-         T := Entity (P);
-      else
-         T := Etype (P);
-      end if;
-
-      return Present (T)
-        and then Has_Default_Optional_Part
-                   (T, Get_Attribute_Id (Attribute_Name (N)));
-   end Unsupported_Optional_Attribute;
-
-   ----------------------------
-   -- Wrapper_Component_Name --
-   ----------------------------
-
-   function Wrapper_Component_Name return Name_Id is
-   begin
-      if Component_Name = No_Name then
-         Component_Name := Name_Find ("_p");
-      end if;
-
-      return Component_Name;
-   end Wrapper_Component_Name;
-
-   -----------------------------------
-   -- Recheck_Optional_Dereferences --
-   -----------------------------------
-
-   procedure Recheck_Optional_Dereferences (N : Node_Id) is
-      Derefs : Elist_Id := No_Elist;
-
-      function Collect (Nod : Node_Id) return Traverse_Result;
-      --  Record Nod if it is the dereference of an optional object
-
-      -------------
-      -- Collect --
-      -------------
-
-      function Collect (Nod : Node_Id) return Traverse_Result is
-      begin
-         if Present (Optional_Deref_Owner (Nod)) then
-            Append_New_Elmt (Nod, Derefs);
-         end if;
-
-         return OK;
-      end Collect;
-
-      procedure Collect_All is new Traverse_Proc (Collect);
-
-      Elmt : Elmt_Id;
-      Rev  : Elist_Id := No_Elist;
-
-   --  Start of processing for Recheck_Optional_Dereferences
-
-   begin
-      Collect_All (N);
-
-      --  The traversal finds the outer dereferences of a prefix chain last
-
-      if Present (Derefs) then
-         Elmt := First_Elmt (Derefs);
-         while Present (Elmt) loop
-            if No (Rev) then
-               Rev := New_Elmt_List (Node (Elmt));
-            else
-               Prepend_Elmt (Node (Elmt), Rev);
-            end if;
-
-            Next_Elmt (Elmt);
-         end loop;
-
-         Elmt := First_Elmt (Rev);
-         while Present (Elmt) loop
-            Apply_Access_Check (Node (Elmt));
-            Next_Elmt (Elmt);
-         end loop;
-      end if;
-   end Recheck_Optional_Dereferences;
-
    -------------
    -- Root_Of --
    -------------
@@ -3604,6 +3642,55 @@ package body Optional_Objects is
 
       return No (Tgt.Obj) or else Tgt.Obj = Src.Obj;
    end Source_May_Be_Owned;
+
+   ------------------------------------
+   -- Unsupported_Optional_Attribute --
+   ------------------------------------
+
+   function Unsupported_Optional_Attribute (N : Node_Id) return Boolean is
+      P : constant Node_Id := Prefix (N);
+      T : Entity_Id;
+
+   begin
+      if not Null_Inclusions_Used
+        or else Nkind (N) /= N_Attribute_Reference
+        or else Get_Attribute_Id (Attribute_Name (N)) not in
+                  Attribute_Image
+                | Attribute_Img
+                | Attribute_Input
+                | Attribute_Output
+                | Attribute_Put_Image
+                | Attribute_Read
+                | Attribute_Wide_Image
+                | Attribute_Wide_Wide_Image
+                | Attribute_Write
+      then
+         return False;
+      end if;
+
+      if Is_Entity_Name (P) and then Is_Type (Entity (P)) then
+         T := Entity (P);
+      else
+         T := Etype (P);
+      end if;
+
+      return Present (T)
+        and then Has_Default_Optional_Part
+                   (T, Get_Attribute_Id (Attribute_Name (N)));
+   end Unsupported_Optional_Attribute;
+
+   ----------------------------
+   -- Wrapper_Component_Name --
+   ----------------------------
+
+   function Wrapper_Component_Name return Name_Id is
+   begin
+      if Component_Name = No_Name then
+         Component_Name := Name_Find ("_p");
+      end if;
+
+      return Component_Name;
+   end Wrapper_Component_Name;
 
    -------------------
    -- Wrapper_Scope --
