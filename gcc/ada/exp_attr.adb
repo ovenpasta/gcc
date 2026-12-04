@@ -2505,8 +2505,12 @@ package body Exp_Attr is
       if Unsupported_Optional_Attribute (N) then
          if Is_Procedure_Attribute_Name (Attribute_Name (N)) then
             Rewrite (N,
-              Make_Raise_Program_Error (Loc,
-                Reason => PE_Stream_Operation_Not_Allowed));
+              Make_Raise_Statement (Loc,
+                Name       =>
+                  New_Occurrence_Of (Standard_Program_Error, Loc),
+                Expression =>
+                  Make_String_Literal (Loc,
+                    "attribute not supported for optional objects")));
             Analyze (N);
          else
             Rewrite (N,
