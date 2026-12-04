@@ -85,6 +85,23 @@ package System.Optional_Pins is
    --  and raises Program_Error (see Raise_In_Use), and the block is finalized
    --  and freed when its last pin is removed. Otherwise return False.
 
+   function Group_Mark return Natural;
+   --  Return the current position in the group stack of the task (see
+   --  Pin_Group)
+
+   procedure Pin_Group (Block : Address);
+   --  Pin the block at address Block (nothing if Null_Address) and record
+   --  it on the group stack of the task, so that it is unpinned by Unpin_
+   --  Group. Used when the number of blocks to pin is not known statically
+   --  (the blocks owned by an array of records with optional components).
+
+   procedure Unpin_Group (Mark : Natural);
+   --  Unpin the blocks recorded on the group stack after position Mark (a
+   --  value returned by Group_Mark) and pop them. A block that was detached
+   --  and whose last pin is removed is not released (it leaks): this only
+   --  happens after an implicit release of a pinned block, which raised
+   --  Program_Error.
+
    procedure Raise_In_Use;
    pragma No_Return (Raise_In_Use);
    --  Raise Program_Error with the message "optional object is in use"

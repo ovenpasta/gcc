@@ -4770,11 +4770,20 @@ package body Optional_Objects is
       --  objects that record them, and to Unpins the statements that remove
       --  the pins.
 
+      function Gen_Group_Pins (C_Typ : Entity_Id; Ref : Node_Id)
+        return List_Id;
+      --  Return the statements that pin, on the group stack of the task (see
+      --  System.Optional_Pins.Pin_Group), each block owned directly by Ref, a
+      --  name of type C_Typ
+
       function Make_Body
         (Proc_Id : Entity_Id;
          Decls   : List_Id;
          Stmts   : List_Id) return Node_Id;
       --  Build the body of subprogram Proc_Id and link it with its spec
+
+      Uses_Group : Boolean := False;
+      --  Set by Gen_Child_Pins when it uses the group stack
 
       function Make_Pinned_Block
         (Stmts   : List_Id;
@@ -5121,15 +5130,203 @@ package body Optional_Objects is
                Append_List_To (Unpins, Unp_S);
             end;
 
-         --  KNOWN GAP: an array type whose components are composite with
-         --  optional parts. The blocks they own are not pinned during the copy
-         --  (a user-defined Adjust of the payload that releases one of them
-         --  is not detected).
+         --  An array type whose components are composite with optional
+         --  parts: the number of blocks is not known statically, they are
+         --  pinned on the group stack of the task (see Gen_Group_Pins).
 
          else
-            null;
+            Append_List_To (Pins, Gen_Group_Pins (U, Ref));
+            Uses_Group := True;
          end if;
       end Gen_Child_Pins;
+
+      --------------------
+      -- Gen_Group_Pins --
+      --------------------
+
+      function Gen_Group_Pins (C_Typ : Entity_Id; Ref : Node_Id)
+        return List_Id
+      is
+         U      : constant Entity_Id := Underlying_Type (C_Typ);
+         Result : constant List_Id   := New_List;
+
+         procedure Component_List_Pins (CL : Node_Id; Stmts : List_Id);
+         --  Append to Stmts the group pins of the components of record
+         --  component list CL
+
+         -------------------------
+         -- Component_List_Pins --
+         -------------------------
+
+         procedure Component_List_Pins (CL : Node_Id; Stmts : List_Id) is
+            Alts : List_Id;
+            Item : Node_Id;
+            Var  : Node_Id;
+            Vrt  : Node_Id;
+
+         begin
+            Item := First_Non_Pragma (Component_Items (CL));
+            while Present (Item) loop
+               if Nkind (Item) = N_Component_Declaration then
+                  Append_List_To (Stmts,
+                    Gen_Group_Pins
+                      (Etype (Defining_Identifier (Item)),
+                       Make_Selected_Component (Loc,
+                         Prefix        => New_Copy_Tree (Ref),
+                         Selector_Name =>
+                           Make_Identifier (Loc,
+                             Chars (Defining_Identifier (Item))))));
+               end if;
+
+               Next_Non_Pragma (Item);
+            end loop;
+
+            Vrt := Variant_Part (CL);
+
+            if Present (Vrt) then
+               Alts := New_List;
+               Var  := First_Non_Pragma (Variants (Vrt));
+               while Present (Var) loop
+                  declare
+                     Var_Stmts : constant List_Id := New_List;
+                  begin
+                     Component_List_Pins (Component_List (Var), Var_Stmts);
+
+                     if Is_Empty_List (Var_Stmts) then
+                        Append_To (Var_Stmts, Make_Null_Statement (Loc));
+                     end if;
+
+                     Append_To (Alts,
+                       Make_Case_Statement_Alternative (Loc,
+                         Discrete_Choices =>
+                           New_Copy_List_Tree (Discrete_Choices (Var)),
+                         Statements       => Var_Stmts));
+                  end;
+
+                  Next_Non_Pragma (Var);
+               end loop;
+
+               Append_To (Stmts,
+                 Make_Case_Statement (Loc,
+                   Expression   =>
+                     Make_Selected_Component (Loc,
+                       Prefix        => New_Copy_Tree (Ref),
+                       Selector_Name =>
+                         Make_Identifier (Loc, Chars (Name (Vrt)))),
+                   Alternatives => Alts));
+            end if;
+         end Component_List_Pins;
+
+         --  Local variables
+
+         Decl : Node_Id;
+
+      --  Start of processing for Gen_Group_Pins
+
+      begin
+         if No (U) then
+            null;
+
+         --  Generate:
+         --    if Ref._p /= null then
+         --       Pin_Group (Ref._p.all'Address);
+         --    end if;
+
+         elsif Is_Optional_Wrapper (U) then
+            Append_To (Result,
+              Make_If_Statement (Loc,
+                Condition       =>
+                  Make_Op_Ne (Loc,
+                    Left_Opnd  =>
+                      Make_Selected_Component (Loc,
+                        Prefix        => New_Copy_Tree (Ref),
+                        Selector_Name =>
+                          Make_Identifier (Loc, Wrapper_Component_Name)),
+                    Right_Opnd => Make_Null (Loc)),
+                Then_Statements => New_List (
+                  Make_Procedure_Call_Statement (Loc,
+                    Name                   =>
+                      New_Occurrence_Of (RTE (RE_Pin_Group), Loc),
+                    Parameter_Associations => New_List (
+                      Make_Block_Address
+                        (Make_Selected_Component (Loc,
+                           Prefix        => New_Copy_Tree (Ref),
+                           Selector_Name =>
+                             Make_Identifier
+                               (Loc, Wrapper_Component_Name))))))));
+
+         elsif not Has_Optional_Component (Base_Type (U)) then
+            null;
+
+         elsif Is_Record_Type (U) then
+            Decl := Parent (Base_Type (U));
+
+            while Nkind (Decl) = N_Full_Type_Declaration
+              and then Nkind (Type_Definition (Decl)) =
+                         N_Derived_Type_Definition
+              and then No (Record_Extension_Part (Type_Definition (Decl)))
+            loop
+               Decl :=
+                 Parent (Base_Type (Etype (Defining_Identifier (Decl))));
+            end loop;
+
+            if Nkind (Decl) = N_Full_Type_Declaration
+              and then Nkind (Type_Definition (Decl)) = N_Record_Definition
+              and then Present (Component_List (Type_Definition (Decl)))
+            then
+               Component_List_Pins
+                 (Component_List (Type_Definition (Decl)), Result);
+            end if;
+
+         --  Generate:
+         --    for J1 in Ref'Range (1) loop ...
+         --       <group pins of Ref (J1, ...)>
+         --    end loop;
+
+         elsif Is_Array_Type (U) then
+            declare
+               Dims  : constant Pos := Number_Dimensions (U);
+               Idx   : array (1 .. Dims) of Name_Id;
+               Elm   : constant Node_Id :=
+                 Make_Indexed_Component (Loc,
+                   Prefix      => New_Copy_Tree (Ref),
+                   Expressions => New_List);
+               Stmts : List_Id;
+
+            begin
+               for Dim in 1 .. Dims loop
+                  Idx (Dim) := New_Internal_Name ('J');
+                  Append_To (Expressions (Elm),
+                    Make_Identifier (Loc, Idx (Dim)));
+               end loop;
+
+               Stmts := Gen_Group_Pins (Component_Type (U), Elm);
+
+               for Dim in reverse 1 .. Dims loop
+                  Stmts := New_List (
+                    Make_Loop_Statement (Loc,
+                      Iteration_Scheme =>
+                        Make_Iteration_Scheme (Loc,
+                          Loop_Parameter_Specification =>
+                            Make_Loop_Parameter_Specification (Loc,
+                              Defining_Identifier         =>
+                                Make_Defining_Identifier (Loc, Idx (Dim)),
+                              Discrete_Subtype_Definition =>
+                                Make_Attribute_Reference (Loc,
+                                  Prefix         => New_Copy_Tree (Ref),
+                                  Attribute_Name => Name_Range,
+                                  Expressions    => New_List (
+                                    Make_Integer_Literal (Loc, Dim))))),
+                      Statements       => Stmts,
+                      End_Label        => Empty));
+               end loop;
+
+               Append_List_To (Result, Stmts);
+            end;
+         end if;
+
+         return Result;
+      end Gen_Group_Pins;
 
       ---------------
       -- Make_Body --
@@ -5282,6 +5479,34 @@ package body Optional_Objects is
                Decls  => Pin_Decls,
                Pins   => Pins,
                Unpins => Unpins);
+
+            --  Generate:
+            --    Mark : constant Natural := Group_Mark;   --  first
+            --    ...
+            --    Unpin_Group (Mark);                       --  in the cleanup
+
+            if Uses_Group then
+               declare
+                  Mark : constant Entity_Id := Make_Temporary (Loc, 'M');
+               begin
+                  Prepend_To (Pin_Decls,
+                    Make_Object_Declaration (Loc,
+                      Defining_Identifier => Mark,
+                      Constant_Present    => True,
+                      Object_Definition   =>
+                        New_Occurrence_Of (Standard_Natural, Loc),
+                      Expression          =>
+                        Make_Function_Call (Loc,
+                          Name =>
+                            New_Occurrence_Of (RTE (RE_Group_Mark), Loc))));
+                  Prepend_To (Unpins,
+                    Make_Procedure_Call_Statement (Loc,
+                      Name                   =>
+                        New_Occurrence_Of (RTE (RE_Unpin_Group), Loc),
+                      Parameter_Associations => New_List (
+                        New_Occurrence_Of (Mark, Loc))));
+               end;
+            end if;
 
             Append_To (Unpins,
               Make_If_Statement (Loc,

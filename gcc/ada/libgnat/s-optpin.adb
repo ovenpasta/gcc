@@ -80,6 +80,35 @@ package body System.Optional_Pins is
    pragma Thread_Local_Storage (Used);
    --  Number of used entries
 
+   --  The group stack (see Pin_Group): in thread-local storage while it
+   --  has at most Small_Group entries, on the heap beyond
+
+   type Group_Type is array (Natural range 0 .. 2 ** 27 - 1) of Address;
+   type Group_Ptr is access all Group_Type;
+   for Group_Ptr'Storage_Size use 0;
+   pragma No_Strict_Aliasing (Group_Ptr);
+
+   function To_Group is new Ada.Unchecked_Conversion (Address, Group_Ptr);
+
+   Small_Group : constant := 16;
+
+   type Small_Group_Type is array (0 .. Small_Group - 1) of Address;
+
+   Small_Stack : Small_Group_Type := (others => Null_Address);
+   pragma Thread_Local_Storage (Small_Stack);
+
+   Group : Address := Null_Address;
+   pragma Thread_Local_Storage (Group);
+   --  Small_Stack'Address, a heap stack, or Null_Address before first use
+
+   Group_Size : Natural := 0;
+   pragma Thread_Local_Storage (Group_Size);
+   --  Capacity of the group stack
+
+   Group_Top : Natural := 0;
+   pragma Thread_Local_Storage (Group_Top);
+   --  Number of entries of the group stack
+
    -----------------------
    -- Local Subprograms --
    -----------------------
@@ -232,6 +261,15 @@ package body System.Optional_Pins is
                  / 2 ** (Integer_Address'Size - 32));
    end Hash;
 
+   ----------------
+   -- Group_Mark --
+   ----------------
+
+   function Group_Mark return Natural is
+   begin
+      return Group_Top;
+   end Group_Mark;
+
    ---------
    -- Pin --
    ---------
@@ -272,6 +310,61 @@ package body System.Optional_Pins is
 
       Pin_Count := Pin_Count + 1;
    end Pin;
+
+   ---------------
+   -- Pin_Group --
+   ---------------
+
+   procedure Pin_Group (Block : Address) is
+      use type System.CRTL.size_t;
+
+      New_Addr : Address;
+      Old      : Group_Ptr;
+
+   begin
+      if Block = Null_Address then
+         return;
+      end if;
+
+      if Group_Size = 0 then
+         Group      := Small_Stack'Address;
+         Group_Size := Small_Group;
+      end if;
+
+      --  Double the capacity of a full stack
+
+      if Group_Top = Group_Size then
+         if 2 * Group_Size > Group_Type'Length then
+            raise Storage_Error with "too many optional objects in use";
+         end if;
+
+         New_Addr :=
+           System.CRTL.malloc
+             (System.CRTL.size_t (2 * Group_Size)
+                * System.CRTL.size_t (Address'Size / Storage_Unit));
+
+         if New_Addr = Null_Address then
+            raise Storage_Error;
+         end if;
+
+         Old := To_Group (Group);
+
+         for J in 0 .. Group_Top - 1 loop
+            To_Group (New_Addr) (J) := Old (J);
+         end loop;
+
+         if Group /= Small_Stack'Address then
+            System.CRTL.free (Group);
+         end if;
+
+         Group      := New_Addr;
+         Group_Size := 2 * Group_Size;
+      end if;
+
+      Pin (Block);
+      To_Group (Group) (Group_Top) := Block;
+      Group_Top := Group_Top + 1;
+   end Pin_Group;
 
    ------------------
    -- Raise_In_Use --
@@ -323,6 +416,32 @@ package body System.Optional_Pins is
    -----------
    -- Unpin --
    -----------
+
+   --  See below
+
+   -----------------
+   -- Unpin_Group --
+   -----------------
+
+   procedure Unpin_Group (Mark : Natural) is
+      Ignore : Boolean;
+   begin
+      while Group_Top > Mark loop
+         Group_Top := Group_Top - 1;
+         Ignore := Unpin (To_Group (Group) (Group_Top));
+      end loop;
+
+      --  Give the heap stack back when it is empty
+
+      if Group_Top = 0
+        and then Group /= Null_Address
+        and then Group /= Small_Stack'Address
+      then
+         System.CRTL.free (Group);
+         Group      := Small_Stack'Address;
+         Group_Size := Small_Group;
+      end if;
+   end Unpin_Group;
 
    function Unpin (Block : Address) return Boolean is
       Found    : Boolean;
