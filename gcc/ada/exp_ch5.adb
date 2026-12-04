@@ -2321,13 +2321,43 @@ package body Exp_Ch5 is
              Object_Definition   => New_Occurrence_Of (LHS_Typ, Loc),
              Expression          => New_Copy_Tree (LHS)));
 
+         --  GNAT extension (AI22-0152-1): if the left-hand side goes through
+         --  the dereference of an optional object, which the right-hand side
+         --  may release or replace, the right-hand side is evaluated first,
+         --  then the left-hand side with its checks. Generate:
+
+         --    S : LHS_Typ := ... T ...;
+         --    LHS := S;
+
+         if Has_Optional_Dereference (LHS) then
+            declare
+               New_LHS : constant Node_Id    := New_Copy_Tree (LHS);
+               Src     : constant Entity_Id  := Make_Temporary (Loc, 'S');
+
+            begin
+               Insert_Before_And_Analyze (N,
+                 Make_Object_Declaration (Loc,
+                   Defining_Identifier => Src,
+                   Object_Definition   => New_Occurrence_Of (LHS_Typ, Loc),
+                   Expression          => New_RHS));
+
+               Reset_Analyzed_Flags (New_LHS);
+
+               Rewrite (N,
+                 Make_Assignment_Statement (Loc,
+                   Name       => New_LHS,
+                   Expression => New_Occurrence_Of (Src, Loc)));
+            end;
+
          --  Generate:
          --    LHS := ... T ...;
 
-         Rewrite (N,
-           Make_Assignment_Statement (Loc,
-             Name       => Relocate_Node (LHS),
-             Expression => New_RHS));
+         else
+            Rewrite (N,
+              Make_Assignment_Statement (Loc,
+                Name       => Relocate_Node (LHS),
+                Expression => New_RHS));
+         end if;
 
       --  Otherwise wrap the whole assignment statement in a procedure with an
       --  IN OUT parameter. The original assignment then becomes a call to the
