@@ -151,9 +151,11 @@ package body System.Optional_Pins is
    pragma No_Inline (Probe_Stack);
    --  Touch the stack below the frame of the caller, deeper than any of the
    --  operations below goes (including malloc and free, and the RTS locks),
-   --  so that a stack overflow raises Storage_Error before a table is
-   --  changed or a lock is taken, never in the middle (called first by each
-   --  operation that changes or locks a table).
+   --  so that a stack overflow raises Storage_Error before a lock is taken,
+   --  never while it is held (called first by each operation of the shared
+   --  mode). The changes of a table are ordered so that it is consistent
+   --  at each call (only malloc and free are called, before and after the
+   --  change), so a stack overflow there leaves no inconsistent state.
 
    -----------------
    -- Probe_Stack --
@@ -232,10 +234,10 @@ package body System.Optional_Pins is
       Old_T    : constant Table_Ptr := To_Table (D.Table);
       Old_Mask : constant Index     := D.Mask;
       New_Cap  : constant Index     := 2 * (Old_Mask + 1);
+      New_Log  : constant Natural   := D.Log + 1;
       New_Addr : Address;
       New_T    : Table_Ptr;
-      Found    : Boolean;
-      Pos      : Index;
+      I        : Index;
 
    begin
       if D.Log >= Max_Log then
@@ -251,22 +253,31 @@ package body System.Optional_Pins is
          return False;
       end if;
 
+      --  The new table is filled before D designates it, and the old one is
+      --  given back after, so that D is always consistent (this code calls
+      --  nothing but malloc and free: a stack overflow can only occur there)
+
       New_T := To_Table (New_Addr);
 
       for J in 0 .. New_Cap - 1 loop
          New_T (J) := Free_Entry;
       end loop;
 
-      D.Table := New_Addr;
-      D.Mask  := New_Cap - 1;
-      D.Log   := D.Log + 1;
-
       for J in 0 .. Old_Mask loop
          if Old_T (J).Key /= Null_Address then
-            Find (D, Old_T (J).Key, Pos, Found);
-            New_T (Pos) := Old_T (J);
+            I := Index (Shift_Right (Hash (Old_T (J).Key), 64 - New_Log));
+
+            while New_T (I).Key /= Null_Address loop
+               I := (I + 1) and (New_Cap - 1);
+            end loop;
+
+            New_T (I) := Old_T (J);
          end if;
       end loop;
+
+      D.Table := New_Addr;
+      D.Mask  := New_Cap - 1;
+      D.Log   := New_Log;
 
       if Old_T.all'Address /= D.Inline then
          System.CRTL.free (Old_T.all'Address);
@@ -358,10 +369,14 @@ package body System.Optional_Pins is
       --  Give the heap table back when the last entry is removed
 
       if D.Used = 0 and then D.Table /= D.Inline then
-         System.CRTL.free (D.Table);
-         D.Table := D.Inline;
-         D.Log   := Inline_Log;
-         D.Mask  := 2 ** Inline_Log - 1;
+         declare
+            Heap : constant Address := D.Table;
+         begin
+            D.Table := D.Inline;
+            D.Log   := Inline_Log;
+            D.Mask  := 2 ** Inline_Log - 1;
+            System.CRTL.free (Heap);
+         end;
       end if;
    end Remove;
 
@@ -867,8 +882,6 @@ package body System.Optional_Pins is
          return;
       end if;
 
-      Probe_Stack;
-
       if Current_Mode = Mode_Sequential then
          if Seq.Mask /= 0 then
             Find (Seq_Desc, Block, Pos, Found);
@@ -879,6 +892,8 @@ package body System.Optional_Pins is
             B : constant Natural := Bucket (Block);
             T : Task_Table_Ptr   := First_Table;
          begin
+            Probe_Stack;
+
             while T /= null loop
                if May_Hold (T, B) and then Pinned_In (T, Block) then
                   Found := True;
@@ -908,8 +923,6 @@ package body System.Optional_Pins is
          return False;
       end if;
 
-      Probe_Stack;
-
       if Current_Mode = Mode_Sequential then
          if Seq.Mask /= 0 then
             Find (Seq_Desc, Block, Pos, Found);
@@ -931,6 +944,8 @@ package body System.Optional_Pins is
          Here   : Boolean;
 
       begin
+         Probe_Stack;
+
          --  Nothing to do (and no global lock to take) unless a table may
          --  hold the block
 
@@ -994,8 +1009,6 @@ package body System.Optional_Pins is
          return;
       end if;
 
-      Probe_Stack;
-
       if Current_Mode = Mode_Sequential then
          Add (Seq_Desc, Block, OK, New_Entry);
 
@@ -1009,6 +1022,8 @@ package body System.Optional_Pins is
          declare
             T : Task_Table_Ptr;
          begin
+            Probe_Stack;
+
             if Pin_Count = 0 then
                T := Claim;
             else
@@ -1046,8 +1061,6 @@ package body System.Optional_Pins is
          return;
       end if;
 
-      Probe_Stack;
-
       if Group_Size = 0 then
          Group      := Small_Stack'Address;
          Group_Size := Small_Group;
@@ -1075,12 +1088,16 @@ package body System.Optional_Pins is
             To_Group (New_Addr) (J) := Old (J);
          end loop;
 
-         if Group /= Small_Stack'Address then
-            System.CRTL.free (Group);
-         end if;
+         declare
+            Old_Addr : constant Address := Group;
+         begin
+            Group      := New_Addr;
+            Group_Size := 2 * Group_Size;
 
-         Group      := New_Addr;
-         Group_Size := 2 * Group_Size;
+            if Old_Addr /= Small_Stack'Address then
+               System.CRTL.free (Old_Addr);
+            end if;
+         end;
       end if;
 
       Pin (Block);
@@ -1104,8 +1121,6 @@ package body System.Optional_Pins is
    procedure Unpin_Group (Mark : Natural) is
       Ignore : Boolean;
    begin
-      Probe_Stack;
-
       while Group_Top > Mark loop
          Group_Top := Group_Top - 1;
          Ignore := Unpin (To_Group (Group) (Group_Top));
@@ -1117,9 +1132,13 @@ package body System.Optional_Pins is
         and then Group /= Null_Address
         and then Group /= Small_Stack'Address
       then
-         System.CRTL.free (Group);
-         Group      := Small_Stack'Address;
-         Group_Size := Small_Group;
+         declare
+            Old_Addr : constant Address := Group;
+         begin
+            Group      := Small_Stack'Address;
+            Group_Size := Small_Group;
+            System.CRTL.free (Old_Addr);
+         end;
       end if;
    end Unpin_Group;
 
@@ -1139,24 +1158,27 @@ package body System.Optional_Pins is
          return False;
       end if;
 
-      Probe_Stack;
-
       if Current_Mode = Mode_Sequential then
-         Find (Seq_Desc, Block, Pos, Found);
+         declare
+            D : constant Desc_Ptr := Seq_Desc;
+         begin
+            Find (D, Block, Pos, Found);
 
-         if not Found then
-            return False;
-         end if;
+            if not Found then
+               return False;
+            end if;
 
-         Detached := To_Table (Seq.Table) (Pos).Detached;
-         Remove_Pin (Seq_Desc, Pos, Removed);
-         Last := Detached and then Removed;
-         Pins_In_Use := Pins_In_Use - 1;
+            Detached := To_Table (D.Table) (Pos).Detached;
+            Remove_Pin (D, Pos, Removed);
+            Last := Detached and then Removed;
+            Pins_In_Use := Pins_In_Use - 1;
+         end;
 
       else
          declare
             T : constant Task_Table_Ptr := To_Task_Table (Mine);
          begin
+            Probe_Stack;
             Lock (T);
             Find (T.Desc'Access, Block, Pos, Found);
 

@@ -82,8 +82,8 @@
 --  None of the operations is an abort completion point: with the GCC
 --  zero-cost exception mechanism, an abort is only delivered at polling
 --  points, so a table is never left in an inconsistent state, and a lock
---  is never left held. A stack overflow is detected (Storage_Error) before
---  a table is changed or a lock is taken.
+--  is never left held. A stack overflow (Storage_Error) is detected before
+--  a lock is taken, and leaves no table in an inconsistent state.
 
 package System.Optional_Pins is
    pragma Preelaborate;
