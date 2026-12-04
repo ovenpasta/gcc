@@ -47,6 +47,7 @@ with Sem_Aux;        use Sem_Aux;
 with Sem_Cat;        use Sem_Cat;
 with Sem_Ch8;        use Sem_Ch8;
 with Sem_Eval;       use Sem_Eval;
+with Sem_Mech;       use Sem_Mech;
 with Sem_Res;        use Sem_Res;
 with Sem_Type;       use Sem_Type;
 with Sem_Util;       use Sem_Util;
@@ -193,6 +194,20 @@ package body Optional_Objects is
    --  whose operations (copy, finalization, equality, the subprograms of
    --  their packages) execute no user code: Unbounded_String and its wide
    --  variants, the wide sets and mappings of characters, big numbers.
+
+   function Is_Passed_By_Copy (F : Entity_Id) return Boolean;
+   --  True if formal F is of mode in, of an elementary type, and is known to
+   --  be passed by copy: its value is then read before the call, and no
+   --  reference into the actual lives during the call. That is the case
+   --  unless F is explicitly aliased (RM 6.2(3/3)), a mechanism other than
+   --  by copy applies to it (pragma Export or Import with a mechanism, a
+   --  threshold of C_Pass_By_Copy), its type is a by-reference type, the
+   --  convention of its subprogram may pass it by reference (Fortran and
+   --  COBOL pass numbers by reference; only Ada, C and the conventions of
+   --  the C family are known to pass elementary in parameters by copy) or
+   --  its size is not known to be at most two words (the ABI may pass large
+   --  values by reference). This is the decision made by gigi (see
+   --  Gigi.Decl.gnat_to_gnu_param), conservatively.
 
    function Is_Pinnable_Dereference (N : Node_Id) return Boolean;
    --  True if N is a dereference of a value of the access type of an optional
@@ -1240,7 +1255,8 @@ package body Optional_Objects is
       --  denotes a part (Root, Empty if unknown) to the name: the selected
       --  components, indexed components, slices and dereferences of optional
       --  objects (in this order). By_Copy is set for an actual of mode in of
-      --  an elementary type, whose value is read before the call.
+      --  an elementary type passed by copy (see Is_Passed_By_Copy), whose
+      --  value is read before the call.
 
       type Actual_Array is array (Pos range <>) of Actual_Info;
 
@@ -1510,9 +1526,7 @@ package body Optional_Objects is
                Info (Count).Name     := Node (Elmt);
                Info (Count).Formal   := F;
                Info (Count).Writable := Ekind (F) /= E_In_Parameter;
-               Info (Count).By_Copy  :=
-                 Ekind (F) = E_In_Parameter
-                   and then Is_Elementary_Type (Etype (F));
+               Info (Count).By_Copy  := Is_Passed_By_Copy (F);
                Build_Path (Info (Count));
 
                Next_Elmt (Elmt);
@@ -3966,6 +3980,33 @@ package body Optional_Objects is
              | "ada.numerics.big_numbers.big_reals%s";
    end Is_Known_Safe_Type;
 
+   -----------------------
+   -- Is_Passed_By_Copy --
+   -----------------------
+
+   function Is_Passed_By_Copy (F : Entity_Id) return Boolean is
+      Subp : constant Entity_Id := Scope (F);
+      T    : constant Entity_Id := Underlying_Type (Etype (F));
+   begin
+      return Ekind (F) = E_In_Parameter
+        and then Present (T)
+        and then Is_Elementary_Type (T)
+        and then not Is_Aliased (F)
+        and then Mechanism (F) in Default_Mechanism | By_Copy
+        and then not Is_By_Reference_Type (T)
+        and then Present (Subp)
+        and then Convention (Subp) in Convention_Ada
+                                    | Convention_Intrinsic
+                                    | Convention_Entry
+                                    | Convention_Protected
+                                    | Convention_Stubbed
+                                    | Convention_Ada_Pass_By_Copy
+                                    | Convention_C_Family
+                                    | Convention_Stdcall
+        and then Known_Esize (T)
+        and then Esize (T) <= 2 * System_Address_Size;
+   end Is_Passed_By_Copy;
+
    -----------------------------
    -- Is_Pinnable_Dereference --
    -----------------------------
@@ -4111,7 +4152,7 @@ package body Optional_Objects is
       end loop;
 
       --  P is an actual of Call (or its name): the formal must be of mode in
-      --  (and P is of an elementary type, so it is passed by copy)
+      --  and passed by copy (P is of an elementary type)
 
       if not Elem or else P = Name (Call) then
          return False;
@@ -4121,7 +4162,7 @@ package body Optional_Objects is
       Form := First_Formal (Entity (Name (Call)));
       while Present (A) and then Present (Form) loop
          if A = P or else Parent (A) = Act then
-            return Ekind (Form) = E_In_Parameter;
+            return Is_Passed_By_Copy (Form);
          end if;
 
          Next_Actual (A);
@@ -4148,9 +4189,7 @@ package body Optional_Objects is
          return True;
       end if;
 
-      return Has_Optional_Dereference (A)
-        and then (Ekind (F) /= E_In_Parameter
-                   or else not Is_Elementary_Type (Etype (F)));
+      return Has_Optional_Dereference (A) and then not Is_Passed_By_Copy (F);
    end Is_Risky_Actual;
 
    -----------------------------

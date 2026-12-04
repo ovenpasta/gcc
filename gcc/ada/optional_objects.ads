@@ -147,8 +147,9 @@ package Optional_Objects is
    --    or in out formal: the call could release the value while the formal
    --    denoting a part of it exists (Swap (X, X.Left)). Indexes that are
    --    not static are taken as equal. An actual of mode in of an elementary
-   --    type is passed by copy, its value is read before the call: it is not
-   --    taken into account (Set (X, X.Count)).
+   --    type that is known to be passed by copy (not explicitly aliased, no
+   --    mechanism or foreign convention passing it by reference) is read
+   --    before the call: it is not taken into account (Set (X, X.Count)).
 
    --  * Report an error if an actual is an optional object, or an object
    --    with optional parts (such types are passed by reference), that is a
