@@ -181,7 +181,9 @@ package Optional_Objects is
    --  GNAT units Ada.Containers.Bounded_Holders, GNAT.Dynamic_Tables and
    --  GNAT.Table (documented as not supporting controlled types). As for
    --  the stream and image attributes, the default behavior would expose or
-   --  duplicate the internal pointer.
+   --  duplicate the internal pointer. A class-wide type is also rejected
+   --  (except for Ada.Task_Attributes, whose formal type is definite): a
+   --  descendant may have optional parts.
 
    procedure Check_Optional_Renaming (N : Node_Id);
    --  Called for object renaming declaration N after the resolution of its
@@ -462,7 +464,7 @@ package Optional_Objects is
    --  release or replace the optional object) is resolved and evaluated
    --  into a temporary first, and Hoisted is set if there is one. The name
    --  of the risky actual and its checks are then evaluated afterwards (see
-   --  Check_Optional_Actuals). Defaults actuals are processed when they are
+   --  Check_Optional_Actuals). Default actuals are processed when they are
    --  inserted, see Order_Optional_Default.
 
    procedure Order_Optional_Default

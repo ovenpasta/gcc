@@ -55,6 +55,7 @@ with Sinfo.Utils;    use Sinfo.Utils;
 with Snames;         use Snames;
 with Stand;          use Stand;
 with Tbuild;         use Tbuild;
+with Ttypes;         use Ttypes;
 with Uintp;          use Uintp;
 
 package body Optional_Objects is
@@ -198,11 +199,15 @@ package body Optional_Objects is
    --  code (tasking, finalization, storage pools, streams...).
 
    function Is_Statement_Temporary (Obj : Node_Id; N : Node_Id) return Boolean;
-   --  True if Obj is a name denoting an object created during the expansion
-   --  of the right-hand side of assignment statement N and finalized by the
-   --  transient scope of N: the result object of a controlled function call
-   --  (Rnn.all, Rnn being a reference to the result), or the temporary in
-   --  which a controlled aggregate is built.
+   --  True if Obj is a name denoting an object whose value assignment
+   --  statement N may move rather than copy, because nothing else uses it
+   --  afterwards and it is finalized after N: an object created during the
+   --  expansion of the right-hand side of N and finalized by the transient
+   --  scope of N, i.e. the result object of a controlled function call
+   --  (Rnn.all, Rnn being a reference to the result) or the temporary in
+   --  which a controlled aggregate is built; or the variable that holds the
+   --  source of the assignment that N replaces (see Capture_Assignment_
+   --  Source), declared in the block that contains N and finalized by it.
 
    function Make_Block_Address (Ptr : Node_Id) return Node_Id;
    --  Return Ptr.all'Address, Ptr being an expression of the access type of
@@ -1811,45 +1816,32 @@ package body Optional_Objects is
    is
       function Has_Optional_Part (T : Entity_Id) return Boolean;
       --  True if T is an optional wrapper type or has a subcomponent of an
-      --  optional wrapper type.
+      --  optional wrapper type (looking at the full view of a private type)
 
       function May_Fit_In_Address (T : Entity_Id) return Boolean;
       --  T has an optional part. False if T is known to be larger than an
-      --  address: a record type without discriminants with two components
-      --  that are elementary or have an optional part, one of which has an
-      --  optional part, or a constrained array type with at least two
-      --  components.
+      --  address: its size is known and larger, or a lower bound of its size
+      --  is larger (the sum of the minimum sizes of the components outside
+      --  of variant parts, see Min_Size).
+
+      function Min_Size (T : Entity_Id) return Uint;
+      --  Return a lower bound of the size in bits of an object of type T (0
+      --  if nothing is known): the RM size of an elementary type, the size of
+      --  an address for an optional wrapper, the number of components times
+      --  the minimum size of the component type for a constrained array type
+      --  with static bounds, the sum of the minimum sizes of the components
+      --  that are not in a variant part for a record type.
 
       -----------------------
       -- Has_Optional_Part --
       -----------------------
 
       function Has_Optional_Part (T : Entity_Id) return Boolean is
-         U    : constant Entity_Id := Underlying_Type (T);
-         Comp : Entity_Id;
-
+         U : constant Entity_Id := Underlying_Type (T);
       begin
-         if No (U) then
-            return False;
-
-         elsif Is_Optional_Wrapper (U) then
-            return True;
-
-         elsif Is_Array_Type (U) then
-            return Has_Optional_Part (Component_Type (U));
-
-         elsif Is_Record_Type (U) then
-            Comp := First_Component (U);
-            while Present (Comp) loop
-               if Has_Optional_Part (Etype (Comp)) then
-                  return True;
-               end if;
-
-               Next_Component (Comp);
-            end loop;
-         end if;
-
-         return False;
+         return Present (U)
+           and then (Is_Optional_Wrapper (U)
+                      or else Has_Optional_Component (Base_Type (U)));
       end Has_Optional_Part;
 
       ------------------------
@@ -1857,29 +1849,40 @@ package body Optional_Objects is
       ------------------------
 
       function May_Fit_In_Address (T : Entity_Id) return Boolean is
+         U : constant Entity_Id := Underlying_Type (T);
+      begin
+         if Known_Static_Esize (U) then
+            return Esize (U) <= System_Address_Size;
+         else
+            return Min_Size (U) <= System_Address_Size;
+         end if;
+      end May_Fit_In_Address;
+
+      --------------
+      -- Min_Size --
+      --------------
+
+      function Min_Size (T : Entity_Id) return Uint is
          U     : constant Entity_Id := Underlying_Type (T);
          Comp  : Entity_Id;
-         Count : Nat := 0;
+         Decl  : Node_Id;
          Indx  : Node_Id;
          Len   : Uint := Uint_1;
+         Total : Uint := Uint_0;
 
       begin
-         if Is_Record_Type (U)
-           and then not Is_Optional_Wrapper (U)
-           and then not Has_Discriminants (U)
-         then
-            Comp := First_Component (U);
-            while Present (Comp) loop
-               if Is_Elementary_Type (Etype (Comp))
-                 or else Has_Optional_Part (Etype (Comp))
-               then
-                  Count := Count + 1;
-               end if;
+         if No (U) then
+            return Uint_0;
 
-               Next_Component (Comp);
-            end loop;
+         elsif Is_Optional_Wrapper (U) then
+            return UI_From_Int (System_Address_Size);
 
-            return Count < 2;
+         elsif Is_Elementary_Type (U) then
+            if Known_Static_RM_Size (U) then
+               return RM_Size (U);
+            else
+               return Uint_0;
+            end if;
 
          elsif Is_Array_Type (U)
            and then Is_Constrained (U)
@@ -1894,11 +1897,29 @@ package body Optional_Objects is
                Next_Index (Indx);
             end loop;
 
-            return Len < 2;
+            return Len * Min_Size (Component_Type (U));
+
+         elsif Is_Record_Type (U) then
+            Comp := First_Component_Or_Discriminant (U);
+            while Present (Comp) loop
+               Decl := Parent (Comp);
+
+               --  The components of a variant part may overlap
+
+               if not (Nkind (Decl) = N_Component_Declaration
+                        and then Nkind (Parent (Parent (Decl))) = N_Variant)
+               then
+                  Total := Total + Min_Size (Etype (Comp));
+               end if;
+
+               Next_Component_Or_Discriminant (Comp);
+            end loop;
+
+            return Total;
          end if;
 
-         return True;
-      end May_Fit_In_Address;
+         return Uint_0;
+      end Min_Size;
 
       --  Local variables
 
@@ -1949,7 +1970,26 @@ package body Optional_Objects is
          if Nkind (Assoc) = N_Generic_Association then
             Act := Explicit_Generic_Actual_Parameter (Assoc);
 
+            --  A class-wide type: a descendant may have optional parts
+            --  (review5 F3). Not for Ada.Task_Attributes, whose formal type
+            --  is definite.
+
             if Present (Act)
+              and then Is_Entity_Name (Act)
+              and then Present (Entity (Act))
+              and then Is_Type (Entity (Act))
+              and then Is_Class_Wide_Type (Entity (Act))
+              and then not Is_TA
+            then
+               Error_Msg_Node_2 := Gen_Unit;
+               Error_Msg_NE
+                 ("class-wide type & cannot be the actual of an instance of &"
+                  & " in a program with optional objects", Act, Entity (Act));
+               Error_Msg_N
+                 ("\the instance would copy the internal pointer of the "
+                  & "optional objects of a descendant", Act);
+
+            elsif Present (Act)
               and then Is_Entity_Name (Act)
               and then Present (Entity (Act))
               and then Is_Type (Entity (Act))
