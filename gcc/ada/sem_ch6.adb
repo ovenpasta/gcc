@@ -53,6 +53,7 @@ with Lib;            use Lib;
 with Nlists;         use Nlists;
 with Nmake;          use Nmake;
 with Opt;            use Opt;
+with Optional_Objects; use Optional_Objects;
 with Output;         use Output;
 with Restrict;       use Restrict;
 with Rtsfind;        use Rtsfind;
@@ -5442,17 +5443,14 @@ package body Sem_Ch6 is
    --  Start of processing for Analyze_Subprogram_Specification
 
    begin
-      --  GNAT extension (AI22-0152-1): null inclusion is parsed, but its
-      --  semantics are not implemented yet. Reject it and otherwise ignore
-      --  it. Error_Msg is used rather than Error_Msg_N so that no node gets
-      --  Error_Posted set, which would change the analysis that follows.
+      --  GNAT extension (AI22-0152-1): replace the result subtype of a null
+      --  inclusion with its optional wrapper (see Optional_Objects), before
+      --  the scope of the subprogram is entered.
 
       if Nkind (N) = N_Function_Specification
         and then Null_Inclusion_Present (N)
       then
-         Error_Msg
-           ("null inclusion is not yet supported",
-            Sloc (Result_Definition (N)));
+         Process_Null_Inclusion (Result_Definition (N), N);
       end if;
 
       --  Proceed with analysis. Do not emit a cross-reference entry if the
@@ -10228,7 +10226,14 @@ package body Sem_Ch6 is
             E := Homonym (E);
       end loop;
 
-      --  On exit, we know that no previous declaration of subprogram exists
+      --  On exit, we know that no previous declaration of subprogram exists.
+      --  GNAT extension (AI22-0152-1): if there is one whose profile differs
+      --  only by null inclusions (the optional wrapper is a distinct type),
+      --  report the mismatch.
+
+      if Post_Error then
+         Check_Optional_Conformance (Designator);
+      end if;
 
       return Empty;
    end Find_Corresponding_Spec;
@@ -13649,13 +13654,11 @@ package body Sem_Ch6 is
       while Present (Param_Spec) loop
          Formal := Defining_Identifier (Param_Spec);
 
-         --  GNAT extension (AI22-0152-1): null inclusion is not supported
-         --  yet (see Analyze_Subprogram_Specification).
+         --  GNAT extension (AI22-0152-1): replace the subtype of a null
+         --  inclusion with its optional wrapper (see Optional_Objects).
 
          if Null_Inclusion_Present (Param_Spec) then
-            Error_Msg
-              ("null inclusion is not yet supported",
-               Sloc (Parameter_Type (Param_Spec)));
+            Process_Null_Inclusion (Parameter_Type (Param_Spec), Param_Spec);
          end if;
 
          Set_Formal_Mode (Formal, Param_Spec, Current_Scope);

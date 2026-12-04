@@ -51,6 +51,7 @@ with Namet;          use Namet;
 with Nmake;          use Nmake;
 with Nlists;         use Nlists;
 with Opt;            use Opt;
+with Optional_Objects; use Optional_Objects;
 with Output;         use Output;
 with Par_SCO;        use Par_SCO;
 with Restrict;       use Restrict;
@@ -2555,6 +2556,21 @@ package body Sem_Res is
       elsif Etype (N) = Any_Type then
          Debug_A_Exit ("resolving  ", N, "  (done, Etype = Any_Type)");
          return;
+
+      --  GNAT extension (AI22-0152-1): an aggregate whose expected type is
+      --  an optional wrapper type is an aggregate of the designated type,
+      --  which is allocated. The aggregates of the wrapper type itself are
+      --  built only by the compiler.
+
+      elsif Is_Optional_Wrapper (Typ)
+        and then Nkind (N) in N_Aggregate
+                            | N_Delta_Aggregate
+                            | N_Extension_Aggregate
+        and then not Is_Optional_Aggregate (N)
+      then
+         Resolve_Optional_Conversion (N, Typ);
+         Debug_A_Exit ("resolving  ", N, "  (done, optional aggregate)");
+         return;
       end if;
 
       Check_Parameterless_Call (N);
@@ -3132,6 +3148,18 @@ package body Sem_Res is
                begin
                   Check_Aggr (N);
                end;
+            end if;
+
+            --  GNAT extension (AI22-0152-1): a value of type T where an
+            --  optional wrapper of T is expected, or the reverse, is
+            --  converted (implicit allocation of a copy, or dereference
+            --  with an access check). This is only tried here, after all
+            --  the interpretations have failed, so that the resolution of
+            --  other expressions is not affected.
+
+            if not Found and then Optional_Conversion_OK (Typ, N) then
+               Resolve_Optional_Conversion (N, Typ);
+               return;
             end if;
 
             --  Check whether the node is a literal or a named number or a
@@ -10473,6 +10501,13 @@ package body Sem_Res is
       Loc : constant Source_Ptr := Sloc (N);
 
    begin
+      --  GNAT extension (AI22-0152-1): null of an optional wrapper type
+
+      if Is_Optional_Wrapper (Typ) then
+         Resolve_Optional_Null (N, Typ);
+         return;
+      end if;
+
       --  Handle restriction against anonymous null access values This
       --  restriction can be turned off using -gnatdj.
 

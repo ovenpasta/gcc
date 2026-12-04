@@ -1152,13 +1152,11 @@ package body Sem_Ch3 is
             end;
 
          else
-            --  GNAT extension (AI22-0152-1): null inclusion is not supported
-            --  yet (see Analyze_Component_Declaration).
+            --  GNAT extension (AI22-0152-1): replace the result subtype of a
+            --  null inclusion with its optional wrapper (Optional_Objects).
 
             if Null_Inclusion_In_Return_Present (T_Def) then
-               Error_Msg
-                 ("null inclusion is not yet supported",
-                  Sloc (Result_Definition (T_Def)));
+               Process_Null_Inclusion (Result_Definition (T_Def), T_Def);
             end if;
 
             Analyze (Result_Definition (T_Def));

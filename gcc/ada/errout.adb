@@ -4442,11 +4442,21 @@ package body Errout is
       Find : loop
          Old_Ent := Ent;
 
+         --  GNAT extension (AI22-0152-1): the optional wrapper generated for
+         --  "null or T" (see Optional_Objects) is shown as null or T, T being
+         --  the type designated by the access type of its only component.
+
+         if Is_Type (Ent) and then Is_Optional_Wrapper (Ent) then
+            Buffer_Remove ("subtype of ");
+            Set_Msg_Str ("null or ");
+            Ent :=
+              Designated_Type (Etype (First_Component (Base_Type (Ent))));
+
          --  Implicit access type, use directly designated type In Ada 2005,
          --  the designated type may be an anonymous access to subprogram, in
          --  which case we can only point to its definition.
 
-         if Is_Access_Type (Ent) then
+         elsif Is_Access_Type (Ent) then
             if Ekind (Ent) = E_Access_Subprogram_Type
               or else Ekind (Ent) = E_Anonymous_Access_Subprogram_Type
               or else Is_Access_Protected_Subprogram_Type (Ent)

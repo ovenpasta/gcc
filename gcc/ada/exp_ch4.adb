@@ -51,6 +51,7 @@ with Namet;          use Namet;
 with Nlists;         use Nlists;
 with Nmake;          use Nmake;
 with Opt;            use Opt;
+with Optional_Objects; use Optional_Objects;
 with Par_SCO;        use Par_SCO;
 with Restrict;       use Restrict;
 with Rident;         use Rident;
@@ -2416,9 +2417,14 @@ package body Exp_Ch4 is
          pragma Assert (Is_Tagged_Type (Full_Type));
       end if;
 
+      --  GNAT extension (AI22-0152-1): deep equality of optional wrappers
+
+      if Is_Optional_Wrapper (Full_Type) then
+         return Make_Optional_Equality_Call (Full_Type, Lhs, Rhs);
+
       --  Case of tagged record types
 
-      if Is_Tagged_Type (Full_Type) then
+      elsif Is_Tagged_Type (Full_Type) then
          Eq_Op := Find_Primitive_Eq (if CW_Comp then Full_Type else Comp_Type);
          pragma Assert (Present (Eq_Op));
 
@@ -8550,6 +8556,14 @@ package body Exp_Ch4 is
       --  might lead us back to the private type, which is not what we want!)
 
       Typl := Implementation_Base_Type (Typl);
+
+      --  GNAT extension (AI22-0152-1): equality of optional wrappers, either
+      --  a comparison with null or a deep equality.
+
+      if Is_Optional_Wrapper (Typl) then
+         Expand_Optional_Equality (N);
+         return;
+      end if;
 
       --  Equality between variant records results in a call to a routine
       --  that has conditional tests of the discriminant value(s), and hence

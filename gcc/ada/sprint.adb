@@ -1089,10 +1089,15 @@ package body Sprint is
             --  GNAT extension (AI22-0152-1)
 
             if Null_Inclusion_In_Return_Present (Node) then
-               Write_Str ("null or ");
-            end if;
+               if Null_Inclusion_Printed (Result_Definition (Node)) then
+                  Write_Str ("null or ");
+               end if;
 
-            Sprint_Node (Result_Definition (Node));
+               Sprint_Node
+                 (Null_Inclusion_Indication (Result_Definition (Node)));
+            else
+               Sprint_Node (Result_Definition (Node));
+            end if;
 
          when N_Access_Procedure_Definition =>
 
@@ -2185,10 +2190,15 @@ package body Sprint is
             --  GNAT extension (AI22-0152-1)
 
             if Null_Inclusion_Present (Node) then
-               Write_Str ("null or ");
-            end if;
+               if Null_Inclusion_Printed (Result_Definition (Node)) then
+                  Write_Str ("null or ");
+               end if;
 
-            Sprint_Node (Result_Definition (Node));
+               Sprint_Node
+                 (Null_Inclusion_Indication (Result_Definition (Node)));
+            else
+               Sprint_Node (Result_Definition (Node));
+            end if;
 
          when N_Generic_Association =>
             Set_Debug_Sloc;
@@ -2918,10 +2928,15 @@ package body Sprint is
                --  GNAT extension (AI22-0152-1)
 
                if Null_Inclusion_Present (Node) then
-                  Write_Str ("null or ");
-               end if;
+                  if Null_Inclusion_Printed (Parameter_Type (Node)) then
+                     Write_Str ("null or ");
+                  end if;
 
-               Sprint_Node (Parameter_Type (Node));
+                  Sprint_Node
+                    (Null_Inclusion_Indication (Parameter_Type (Node)));
+               else
+                  Sprint_Node (Parameter_Type (Node));
+               end if;
 
                if Present (Expression (Node)) then
                   Write_Str (" := ");

@@ -43,6 +43,7 @@ with Namet;          use Namet;
 with Nlists;         use Nlists;
 with Nmake;          use Nmake;
 with Opt;            use Opt;
+with Optional_Objects; use Optional_Objects;
 with Sem;            use Sem;
 with Sem_Aux;        use Sem_Aux;
 with Sem_Case;       use Sem_Case;
@@ -198,6 +199,13 @@ package body Sem_Ch5 is
                   return;
                end if;
             end;
+
+         --  GNAT extension (AI22-0152-1): the designated value of an optional
+         --  object is a variable if the object is, diagnose the object.
+
+         elsif Is_Optional_Dereference (N) then
+            Diagnose_Non_Variable_Lhs (Prefix (Prefix (N)));
+            return;
 
          --  For indexed components, test prefix if it is in array. We do not
          --  want to recurse for cases where the prefix is a pointer, since we

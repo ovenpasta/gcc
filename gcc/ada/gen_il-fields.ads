@@ -860,6 +860,7 @@ package Gen_IL.Fields is
       Optimize_Alignment_Time,
       Optional_Wrapper,
       Optional_Wrapper_Adjust,
+      Optional_Wrapper_Equality,
       Optional_Wrapper_Finalize,
       Original_Access_Type,
       Original_Array_Type,

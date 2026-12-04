@@ -3142,12 +3142,13 @@ package Einfo is
 --       a null inclusion "null or T" (see package Optional_Objects). This
 --       wrapper has a single component _p of the access type described under
 --       Is_Optional_Wrapper_Access, which owns the designated T value, or is
---       null. The wrapper is a controlled type with relaxed finalization (the
---       flags Is_Controlled_Active and Has_Relaxed_Finalization are set) and
---       its Adjust (deep copy) and Finalize (release) procedures are given by
---       the fields Optional_Wrapper_Adjust and Optional_Wrapper_Finalize; they
---       are not primitive operations found by name. The designated type is
---       given by Optional_Objects.Optional_Designated_Type.
+--       null. The wrapper is a controlled type with strict finalization (the
+--       flag Is_Controlled_Active is set) and its Adjust (deep copy) and
+--       Finalize (release) procedures are given by the fields Optional_
+--       Wrapper_Adjust and Optional_Wrapper_Finalize; they are not primitive
+--       operations found by name. Its equality is given by the field
+--       Optional_Wrapper_Equality. The designated type is given by
+--       Optional_Objects.Optional_Designated_Type.
 
 --    Is_Optional_Wrapper_Access
 --       Defined in all type entities. GNAT extension (AI22-0152-1). Set for
@@ -4018,6 +4019,15 @@ package Einfo is
 --       flag Is_Optional_Wrapper): denotes its Adjust procedure, which
 --       replaces the designated value by a newly allocated copy (deep copy).
 --       Returned by Exp_Util.Find_Controlled_Prim_Op for Name_Adjust.
+
+--    Optional_Wrapper_Equality [base type only]
+--       Defined in all type entities. Set for an optional wrapper type (see
+--       flag Is_Optional_Wrapper): denotes its equality function, which
+--       returns True if both operands are null, False if only one of them
+--       is null, and otherwise compares the designated values with the
+--       equality that applies to a component of the designated type. Used
+--       for the predefined equality of the wrapper and for the equality of
+--       the types that have components of the wrapper type.
 
 --    Optional_Wrapper_Finalize [base type only]
 --       Defined in all type entities. Set for an optional wrapper type (see
@@ -5220,6 +5230,7 @@ package Einfo is
    --    Optimize_Alignment_Time
    --    Optional_Wrapper
    --    Optional_Wrapper_Adjust              (base type only)
+   --    Optional_Wrapper_Equality            (base type only)
    --    Optional_Wrapper_Finalize            (base type only)
    --    Partial_View_Has_Unknown_Discr
    --    Size_Depends_On_Discriminant

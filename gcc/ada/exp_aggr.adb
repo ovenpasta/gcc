@@ -33,6 +33,7 @@ with Elists;         use Elists;
 with Errout;         use Errout;
 with Exp_Util;       use Exp_Util;
 with Exp_Ch3;        use Exp_Ch3;
+with Exp_Ch4;        use Exp_Ch4;
 with Exp_Ch6;        use Exp_Ch6;
 with Exp_Ch7;        use Exp_Ch7;
 with Exp_Ch9;        use Exp_Ch9;
@@ -3720,6 +3721,32 @@ package body Exp_Aggr is
         Unchecked_Convert_To (Typ,
           Make_Explicit_Dereference (Loc, New_Occurrence_Of (Temp, Loc)));
 
+      procedure Insert_Optional_Allocation_Actions (Stmts : List_Id);
+      --  Insert Stmts, the code that builds the aggregate in place, before N.
+      --  GNAT extension (AI22-0152-1): for the implicit allocation of the
+      --  value of an optional object (see Optional_Objects), the memory is
+      --  deallocated if Stmts raise an exception, so that an assignment of
+      --  such a value whose evaluation fails does not leak it (subcomponents
+      --  that were already built are not finalized).
+
+      ----------------------------------------
+      -- Insert_Optional_Allocation_Actions --
+      ----------------------------------------
+
+      procedure Insert_Optional_Allocation_Actions (Stmts : List_Id) is
+      begin
+         if Is_Optional_Wrapper_Access (Etype (N))
+           and then not Restriction_Active (No_Exception_Propagation)
+           and then RTE_Available (RE_Free)
+         then
+            Insert_Action (N,
+              Build_Cleanup_For_Allocator (Loc,
+                Temp, Storage_Pool (N), Stmts));
+         else
+            Insert_Actions (N, Stmts);
+         end if;
+      end Insert_Optional_Allocation_Actions;
+
    begin
       if Has_Default_Init_Comps (Aggr) then
          declare
@@ -3729,12 +3756,12 @@ package body Exp_Aggr is
             if Has_Task (Typ) then
                Insert_Actions (N, Build_Task_Allocate_Block (Aggr, Stmts));
             else
-               Insert_Actions (N, Stmts);
+               Insert_Optional_Allocation_Actions (Stmts);
             end if;
          end;
 
       else
-         Insert_Actions (N, Late_Expansion (Aggr, Typ, Occ));
+         Insert_Optional_Allocation_Actions (Late_Expansion (Aggr, Typ, Occ));
       end if;
    end Convert_Aggr_In_Allocator;
 

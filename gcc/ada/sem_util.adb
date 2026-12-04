@@ -43,6 +43,7 @@ with Mutably_Tagged; use Mutably_Tagged;
 with Namet.Sp;       use Namet.Sp;
 with Nlists;         use Nlists;
 with Nmake;          use Nmake;
+with Optional_Objects; use Optional_Objects;
 with Output;         use Output;
 with Restrict;       use Restrict;
 with Rident;         use Rident;
@@ -22201,6 +22202,13 @@ package body Sem_Util is
       if Nkind (N) in N_Subexpr and then Assignment_OK (N) then
          return True;
 
+      --  GNAT extension (AI22-0152-1): the designated value of an optional
+      --  object (P._p.all) is a variable if and only if the object is, even
+      --  though the access type of the wrapper is an access-to-variable type.
+
+      elsif Is_Optional_Dereference (N) then
+         return Is_Variable (Prefix (Prefix (N)), Use_Original_Node);
+
       --  It is possible that N is a selected component of a view conversion,
       --  and in that case get the expression of the conversion and test
       --  whether it is indeed a variable.
@@ -26153,7 +26161,14 @@ package body Sem_Util is
                   SPARK_Specific.Generate_Dereference (N, 'm');
                end if;
 
-               if Nkind (P) = N_Selected_Component
+               --  GNAT extension (AI22-0152-1): modifying the designated
+               --  value of an optional object modifies the object.
+
+               if Is_Optional_Dereference (Exp) then
+                  Exp := Prefix (P);
+                  goto Continue;
+
+               elsif Nkind (P) = N_Selected_Component
                --  and then Ekind (Entity (Selector_Name (P)))
                --             in Record_Field_Kind
                  and then Present (Entry_Formal (Entity (Selector_Name (P))))

@@ -45,6 +45,7 @@ with Namet;          use Namet;
 with Nlists;         use Nlists;
 with Nmake;          use Nmake;
 with Opt;            use Opt;
+with Optional_Objects; use Optional_Objects;
 with Restrict;       use Restrict;
 with Rident;         use Rident;
 with Rtsfind;        use Rtsfind;
@@ -2433,6 +2434,21 @@ package body Exp_Ch5 is
 
       if Nkind (N) = N_Assignment_Statement and then Has_Target_Names (N) then
          Expand_Assign_With_Target_Names (N);
+         return;
+      end if;
+
+      --  GNAT extension (AI22-0152-1): assignment to an optional object.
+      --  The standard protocol for controlled types (finalize the target,
+      --  then copy and adjust) cannot be used, since the new value may be
+      --  part of the old one (X := X.Left). Initializations (No_Ctrl_Actions
+      --  or No_Finalize_Actions set) use it, except for the null literal.
+
+      if Is_Optional_Wrapper (Typ)
+        and then (Nkind (Rhs) = N_Null
+                   or else (not No_Ctrl_Actions (N)
+                             and then not No_Finalize_Actions (N)))
+      then
+         Expand_Optional_Assignment (N);
          return;
       end if;
 

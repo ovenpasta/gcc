@@ -49,6 +49,7 @@ with Mutably_Tagged; use Mutably_Tagged;
 with Nlists;         use Nlists;
 with Nmake;          use Nmake;
 with Opt;            use Opt;
+with Optional_Objects; use Optional_Objects;
 with Restrict;       use Restrict;
 with Rident;         use Rident;
 with Rtsfind;        use Rtsfind;
@@ -2126,6 +2127,20 @@ package body Sem_Attr is
                 Prefix => Relocate_Node (P_Old)));
 
             Analyze_And_Resolve (P_Old);
+            P_Type := Etype (P_Old);
+
+            if P_Type = Any_Type then
+               raise Bad_Attribute;
+            end if;
+
+            P_Base_Type := Base_Type (P_Type);
+
+         --  GNAT extension (AI22-0152-1): the prefix is an optional object,
+         --  apply the attribute to its designated value (P._p.all).
+
+         elsif Is_Optional_Wrapper (P_Type) then
+            Rewrite_Optional_Prefix (P_Old);
+            Resolve (P_Old);
             P_Type := Etype (P_Old);
 
             if P_Type = Any_Type then

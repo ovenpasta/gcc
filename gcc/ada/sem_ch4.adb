@@ -41,6 +41,7 @@ with Namet.Sp;       use Namet.Sp;
 with Nlists;         use Nlists;
 with Nmake;          use Nmake;
 with Opt;            use Opt;
+with Optional_Objects; use Optional_Objects;
 with Output;         use Output;
 with Restrict;       use Restrict;
 with Rident;         use Rident;
@@ -2832,6 +2833,14 @@ package body Sem_Ch4 is
                Pent := Entity (Selector_Name (P));
             end if;
 
+            --  GNAT extension (AI22-0152-1): the prefix is an optional
+            --  object, index its designated value.
+
+            if Is_Optional_Wrapper (Array_Type) then
+               Rewrite_Optional_Prefix (P);
+               Array_Type := Etype (P);
+            end if;
+
             --  Prefix must be appropriate for an array type, taking into
             --  account a possible implicit dereference.
 
@@ -4110,6 +4119,17 @@ package body Sem_Ch4 is
                   (Etype (Actual) /= Universal_Integer
                     or else not Is_Descendant_Of_Address (Etype (Formal))
                     or else In_Predefined_Unit (N))
+               then
+                  Next_Actual (Actual);
+                  Next_Formal (Formal);
+
+               --  GNAT extension (AI22-0152-1): an actual of type T for a
+               --  formal of type "null or T" of mode in, or the reverse. The
+               --  actual is converted when it is resolved (Sem_Res.Resolve).
+
+               elsif Optional_Conversion_OK (Etype (Formal), Actual)
+                 and then (Ekind (Formal) = E_In_Parameter
+                            or else not Is_Optional_Wrapper (Etype (Formal)))
                then
                   Next_Actual (Actual);
                   Next_Formal (Formal);
@@ -5412,6 +5432,17 @@ package body Sem_Ch4 is
          end if;
       end if;
 
+      --  GNAT extension (AI22-0152-1): the prefix is an optional object,
+      --  select from its designated value (Pref._p.all), unless this is the
+      --  selection of the component of the wrapper itself.
+
+      if Is_Optional_Wrapper (Prefix_Type)
+        and then Chars (Sel) /= Wrapper_Component_Name
+      then
+         Rewrite_Optional_Prefix (Pref);
+         Prefix_Type := Etype (Pref);
+      end if;
+
       if Is_Access_Type (Prefix_Type) then
 
          --  A RACW object can never be used as prefix of a selected component
@@ -6381,6 +6412,13 @@ package body Sem_Ch4 is
          Analyze_Overloaded_Slice;
 
       else
+         --  GNAT extension (AI22-0152-1): the prefix is an optional object,
+         --  slice its designated value.
+
+         if Is_Optional_Wrapper (Etype (P)) then
+            Rewrite_Optional_Prefix (P);
+         end if;
+
          Array_Type := Etype (P);
          Set_Etype (N, Any_Type);
 
@@ -9559,7 +9597,15 @@ package body Sem_Ch4 is
       Actual := First_Actual (N);
       Formal := First_Formal (Designated_Type (Typ));
       while Present (Actual) and then Present (Formal) loop
-         if not Has_Compatible_Type (Actual, Etype (Formal)) then
+         if not Has_Compatible_Type (Actual, Etype (Formal))
+
+           --  GNAT extension (AI22-0152-1), see Analyze_One_Call
+
+           and then not
+             (Optional_Conversion_OK (Etype (Formal), Actual)
+               and then (Ekind (Formal) = E_In_Parameter
+                          or else not Is_Optional_Wrapper (Etype (Formal))))
+         then
             return False;
          end if;
 

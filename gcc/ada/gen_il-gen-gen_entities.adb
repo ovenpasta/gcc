@@ -529,6 +529,7 @@ begin -- Gen_IL.Gen.Gen_Entities
         Sm (Optimize_Alignment_Time, Flag),
         Sm (Optional_Wrapper, Node_Id),
         Sm (Optional_Wrapper_Adjust, Node_Id, Base_Type_Only),
+        Sm (Optional_Wrapper_Equality, Node_Id, Base_Type_Only),
         Sm (Optional_Wrapper_Finalize, Node_Id, Base_Type_Only),
         Sm (Partial_View_Has_Unknown_Discr, Flag),
         Sm (Related_Expression, Node_Id),
