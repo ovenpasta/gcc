@@ -393,8 +393,9 @@ package Optional_Objects is
    --  Called by Exp_Ch6.Expand_Actuals for Var, the renaming of an elementary
    --  actual that is a part of the value of an optional object, passed by
    --  copy for an out or in out formal: Var is used only before the call
-   --  (the copy back evaluates the name of the actual again), so it is not
-   --  a reference that lives across the call (see Process_Pin_Region).
+   --  (the copy back after the call evaluates the name of the actual again),
+   --  so it is not a reference that lives across the call (see Process_Pin_
+   --  Region).
 
    function Needs_Optional_Conversion
      (N    : Node_Id;
