@@ -48,25 +48,31 @@
 
 --  * Sequential (the tasking run time is not part of the program): one
 --    table in thread-local storage, held in a static array while it has at
---    most 12 entries and on the heap beyond (doubling when three quarters
+--    most 48 entries and on the heap beyond (doubling when three quarters
 --    full, returned when the last pin is removed). No lock.
 
 --  * Shared (the tasking run time is part of the program, which is known
 --    from the soft links for RTS locks, installed by System.Tasking.
 --    Initialization from a linker constructor, before any Ada code runs):
---    one table for the whole program, so that the pins of every task are
---    seen by every task (a task may release an object while another task
---    holds a reference into it, after a rendezvous, a protected action, the
---    end of a task, a suspension object...). The table is divided into 64
---    stripes chosen by the hash of the address, each with its own RTS lock,
---    its own 8 entries and, beyond, its own heap table. The critical
---    sections only probe or update one stripe: no other lock is taken, no
---    user code is called and no exception is raised while a stripe lock is
---    held, so the operations may be used in protected actions. Since the
---    mode is chosen before any pin can exist, no pin has to be moved from a
---    sequential table to the shared one. Threads that are not Ada tasks
---    (foreign threads that call Ada code) use the shared table like tasks
---    in a program with tasking; without the tasking run time, they are not
+--    the pins of every task are seen by every task (a task may release an
+--    object while another task holds a reference into it, after a
+--    rendezvous, a protected action, the end of a task, a suspension
+--    object...). Each task that holds pins owns a table (with 48 static
+--    entries) on the heap, registered in a list: the task changes only its
+--    own table (under the RTS lock of the table, which the other tasks take
+--    only to look up a block), so the pins of different tasks do not
+--    contend; a release check looks up the block in the tables of all the
+--    tasks that may hold it (each table has a count of entries per bucket
+--    of hash values, readable without the lock). A task gives its table
+--    back when it removes its last pin (the table is then reused, so the
+--    tables are as many as the tasks that hold pins at the same time).
+--    The critical sections take no other lock (except the global lock of
+--    detached blocks, taken first), call no user code and raise no
+--    exception, so the operations may be used in protected actions. Since
+--    the mode is chosen before any pin can exist, no pin has to be moved
+--    from a sequential table to the shared one. Threads that are not Ada
+--    tasks (foreign threads that call Ada code) own tables like tasks in
+--    a program with tasking; without the tasking run time, they are not
 --    supported (as for the rest of the sequential run time).
 
 --  The pins of one task on one block are counted with those of the other
@@ -75,8 +81,9 @@
 
 --  None of the operations is an abort completion point: with the GCC
 --  zero-cost exception mechanism, an abort is only delivered at polling
---  points, so a table is never left in an inconsistent state, and a stripe
---  lock is never left held.
+--  points, so a table is never left in an inconsistent state, and a lock
+--  is never left held. A stack overflow is detected (Storage_Error) before
+--  a table is changed or a lock is taken.
 
 package System.Optional_Pins is
    pragma Preelaborate;
@@ -86,10 +93,10 @@ package System.Optional_Pins is
    --  Zero if no block is pinned in the program. The compiled code reads it
    --  before calling Check_Release or Detach: when it is 0, a release needs
    --  no other check. In the sequential mode, this is the number of pins;
-   --  in the shared mode, the number of stripes of the table that have
-   --  entries (it is updated with the entries, under the lock of the stripe,
-   --  so a task that has synchronized with the task that took a pin sees a
-   --  nonzero value).
+   --  in the shared mode, the number of tasks that hold pins (it is
+   --  incremented before the first pin of a task and decremented after its
+   --  last unpin, so a task that has synchronized with a task that holds a
+   --  pin sees a nonzero value).
 
    Pin_Count : Natural := 0;
    pragma Thread_Local_Storage (Pin_Count);

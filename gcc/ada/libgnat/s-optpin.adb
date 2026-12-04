@@ -46,6 +46,10 @@ package body System.Optional_Pins is
    -- Tables --
    ------------
 
+   --  A table is an open-addressing hash table with linear probing, held in
+   --  static entries while it has at most 3/4 of them used, and on the heap
+   --  beyond (doubling when three quarters full, given back when empty).
+
    type Entry_Type is record
       Key      : Address;
       --  Address of the block, Null_Address for a free entry
@@ -68,10 +72,16 @@ package body System.Optional_Pins is
    type Table_Ptr is access all Table_Type;
    for Table_Ptr'Storage_Size use 0;
    pragma No_Strict_Aliasing (Table_Ptr);
-   --  A table, in static storage or on the heap (only a prefix of length
+   --  The entries of a table, static or on the heap (only a prefix of length
    --  Mask + 1 is used)
 
    function To_Table is new Ada.Unchecked_Conversion (Address, Table_Ptr);
+
+   Inline_Log : constant := 6;
+
+   type Inline_Entries is
+     array (Index range 0 .. 2 ** Inline_Log - 1) of Entry_Type;
+   --  The static entries of a table
 
    type Table_Desc is record
       Table : Address;
@@ -79,20 +89,13 @@ package body System.Optional_Pins is
       --  first pin
 
       Inline : Address;
-      --  The static entries of the table (Inline_Size of them)
-
-      Inline_Log : Natural;
-      --  Log2 of the number of static entries
+      --  The static entries of the table
 
       Mask : Index;
       --  Capacity minus 1 (0 before the first pin)
 
       Log : Natural;
       --  Log2 of the capacity
-
-      Pre : Natural;
-      --  Number of high bits of the hash that are not used for the index in
-      --  the table (those that select the stripe in the shared mode)
 
       Used : Index;
       --  Number of used entries
@@ -113,36 +116,58 @@ package body System.Optional_Pins is
    pragma Inline (Home);
    --  Preferred index in D of a key of hash H
 
-   procedure Setup (D : Desc_Ptr);
-   pragma Inline (Setup);
-   --  Make D use its static entries if it is not set up yet
-
    procedure Find
      (D     : Desc_Ptr;
       Key   : Address;
-      H     : Unsigned_64;
       Pos   : out Index;
       Found : out Boolean);
    pragma Inline (Find);
-   --  Look for Key, of hash H, in D (set up). If found, set Pos to its entry
-   --  and Found to True, otherwise set Pos to the free entry where Key would
-   --  be inserted and Found to False.
+   --  Look for Key in D. If found, set Pos to its entry and Found to True,
+   --  otherwise set Pos to the free entry where Key would be inserted (if D
+   --  is set up) and Found to False.
 
    function Grow (D : Desc_Ptr) return Boolean;
    --  Double the capacity of D (moving it to the heap). Return False, with D
    --  unchanged, if no memory is available.
 
-   function Add (D : Desc_Ptr; Key : Address) return Boolean;
-   --  Add a pin of Key to D. Return False, with D unchanged, if a new entry
+   procedure Add
+     (D         : Desc_Ptr;
+      Key       : Address;
+      OK        : out Boolean;
+      New_Entry : out Boolean);
+   --  Add a pin of Key to D, setting up D if needed. New_Entry is set if
+   --  Key had no entry. OK is set to False, with D unchanged, if a new entry
    --  is needed and D cannot grow.
 
-   function Remove_Pin (D : Desc_Ptr; Pos : Index) return Boolean;
-   --  Remove a pin of the key of the used entry at Pos of D. Return True if
-   --  the key was detached and this was its last pin.
+   procedure Remove_Pin (D : Desc_Ptr; Pos : Index; Removed : out Boolean);
+   --  Remove a pin of the key of the used entry at Pos of D. Removed is set
+   --  if this was the last pin of the key (its entry is then removed).
 
    procedure Remove (D : Desc_Ptr; Pos : Index);
    --  Remove the entry at Pos (backward-shift deletion, so that no probe
    --  sequence is broken), and give the heap table back when D is empty.
+
+   procedure Probe_Stack;
+   pragma No_Inline (Probe_Stack);
+   --  Touch the stack below the frame of the caller, deeper than any of the
+   --  operations below goes (including malloc and free, and the RTS locks),
+   --  so that a stack overflow raises Storage_Error before a table is
+   --  changed or a lock is taken, never in the middle (called first by each
+   --  operation that changes or locks a table).
+
+   -----------------
+   -- Probe_Stack --
+   -----------------
+
+   procedure Probe_Stack is
+      Page : constant := 4096;
+      Area : array (1 .. 4 * Page) of Character;
+      pragma Volatile (Area);
+   begin
+      for J in 0 .. 3 loop
+         Area (1 + J * Page) := ' ';
+      end loop;
+   end Probe_Stack;
 
    ----------
    -- Hash --
@@ -159,21 +184,8 @@ package body System.Optional_Pins is
 
    function Home (D : Desc_Ptr; H : Unsigned_64) return Index is
    begin
-      return Index (Shift_Right (Shift_Left (H, D.Pre), 64 - D.Log));
+      return Index (Shift_Right (H, 64 - D.Log));
    end Home;
-
-   -----------
-   -- Setup --
-   -----------
-
-   procedure Setup (D : Desc_Ptr) is
-   begin
-      if D.Mask = 0 then
-         D.Table := D.Inline;
-         D.Log   := D.Inline_Log;
-         D.Mask  := 2 ** D.Inline_Log - 1;
-      end if;
-   end Setup;
 
    ----------
    -- Find --
@@ -182,13 +194,21 @@ package body System.Optional_Pins is
    procedure Find
      (D     : Desc_Ptr;
       Key   : Address;
-      H     : Unsigned_64;
       Pos   : out Index;
       Found : out Boolean)
    is
       T : constant Table_Ptr := To_Table (D.Table);
-      I : Index := Home (D, H);
+      I : Index;
    begin
+      Pos   := 0;
+      Found := False;
+
+      if D.Mask = 0 then
+         return;
+      end if;
+
+      I := Home (D, Hash (Key));
+
       loop
          if T (I).Key = Key then
             Pos   := I;
@@ -196,8 +216,7 @@ package body System.Optional_Pins is
             return;
 
          elsif T (I).Key = Null_Address then
-            Pos   := I;
-            Found := False;
+            Pos := I;
             return;
          end if;
 
@@ -219,7 +238,7 @@ package body System.Optional_Pins is
       Pos      : Index;
 
    begin
-      if D.Log + D.Pre >= 64 - 4 or else D.Log >= Max_Log then
+      if D.Log >= Max_Log then
          return False;
       end if;
 
@@ -244,7 +263,7 @@ package body System.Optional_Pins is
 
       for J in 0 .. Old_Mask loop
          if Old_T (J).Key /= Null_Address then
-            Find (D, Old_T (J).Key, Hash (Old_T (J).Key), Pos, Found);
+            Find (D, Old_T (J).Key, Pos, Found);
             New_T (Pos) := Old_T (J);
          end if;
       end loop;
@@ -264,15 +283,26 @@ package body System.Optional_Pins is
    -- Add --
    ---------
 
-   function Add (D : Desc_Ptr; Key : Address) return Boolean is
-      H     : constant Unsigned_64 := Hash (Key);
+   procedure Add
+     (D         : Desc_Ptr;
+      Key       : Address;
+      OK        : out Boolean;
+      New_Entry : out Boolean)
+   is
       Found : Boolean;
       Pos   : Index;
       T     : Table_Ptr;
 
    begin
-      Setup (D);
-      Find (D, Key, H, Pos, Found);
+      if D.Mask = 0 then
+         D.Table := D.Inline;
+         D.Log   := Inline_Log;
+         D.Mask  := 2 ** Inline_Log - 1;
+      end if;
+
+      Find (D, Key, Pos, Found);
+      OK        := True;
+      New_Entry := not Found;
 
       if Found then
          T := To_Table (D.Table);
@@ -283,18 +313,17 @@ package body System.Optional_Pins is
 
          if 4 * (D.Used + 1) > 3 * (D.Mask + 1) then
             if not Grow (D) then
-               return False;
+               OK := False;
+               return;
             end if;
 
-            Find (D, Key, H, Pos, Found);
+            Find (D, Key, Pos, Found);
          end if;
 
          T := To_Table (D.Table);
          T (Pos) := (Key => Key, Count => 1, Detached => False);
          D.Used := D.Used + 1;
       end if;
-
-      return True;
    end Add;
 
    ------------
@@ -331,8 +360,8 @@ package body System.Optional_Pins is
       if D.Used = 0 and then D.Table /= D.Inline then
          System.CRTL.free (D.Table);
          D.Table := D.Inline;
-         D.Log   := D.Inline_Log;
-         D.Mask  := 2 ** D.Inline_Log - 1;
+         D.Log   := Inline_Log;
+         D.Mask  := 2 ** Inline_Log - 1;
       end if;
    end Remove;
 
@@ -340,19 +369,16 @@ package body System.Optional_Pins is
    -- Remove_Pin --
    ----------------
 
-   function Remove_Pin (D : Desc_Ptr; Pos : Index) return Boolean is
-      T        : constant Table_Ptr := To_Table (D.Table);
-      Detached : Boolean;
-
+   procedure Remove_Pin (D : Desc_Ptr; Pos : Index; Removed : out Boolean) is
+      T : constant Table_Ptr := To_Table (D.Table);
    begin
       if T (Pos).Count > 1 then
          T (Pos).Count := T (Pos).Count - 1;
-         return False;
+         Removed := False;
+      else
+         Remove (D, Pos);
+         Removed := True;
       end if;
-
-      Detached := T (Pos).Detached;
-      Remove (D, Pos);
-      return Detached;
    end Remove_Pin;
 
    --  The group stack (see Pin_Group): in thread-local storage while it
@@ -388,24 +414,20 @@ package body System.Optional_Pins is
    -- Sequential mode --
    ---------------------
 
-   Seq_Inline_Log : constant := 4;
+   --  The table of the task (of the program) in thread-local storage
 
-   type Seq_Inline_Type is
-     array (Index range 0 .. 2 ** Seq_Inline_Log - 1) of Entry_Type;
-
-   Seq_Inline : Seq_Inline_Type := (others => (Null_Address, 0, False));
+   Seq_Inline : Inline_Entries := (others => (Null_Address, 0, False));
    pragma Thread_Local_Storage (Seq_Inline);
 
    Seq : aliased Table_Desc :=
-     (Table      => Null_Address,
-      Inline     => Null_Address,
-      Inline_Log => Seq_Inline_Log,
-      Mask       => 0,
-      Log        => 0,
-      Pre        => 0,
-      Used       => 0);
+     (Table  => Null_Address,
+      Inline => Null_Address,
+      Mask   => 0,
+      Log    => 0,
+      Used   => 0);
    pragma Thread_Local_Storage (Seq);
-   --  The table of the task (Inline is set when the table is set up)
+   --  Inline is set when the table is first used (the address of a variable
+   --  in thread-local storage is not static)
 
    function Seq_Desc return Desc_Ptr;
    pragma Inline (Seq_Desc);
@@ -424,27 +446,80 @@ package body System.Optional_Pins is
    -- Shared mode --
    -----------------
 
-   Stripe_Bits : constant := 6;
-   Stripes     : constant := 2 ** Stripe_Bits;
+   --  Each task that holds pins owns a table, registered in a list that
+   --  every task can walk: a task updates only its own table (no contention
+   --  on the pins, which are by far the most frequent operations), and the
+   --  release checks look up the block in the tables of all the tasks.
 
-   Stripe_Inline_Log : constant := 3;
+   --  A table has an RTS lock, taken by its owner to change it and by the
+   --  other tasks to read it. For each of 256 buckets of hash values, it
+   --  also has the number of blocks of the bucket that it holds, written
+   --  by the owner (under the lock, with release semantics) and read by the
+   --  other tasks without the lock (with acquire semantics): a task that
+   --  finds 0 for the bucket of a block need not lock the table. If a pin
+   --  happened before a check (the two tasks synchronized in between), the
+   --  check sees a nonzero count and then finds the entry under the lock.
 
-   type Stripe_Inline_Type is
-     array (Index range 0 .. 2 ** Stripe_Inline_Log - 1) of Entry_Type;
+   --  A task owns a table while it holds pins: it claims one (preferably
+   --  the one it used last) when it takes its first pin, and gives it back
+   --  when it removes its last one, so the tables of terminated tasks are
+   --  reused and their number is that of the tasks that hold pins at the
+   --  same time. Tables are never freed (other tasks may be walking the
+   --  list).
 
-   type Stripe_Type is record
-      Lock   : aliased System.OS_Locks.RTS_Lock;
-      Desc   : aliased Table_Desc;
-      Inline : aliased Stripe_Inline_Type;
+   --  A detached block (see Detach) is freed by the task that removes its
+   --  last pin in the program. The marking of the entries of a block as
+   --  detached, and the removal of the last pin of an entry marked detached
+   --  (with the lookup of the block in the other tables, to know whether
+   --  this was the last pin of the program), are done under a global lock,
+   --  Detach_Lock, so that exactly one task frees the block. No pin is ever
+   --  added to a detached block (its owner is null).
+
+   --  The order of the locks is: Detach_Lock, then the lock of a table.
+   --  Apart from that, only one lock is held at a time.
+
+   Bucket_Bits : constant := 8;
+
+   type Bucket_Counts is array (0 .. 2 ** Bucket_Bits - 1) of Unsigned_32;
+
+   type Task_Table is record
+      Lock : aliased System.OS_Locks.RTS_Lock;
+      --  Protects Desc and the entries
+
+      Desc : aliased Table_Desc;
+      --  The table
+
+      Owner : Unsigned_32;
+      --  1 while a task owns the table, 0 when it is free (atomic)
+
+      Next : Address;
+      --  The next table of the list (set before the table is published)
+
+      Counts : Bucket_Counts;
+      --  Number of entries of each bucket (written under the lock, read
+      --  without it, atomically)
+
+      Inline : Inline_Entries;
+      --  The static entries of the table
    end record;
 
-   type Stripe_Array is array (0 .. Stripes - 1) of aliased Stripe_Type;
-   type Stripe_Array_Ptr is access all Stripe_Array;
-   for Stripe_Array_Ptr'Storage_Size use 0;
-   pragma No_Strict_Aliasing (Stripe_Array_Ptr);
+   type Task_Table_Ptr is access all Task_Table;
+   for Task_Table_Ptr'Storage_Size use 0;
+   pragma No_Strict_Aliasing (Task_Table_Ptr);
 
-   function To_Stripes is
-     new Ada.Unchecked_Conversion (Address, Stripe_Array_Ptr);
+   function To_Task_Table is
+     new Ada.Unchecked_Conversion (Address, Task_Table_Ptr);
+
+   type Global_Area is record
+      Detach_Lock : aliased System.OS_Locks.RTS_Lock;
+   end record;
+
+   type Global_Area_Ptr is access all Global_Area;
+   for Global_Area_Ptr'Storage_Size use 0;
+   pragma No_Strict_Aliasing (Global_Area_Ptr);
+
+   function To_Global is
+     new Ada.Unchecked_Conversion (Address, Global_Area_Ptr);
 
    Mode_Unknown    : constant := 0;
    Mode_Sequential : constant := 1;
@@ -453,8 +528,16 @@ package body System.Optional_Pins is
    Mode : Unsigned_8 := Mode_Unknown;
    --  Read with acquire semantics and written with release semantics
 
-   Shared_Table : Address := Null_Address;
-   --  The stripes (on the heap) in the shared mode, set before Mode
+   Global : Address := Null_Address;
+   --  The global area (on the heap) in the shared mode, set before Mode
+
+   Tables : Address := Null_Address;
+   --  The first table of the list (atomic)
+
+   Mine : Address := Null_Address;
+   pragma Thread_Local_Storage (Mine);
+   --  The table owned by the task while Pin_Count is positive, otherwise
+   --  the last table it owned (or Null_Address)
 
    Acquire : constant := 2;
    Release : constant := 3;
@@ -466,6 +549,12 @@ package body System.Optional_Pins is
    procedure Store_8 (Ptr : Address; Val : Unsigned_8; Model : Integer);
    pragma Import (Intrinsic, Store_8, "__atomic_store_1");
 
+   function Load_32 (Ptr : Address; Model : Integer) return Unsigned_32;
+   pragma Import (Intrinsic, Load_32, "__atomic_load_4");
+
+   procedure Store_32 (Ptr : Address; Val : Unsigned_32; Model : Integer);
+   pragma Import (Intrinsic, Store_32, "__atomic_store_4");
+
    function Add_Fetch_32
      (Ptr : Address; Val : Unsigned_32; Model : Integer) return Unsigned_32;
    pragma Import (Intrinsic, Add_Fetch_32, "__atomic_add_fetch_4");
@@ -474,14 +563,29 @@ package body System.Optional_Pins is
      (Ptr : Address; Val : Unsigned_32; Model : Integer) return Unsigned_32;
    pragma Import (Intrinsic, Sub_Fetch_32, "__atomic_sub_fetch_4");
 
-   function Compare_Exchange
+   function Compare_Exchange_32
+     (Ptr           : Address;
+      Expected      : Address;
+      Desired       : Unsigned_32;
+      Weak          : Boolean;
+      Success_Model : Integer;
+      Failure_Model : Integer) return Boolean;
+   pragma Import
+     (Intrinsic, Compare_Exchange_32, "__atomic_compare_exchange_4");
+
+   function Load_Address
+     (Ptr : Address; Model : Integer) return Integer_Address;
+   pragma Import (Intrinsic, Load_Address, "__atomic_load_n");
+
+   function Compare_Exchange_Address
      (Ptr           : Address;
       Expected      : Address;
       Desired       : Integer_Address;
       Weak          : Boolean;
       Success_Model : Integer;
       Failure_Model : Integer) return Boolean;
-   pragma Import (Intrinsic, Compare_Exchange, "__atomic_compare_exchange_n");
+   pragma Import
+     (Intrinsic, Compare_Exchange_Address, "__atomic_compare_exchange_n");
 
    function Current_Mode return Unsigned_8;
    pragma Inline (Current_Mode);
@@ -489,23 +593,54 @@ package body System.Optional_Pins is
 
    procedure Choose_Mode;
    --  Choose the mode (see the spec). In the shared mode, allocate the
-   --  stripes and initialize their locks; if another task has done it
-   --  concurrently, use its stripes and give ours back.
+   --  global area and initialize its lock; if another task has done it
+   --  concurrently, use its area and give ours back.
 
-   function Stripe_Of (Key : Address) return not null access Stripe_Type;
-   pragma Inline (Stripe_Of);
-   --  The stripe of the shared table that holds Key
+   function Bucket (Key : Address) return Natural;
+   pragma Inline (Bucket);
+   --  The bucket of Key
 
-   procedure Lock (S : not null access Stripe_Type);
-   procedure Unlock (S : not null access Stripe_Type);
+   function First_Table return Task_Table_Ptr;
+   pragma Inline (First_Table);
+   --  The first table of the list (null if none)
+
+   function Claim return Task_Table_Ptr;
+   --  Claim a table for the task, which holds no pin: the one it owned last
+   --  if it is free, otherwise another free one, otherwise a new one. Raise
+   --  Storage_Error if a new table cannot be allocated.
+
+   procedure Give_Back (T : Task_Table_Ptr);
+   pragma Inline (Give_Back);
+   --  Make T, which has no entry, free (the task removed its last pin)
+
+   procedure Lock (T : Task_Table_Ptr);
+   procedure Unlock (T : Task_Table_Ptr);
    pragma Inline (Lock);
    pragma Inline (Unlock);
-   --  Acquire and release the lock of stripe S
+   --  Acquire and release the lock of table T
 
-   procedure Note_Used (Was_Used : Index; S : not null access Stripe_Type);
-   pragma Inline (Note_Used);
-   --  Update Pins_In_Use after a change of the number of used entries of S
-   --  (called with the lock of S held)
+   procedure Note_Entry (T : Task_Table_Ptr; Key : Address; Added : Boolean);
+   pragma Inline (Note_Entry);
+   --  Update the count of the bucket of Key in T after the addition (Added)
+   --  or the removal of an entry for Key (called with the lock of T held)
+
+   function May_Hold (T : Task_Table_Ptr; B : Natural) return Boolean;
+   pragma Inline (May_Hold);
+   --  False if T holds no entry of bucket B (as far as the current task can
+   --  know: see above)
+
+   function Pinned_In (T : Task_Table_Ptr; Key : Address) return Boolean;
+   --  True if T holds an entry for Key (the lock of T is taken for the
+   --  lookup)
+
+   ------------
+   -- Bucket --
+   ------------
+
+   function Bucket (Key : Address) return Natural is
+   begin
+      return Natural (Shift_Right (Hash (Key), 64 - Bucket_Bits));
+   end Bucket;
 
    -----------------
    -- Choose_Mode --
@@ -513,7 +648,7 @@ package body System.Optional_Pins is
 
    procedure Choose_Mode is
       Size     : constant System.CRTL.size_t :=
-                   System.CRTL.size_t (Stripe_Array'Size / Storage_Unit);
+                   System.CRTL.size_t (Global_Area'Size / Storage_Unit);
       New_Addr : Address;
       Expected : aliased Integer_Address := 0;
 
@@ -523,40 +658,22 @@ package body System.Optional_Pins is
          return;
       end if;
 
-      if Shared_Table = Null_Address then
+      if Load_Address (Global'Address, Acquire) = 0 then
          New_Addr := System.CRTL.malloc (Size);
 
          if New_Addr = Null_Address then
             raise Storage_Error with "cannot allocate the pin table";
          end if;
 
-         declare
-            S : constant Stripe_Array_Ptr := To_Stripes (New_Addr);
-         begin
-            for J in S'Range loop
-               SSL.Initialize_RTS_Lock (S (J).Lock'Address);
-               S (J).Inline := (others => Free_Entry);
-               S (J).Desc :=
-                 (Table      => Null_Address,
-                  Inline     => S (J).Inline'Address,
-                  Inline_Log => Stripe_Inline_Log,
-                  Mask       => 0,
-                  Log        => 0,
-                  Pre        => Stripe_Bits,
-                  Used       => 0);
-            end loop;
+         SSL.Initialize_RTS_Lock (To_Global (New_Addr).Detach_Lock'Address);
 
-            if not Compare_Exchange
-                     (Shared_Table'Address, Expected'Address,
-                      To_Integer (New_Addr), False, Seq_Cst, Seq_Cst)
-            then
-               for J in S'Range loop
-                  SSL.Finalize_RTS_Lock (S (J).Lock'Address);
-               end loop;
-
-               System.CRTL.free (New_Addr);
-            end if;
-         end;
+         if not Compare_Exchange_Address
+                  (Global'Address, Expected'Address, To_Integer (New_Addr),
+                   False, Seq_Cst, Seq_Cst)
+         then
+            SSL.Finalize_RTS_Lock (To_Global (New_Addr).Detach_Lock'Address);
+            System.CRTL.free (New_Addr);
+         end if;
       end if;
 
       Store_8 (Mode'Address, Mode_Shared, Release);
@@ -577,47 +694,164 @@ package body System.Optional_Pins is
       return M;
    end Current_Mode;
 
+   -----------
+   -- Claim --
+   -----------
+
+   function Claim return Task_Table_Ptr is
+      Size     : constant System.CRTL.size_t :=
+                   System.CRTL.size_t (Task_Table'Size / Storage_Unit) + 64;
+      Zero     : aliased Unsigned_32;
+      Expected : aliased Integer_Address;
+      New_Addr : Address;
+      T        : Task_Table_Ptr;
+      Ignore   : Unsigned_32;
+
+   begin
+      --  The table owned last, if it is still free
+
+      if Mine /= Null_Address then
+         T    := To_Task_Table (Mine);
+         Zero := 0;
+
+         if Compare_Exchange_32
+              (T.Owner'Address, Zero'Address, 1, False, Acquire, Acquire)
+         then
+            Ignore := Add_Fetch_32 (Pins_In_Use'Address, 1, Seq_Cst);
+            return T;
+         end if;
+      end if;
+
+      --  Another free table
+
+      T := First_Table;
+      while T /= null loop
+         Zero := 0;
+
+         if Load_32 (T.Owner'Address, Acquire) = 0
+           and then Compare_Exchange_32
+                      (T.Owner'Address, Zero'Address, 1, False,
+                       Acquire, Acquire)
+         then
+            Mine   := T.all'Address;
+            Ignore := Add_Fetch_32 (Pins_In_Use'Address, 1, Seq_Cst);
+            return T;
+         end if;
+
+         T := To_Task_Table (T.Next);
+      end loop;
+
+      --  A new table, owned, added at the head of the list (followed by a
+      --  cache line of padding, so that the lines it shares with other
+      --  tables, written by other tasks, are as few as possible)
+
+      New_Addr := System.CRTL.malloc (Size);
+
+      if New_Addr = Null_Address then
+         raise Storage_Error with "cannot allocate a pin table";
+      end if;
+
+      T := To_Task_Table (New_Addr);
+      SSL.Initialize_RTS_Lock (T.Lock'Address);
+      T.Inline := (others => Free_Entry);
+      T.Desc   :=
+        (Table  => Null_Address,
+         Inline => T.Inline'Address,
+         Mask   => 0,
+         Log    => 0,
+         Used   => 0);
+      T.Owner  := 1;
+      T.Counts := (others => 0);
+
+      loop
+         Expected := Load_Address (Tables'Address, Acquire);
+         T.Next   := To_Address (Expected);
+
+         exit when Compare_Exchange_Address
+                     (Tables'Address, Expected'Address,
+                      To_Integer (T.all'Address), False, Seq_Cst, Seq_Cst);
+      end loop;
+
+      Mine   := T.all'Address;
+      Ignore := Add_Fetch_32 (Pins_In_Use'Address, 1, Seq_Cst);
+      return T;
+   end Claim;
+
+   -----------------
+   -- First_Table --
+   -----------------
+
+   function First_Table return Task_Table_Ptr is
+   begin
+      return
+        To_Task_Table (To_Address (Load_Address (Tables'Address, Acquire)));
+   end First_Table;
+
+   ---------------
+   -- Give_Back --
+   ---------------
+
+   procedure Give_Back (T : Task_Table_Ptr) is
+      Ignore : Unsigned_32;
+   begin
+      Ignore := Sub_Fetch_32 (Pins_In_Use'Address, 1, Seq_Cst);
+      Store_32 (T.Owner'Address, 0, Release);
+   end Give_Back;
+
    ----------
    -- Lock --
    ----------
 
-   procedure Lock (S : not null access Stripe_Type) is
+   procedure Lock (T : Task_Table_Ptr) is
    begin
-      SSL.Acquire_RTS_Lock (S.Lock'Address);
+      SSL.Acquire_RTS_Lock (T.Lock'Address);
    end Lock;
 
-   ---------------
-   -- Note_Used --
-   ---------------
+   --------------
+   -- May_Hold --
+   --------------
 
-   procedure Note_Used (Was_Used : Index; S : not null access Stripe_Type) is
-      Ignore : Unsigned_32;
+   function May_Hold (T : Task_Table_Ptr; B : Natural) return Boolean is
    begin
-      if Was_Used = 0 and then S.Desc.Used /= 0 then
-         Ignore := Add_Fetch_32 (Pins_In_Use'Address, 1, Seq_Cst);
-      elsif Was_Used /= 0 and then S.Desc.Used = 0 then
-         Ignore := Sub_Fetch_32 (Pins_In_Use'Address, 1, Seq_Cst);
+      return Load_32 (T.Counts (B)'Address, Acquire) /= 0;
+   end May_Hold;
+
+   ----------------
+   -- Note_Entry --
+   ----------------
+
+   procedure Note_Entry (T : Task_Table_Ptr; Key : Address; Added : Boolean)
+   is
+      B : constant Natural := Bucket (Key);
+   begin
+      if Added then
+         Store_32 (T.Counts (B)'Address, T.Counts (B) + 1, Release);
+      else
+         Store_32 (T.Counts (B)'Address, T.Counts (B) - 1, Release);
       end if;
-   end Note_Used;
+   end Note_Entry;
 
    ---------------
-   -- Stripe_Of --
+   -- Pinned_In --
    ---------------
 
-   function Stripe_Of (Key : Address) return not null access Stripe_Type is
+   function Pinned_In (T : Task_Table_Ptr; Key : Address) return Boolean is
+      Found : Boolean;
+      Pos   : Index;
    begin
-      return
-        To_Stripes (Shared_Table)
-          (Integer (Shift_Right (Hash (Key), 64 - Stripe_Bits)))'Access;
-   end Stripe_Of;
+      Lock (T);
+      Find (T.Desc'Access, Key, Pos, Found);
+      Unlock (T);
+      return Found;
+   end Pinned_In;
 
    ------------
    -- Unlock --
    ------------
 
-   procedure Unlock (S : not null access Stripe_Type) is
+   procedure Unlock (T : Task_Table_Ptr) is
    begin
-      SSL.Release_RTS_Lock (S.Lock'Address);
+      SSL.Release_RTS_Lock (T.Lock'Address);
    end Unlock;
 
    -------------------
@@ -633,22 +867,26 @@ package body System.Optional_Pins is
          return;
       end if;
 
+      Probe_Stack;
+
       if Current_Mode = Mode_Sequential then
          if Seq.Mask /= 0 then
-            Find (Seq_Desc, Block, Hash (Block), Pos, Found);
+            Find (Seq_Desc, Block, Pos, Found);
          end if;
 
       else
          declare
-            S : constant not null access Stripe_Type := Stripe_Of (Block);
+            B : constant Natural := Bucket (Block);
+            T : Task_Table_Ptr   := First_Table;
          begin
-            Lock (S);
+            while T /= null loop
+               if May_Hold (T, B) and then Pinned_In (T, Block) then
+                  Found := True;
+                  exit;
+               end if;
 
-            if S.Desc.Mask /= 0 then
-               Find (S.Desc'Access, Block, Hash (Block), Pos, Found);
-            end if;
-
-            Unlock (S);
+               T := To_Task_Table (T.Next);
+            end loop;
          end;
       end if;
 
@@ -670,32 +908,66 @@ package body System.Optional_Pins is
          return False;
       end if;
 
+      Probe_Stack;
+
       if Current_Mode = Mode_Sequential then
          if Seq.Mask /= 0 then
-            Find (Seq_Desc, Block, Hash (Block), Pos, Found);
+            Find (Seq_Desc, Block, Pos, Found);
 
             if Found then
                To_Table (Seq.Table) (Pos).Detached := True;
             end if;
          end if;
 
-      else
-         declare
-            S : constant not null access Stripe_Type := Stripe_Of (Block);
-         begin
-            Lock (S);
+         return Found;
+      end if;
 
-            if S.Desc.Mask /= 0 then
-               Find (S.Desc'Access, Block, Hash (Block), Pos, Found);
+      declare
+         B      : constant Natural := Bucket (Block);
+         DL     : constant Address :=
+                    To_Global (Global).Detach_Lock'Address;
+         T      : Task_Table_Ptr := First_Table;
+         Any    : Boolean := False;
+         Here   : Boolean;
 
-               if Found then
-                  To_Table (S.Desc.Table) (Pos).Detached := True;
-               end if;
+      begin
+         --  Nothing to do (and no global lock to take) unless a table may
+         --  hold the block
+
+         while T /= null loop
+            if May_Hold (T, B) then
+               Any := True;
+               exit;
             end if;
 
-            Unlock (S);
-         end;
-      end if;
+            T := To_Task_Table (T.Next);
+         end loop;
+
+         if not Any then
+            return False;
+         end if;
+
+         SSL.Acquire_RTS_Lock (DL);
+
+         T := First_Table;
+         while T /= null loop
+            if May_Hold (T, B) then
+               Lock (T);
+               Find (T.Desc'Access, Block, Pos, Here);
+
+               if Here then
+                  To_Table (T.Desc.Table) (Pos).Detached := True;
+                  Found := True;
+               end if;
+
+               Unlock (T);
+            end if;
+
+            T := To_Task_Table (T.Next);
+         end loop;
+
+         SSL.Release_RTS_Lock (DL);
+      end;
 
       return Found;
    end Detach;
@@ -714,15 +986,20 @@ package body System.Optional_Pins is
    ---------
 
    procedure Pin (Block : Address) is
-      OK : Boolean;
+      OK        : Boolean;
+      New_Entry : Boolean;
 
    begin
       if Block = Null_Address then
          return;
       end if;
 
+      Probe_Stack;
+
       if Current_Mode = Mode_Sequential then
-         if not Add (Seq_Desc, Block) then
+         Add (Seq_Desc, Block, OK, New_Entry);
+
+         if not OK then
             raise Storage_Error with "too many optional objects in use";
          end if;
 
@@ -730,28 +1007,35 @@ package body System.Optional_Pins is
 
       else
          declare
-            S        : constant not null access Stripe_Type :=
-                         Stripe_Of (Block);
-            Was_Used : Index;
+            T : Task_Table_Ptr;
          begin
-            Lock (S);
-            Was_Used := S.Desc.Used;
-            OK := Add (S.Desc'Access, Block);
-            Note_Used (Was_Used, S);
-            Unlock (S);
-         end;
+            if Pin_Count = 0 then
+               T := Claim;
+            else
+               T := To_Task_Table (Mine);
+            end if;
 
-         if not OK then
-            raise Storage_Error with "too many optional objects in use";
-         end if;
+            Lock (T);
+            Add (T.Desc'Access, Block, OK, New_Entry);
+
+            if OK and then New_Entry then
+               Note_Entry (T, Block, Added => True);
+            end if;
+
+            Unlock (T);
+
+            if not OK then
+               if Pin_Count = 0 then
+                  Give_Back (T);
+               end if;
+
+               raise Storage_Error with "too many optional objects in use";
+            end if;
+         end;
       end if;
 
       Pin_Count := Pin_Count + 1;
    end Pin;
-
-   ---------------
-   -- Pin_Group --
-   ---------------
 
    procedure Pin_Group (Block : Address) is
       New_Addr : Address;
@@ -761,6 +1045,8 @@ package body System.Optional_Pins is
       if Block = Null_Address then
          return;
       end if;
+
+      Probe_Stack;
 
       if Group_Size = 0 then
          Group      := Small_Stack'Address;
@@ -818,6 +1104,8 @@ package body System.Optional_Pins is
    procedure Unpin_Group (Mark : Natural) is
       Ignore : Boolean;
    begin
+      Probe_Stack;
+
       while Group_Top > Mark loop
          Group_Top := Group_Top - 1;
          Ignore := Unpin (To_Group (Group) (Group_Top));
@@ -840,51 +1128,106 @@ package body System.Optional_Pins is
    -----------
 
    function Unpin (Block : Address) return Boolean is
-      Found : Boolean := False;
-      Last  : Boolean := False;
-      Pos   : Index;
+      Found    : Boolean;
+      Pos      : Index;
+      Removed  : Boolean;
+      Detached : Boolean;
+      Last     : Boolean := False;
 
    begin
-      if Block = Null_Address then
+      if Block = Null_Address or else Pin_Count = 0 then
          return False;
       end if;
 
-      if Current_Mode = Mode_Sequential then
-         if Seq.Mask /= 0 then
-            Find (Seq_Desc, Block, Hash (Block), Pos, Found);
+      Probe_Stack;
 
-            if Found then
-               Last := Remove_Pin (Seq_Desc, Pos);
-               Pins_In_Use := Pins_In_Use - 1;
-            end if;
+      if Current_Mode = Mode_Sequential then
+         Find (Seq_Desc, Block, Pos, Found);
+
+         if not Found then
+            return False;
          end if;
+
+         Detached := To_Table (Seq.Table) (Pos).Detached;
+         Remove_Pin (Seq_Desc, Pos, Removed);
+         Last := Detached and then Removed;
+         Pins_In_Use := Pins_In_Use - 1;
 
       else
          declare
-            S        : constant not null access Stripe_Type :=
-                         Stripe_Of (Block);
-            Was_Used : Index;
+            T : constant Task_Table_Ptr := To_Task_Table (Mine);
          begin
-            Lock (S);
-            Was_Used := S.Desc.Used;
+            Lock (T);
+            Find (T.Desc'Access, Block, Pos, Found);
 
-            if S.Desc.Mask /= 0 then
-               Find (S.Desc'Access, Block, Hash (Block), Pos, Found);
-
-               if Found then
-                  Last := Remove_Pin (S.Desc'Access, Pos);
-                  Note_Used (Was_Used, S);
-               end if;
+            if not Found then
+               Unlock (T);
+               return False;
             end if;
 
-            Unlock (S);
+            Detached := To_Table (T.Desc.Table) (Pos).Detached;
+
+            if not Detached then
+               Remove_Pin (T.Desc'Access, Pos, Removed);
+
+               if Removed then
+                  Note_Entry (T, Block, Added => False);
+               end if;
+
+               Unlock (T);
+
+            --  The last pin of the entry of a detached block, under the
+            --  global lock: if no other table holds the block, this is its
+            --  last pin in the program.
+
+            else
+               Unlock (T);
+
+               declare
+                  B  : constant Natural := Bucket (Block);
+                  DL : constant Address :=
+                         To_Global (Global).Detach_Lock'Address;
+                  U  : Task_Table_Ptr;
+               begin
+                  SSL.Acquire_RTS_Lock (DL);
+                  Lock (T);
+                  Find (T.Desc'Access, Block, Pos, Found);
+                  Remove_Pin (T.Desc'Access, Pos, Removed);
+
+                  if Removed then
+                     Note_Entry (T, Block, Added => False);
+                  end if;
+
+                  Unlock (T);
+
+                  if Removed then
+                     Last := True;
+                     U    := First_Table;
+
+                     while U /= null loop
+                        if U /= T
+                          and then May_Hold (U, B)
+                          and then Pinned_In (U, Block)
+                        then
+                           Last := False;
+                           exit;
+                        end if;
+
+                        U := To_Task_Table (U.Next);
+                     end loop;
+                  end if;
+
+                  SSL.Release_RTS_Lock (DL);
+               end;
+            end if;
+
+            if Pin_Count = 1 then
+               Give_Back (T);
+            end if;
          end;
       end if;
 
-      if Found then
-         Pin_Count := Pin_Count - 1;
-      end if;
-
+      Pin_Count := Pin_Count - 1;
       return Last;
    end Unpin;
 
