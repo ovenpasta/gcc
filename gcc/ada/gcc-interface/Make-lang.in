@@ -400,6 +400,7 @@ GNAT_ADA_OBJS =	\
  ada/nmake.o	\
  ada/mutably_tagged.o	\
  ada/opt.o	\
+ ada/optional_objects.o	\
  ada/osint-c.o	\
  ada/osint.o	\
  ada/output.o	\

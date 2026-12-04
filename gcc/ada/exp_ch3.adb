@@ -51,6 +51,7 @@ with Namet;          use Namet;
 with Nlists;         use Nlists;
 with Nmake;          use Nmake;
 with Opt;            use Opt;
+with Optional_Objects; use Optional_Objects;
 with Restrict;       use Restrict;
 with Rident;         use Rident;
 with Rtsfind;        use Rtsfind;
@@ -10142,6 +10143,18 @@ package body Exp_Ch3 is
       --  (e.g. task types and protected types). In such cases, the freeze
       --  nodes are there for use by Gigi.
 
+      end if;
+
+      --  GNAT extension (AI22-0152-1): the bodies of the Adjust and Finalize
+      --  procedures of an optional wrapper of the type need the type to be
+      --  frozen, and its own type support subprograms to be built.
+
+      if Ekind (Def_Id) in E_Array_Subtype
+                         | E_Array_Type
+                         | E_Record_Subtype
+                         | E_Record_Type
+      then
+         Build_Pending_Wrapper_Bodies (Def_Id);
       end if;
 
       Freeze_Stream_Operations (N, Def_Id);

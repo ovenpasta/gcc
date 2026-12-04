@@ -174,6 +174,14 @@ package body Sprint is
    procedure Indent_End;
    --  Decrease indentation level
 
+   function Null_Inclusion_Printed (Ind : Node_Id) return Boolean;
+   --  GNAT extension (AI22-0152-1). Called for a node whose flag
+   --  Null_Inclusion_Present is set, Ind being its subtype indication.
+   --  Returns False if the generated code is printed and Ind has been
+   --  replaced by a reference to the optional wrapper that implements the
+   --  null inclusion (see Optional_Objects), since "null or" is then part of
+   --  the type that is printed.
+
    procedure Print_Debug_Line (S : String);
    --  Used to print output lines in Debug_Generated_Code mode (this is used
    --  as the argument for a call to Set_Special_Output in package Output).
@@ -414,6 +422,19 @@ package body Sprint is
    begin
       Indent := Indent - 3;
    end Indent_End;
+
+   ----------------------------
+   -- Null_Inclusion_Printed --
+   ----------------------------
+
+   function Null_Inclusion_Printed (Ind : Node_Id) return Boolean is
+   begin
+      return Dump_Original_Only
+        or else not Is_Entity_Name (Ind)
+        or else No (Entity (Ind))
+        or else not Is_Type (Entity (Ind))
+        or else not Is_Optional_Wrapper (Entity (Ind));
+   end Null_Inclusion_Printed;
 
    --------
    -- pg --
@@ -1427,7 +1448,9 @@ package body Sprint is
 
                --  GNAT extension (AI22-0152-1)
 
-               if Null_Inclusion_Present (Node) then
+               if Null_Inclusion_Present (Node)
+                 and then Null_Inclusion_Printed (Subtype_Indication (Node))
+               then
                   Write_Str ("null or ");
                end if;
 
@@ -2477,7 +2500,9 @@ package body Sprint is
 
                   --  GNAT extension (AI22-0152-1)
 
-                  if Null_Inclusion_Present (Node) then
+                  if Null_Inclusion_Present (Node)
+                    and then Null_Inclusion_Printed (Object_Definition (Node))
+                  then
                      Write_Str_With_Col_Check ("null or ");
                   end if;
 
@@ -3468,7 +3493,9 @@ package body Sprint is
 
             --  GNAT extension (AI22-0152-1)
 
-            if Null_Inclusion_Present (Node) then
+            if Null_Inclusion_Present (Node)
+              and then Null_Inclusion_Printed (Subtype_Indication (Node))
+            then
                Write_Str ("null or ");
             end if;
 

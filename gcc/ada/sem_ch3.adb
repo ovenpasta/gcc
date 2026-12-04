@@ -53,6 +53,7 @@ with Namet;          use Namet;
 with Nlists;         use Nlists;
 with Nmake;          use Nmake;
 with Opt;            use Opt;
+with Optional_Objects; use Optional_Objects;
 with Osint;
 with Restrict;       use Restrict;
 with Rident;         use Rident;
@@ -2073,13 +2074,16 @@ package body Sem_Ch3 is
       Generate_Definition (Id);
       Enter_Name (Id);
 
-      --  GNAT extension (AI22-0152-1): null inclusion is parsed, but its
-      --  semantics are not implemented yet. Reject it and otherwise ignore
-      --  it. Error_Msg is used rather than Error_Msg_N so that no node gets
-      --  Error_Posted set, which would change the analysis that follows.
+      --  GNAT extension (AI22-0152-1): the subtype indication of a null
+      --  inclusion in a record component has been replaced by its optional
+      --  wrapper, or rejected, by the first pass on the components (see
+      --  Check_Anonymous_Access_Component). Other components (of protected
+      --  types) are rejected here.
 
-      if Null_Inclusion_Present (Component_Definition (N)) then
-         Error_Msg ("null inclusion is not yet supported", Sloc (Ind));
+      if Null_Inclusion_Present (Component_Definition (N))
+        and then not Is_Record_Type (Current_Scope)
+      then
+         Process_Null_Inclusion (Ind, N);
       end if;
 
       if Present (Ind) then
@@ -3501,6 +3505,14 @@ package body Sem_Ch3 is
 
       elsif Ekind (Prev) = E_Incomplete_Type then
          Process_Incomplete_Dependents (N, T, Prev);
+
+         --  GNAT extension (AI22-0152-1): move an optional wrapper of the
+         --  incomplete view to the full view.
+
+         if Present (Optional_Wrapper (Prev)) then
+            Complete_Optional_Wrapper (T, Prev);
+         end if;
+
          Generate_Reference (Prev, Def_Id, 'c');
          Set_Completion_Referenced (Def_Id);
 
@@ -4430,13 +4442,11 @@ package body Sem_Ch3 is
    --  Start of processing for Analyze_Object_Declaration
 
    begin
-      --  GNAT extension (AI22-0152-1): null inclusion is not supported yet
-      --  (see Analyze_Component_Declaration).
+      --  GNAT extension (AI22-0152-1): replace the subtype indication of a
+      --  null inclusion with its optional wrapper (see Optional_Objects).
 
       if Null_Inclusion_Present (N) then
-         Error_Msg
-           ("null inclusion is not yet supported",
-            Sloc (Object_Definition (N)));
+         Process_Null_Inclusion (Object_Definition (N), N);
       end if;
 
       if Constant_Present (N) then
@@ -5814,13 +5824,11 @@ package body Sem_Ch3 is
    --  Start of processing for Analyze_Subtype_Declaration
 
    begin
-      --  GNAT extension (AI22-0152-1): null inclusion is not supported yet
-      --  (see Analyze_Component_Declaration).
+      --  GNAT extension (AI22-0152-1): replace the subtype indication of a
+      --  null inclusion with its optional wrapper (see Optional_Objects).
 
       if Null_Inclusion_Present (N) then
-         Error_Msg
-           ("null inclusion is not yet supported",
-            Sloc (Subtype_Indication (N)));
+         Process_Null_Inclusion (Subtype_Indication (N), N);
       end if;
 
       Generate_Definition (Id);
@@ -6706,12 +6714,11 @@ package body Sem_Ch3 is
 
       if Present (Component_Typ) then
 
-         --  GNAT extension (AI22-0152-1): null inclusion is not supported
-         --  yet (see Analyze_Component_Declaration).
+         --  GNAT extension (AI22-0152-1): replace the subtype indication of
+         --  a null inclusion with its optional wrapper (Optional_Objects).
 
          if Null_Inclusion_Present (Component_Def) then
-            Error_Msg
-              ("null inclusion is not yet supported", Sloc (Component_Typ));
+            Process_Null_Inclusion (Component_Typ, Component_Def);
          end if;
 
          Element_Type :=
@@ -12332,6 +12339,47 @@ package body Sem_Ch3 is
    --  Start of processing for Check_Anonymous_Access_Component
 
    begin
+      --  GNAT extension (AI22-0152-1): a component whose subtype indication
+      --  has a null inclusion denotes an optional wrapper. It is processed
+      --  here, before the scope of the record is entered, so that the wrapper
+      --  is declared in the enclosing scope, before the type declaration.
+      --  If the component designates the type being declared, the access
+      --  type of the wrapper designates its incomplete view, as above.
+
+      if Nkind (Comp_Def) = N_Component_Definition
+        and then Null_Inclusion_Present (Comp_Def)
+        and then Present (Subtype_Indication (Comp_Def))
+      then
+         declare
+            Ind  : constant Node_Id := Subtype_Indication (Comp_Def);
+            Mark : constant Node_Id :=
+              (if Nkind (Ind) = N_Subtype_Indication
+               then Subtype_Mark (Ind)
+               else Ind);
+
+         begin
+            if Is_Optional_Wrapper_Reference (Ind) then
+               null;
+
+            elsif Designates_T (Mark) then
+               if Legal_Null_Inclusion (Ind, Typ_Decl, Self_Typ => Typ) then
+                  Build_Incomplete_Type_Declaration;
+                  Make_Null_Inclusion (Ind, Typ_Decl, Self_Typ => Typ);
+
+               --  Avoid a further error on the current instance of the type
+
+               else
+                  Rewrite (Ind, New_Occurrence_Of (Any_Type, Sloc (Ind)));
+               end if;
+
+            else
+               Process_Null_Inclusion (Ind, Typ_Decl);
+            end if;
+         end;
+
+         return;
+      end if;
+
       if Present (Access_Def) and then Mentions_T (Access_Def) then
          Acc_Def := Access_To_Subprogram_Definition (Access_Def);
 

@@ -25796,7 +25796,14 @@ package body Sem_Util is
 
    function No_Heap_Finalization (Typ : Entity_Id) return Boolean is
    begin
-      if Ekind (Typ) in E_Access_Type | E_General_Access_Type
+      --  GNAT extension (AI22-0152-1): the objects designated by the access
+      --  type of an optional wrapper are finalized by the wrapper, whatever
+      --  the accessibility level of the access type.
+
+      if Is_Optional_Wrapper_Access (Typ) then
+         return True;
+
+      elsif Ekind (Typ) in E_Access_Type | E_General_Access_Type
         and then Is_Library_Level_Entity (Typ)
       then
          --  A global No_Heap_Finalization pragma applies to all library-level

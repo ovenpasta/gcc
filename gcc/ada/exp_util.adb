@@ -6259,9 +6259,22 @@ package body Exp_Util is
    function Find_Controlled_Prim_Op
      (T : Entity_Id; Name : Name_Id) return Entity_Id
    is
-      Op_Name : constant Name_Id := Name_Of_Controlled_Prim_Op (T, Name);
+      Op_Name : Name_Id;
 
    begin
+      --  GNAT extension (AI22-0152-1): the procedures of an optional wrapper
+      --  are not primitive operations, they are recorded in the type.
+
+      if Is_Optional_Wrapper (T) then
+         case Name is
+            when Name_Adjust   => return Optional_Wrapper_Adjust (T);
+            when Name_Finalize => return Optional_Wrapper_Finalize (T);
+            when others        => return Empty;
+         end case;
+      end if;
+
+      Op_Name := Name_Of_Controlled_Prim_Op (T, Name);
+
       if Op_Name = No_Name then
          return Empty;
       end if;
