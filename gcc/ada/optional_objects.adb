@@ -3538,6 +3538,52 @@ package body Optional_Objects is
       return Frozen (Typ) and then Frozen (Base_Type (Typ));
    end Is_Fully_Frozen;
 
+   ------------------------
+   -- Inlining_Prevented --
+   ------------------------
+
+   function Inlining_Prevented (N : Node_Id) return Boolean is
+      Found : Boolean := False;
+
+      function Visit (Nod : Node_Id) return Traverse_Result;
+      --  Set Found if Nod is the dereference of an optional object
+
+      -----------
+      -- Visit --
+      -----------
+
+      function Visit (Nod : Node_Id) return Traverse_Result is
+      begin
+         if Is_Optional_Dereference (Nod) then
+            Found := True;
+            return Abandon;
+         end if;
+
+         return OK;
+      end Visit;
+
+      procedure Search is new Traverse_Proc (Visit);
+
+      --  Local variables
+
+      A : Node_Id;
+
+   --  Start of processing for Inlining_Prevented
+
+   begin
+      if not Pins_Enabled then
+         return False;
+      end if;
+
+      A := First_Actual (N);
+      while Present (A) and then not Found loop
+         Search (A);
+         Next_Actual (A);
+      end loop;
+
+      return Found;
+   end Inlining_Prevented;
+
    ---------------------------------
    -- Insert_Owned_Release_Checks --
    ---------------------------------

@@ -5634,6 +5634,16 @@ package body Exp_Ch6 is
                   end if;
                end if;
 
+               --  GNAT extension (AI22-0152-1): interference check of the
+               --  actuals that are parts of optional objects
+
+               if Must_Inline
+                 and then Optional_Objects_Used
+                 and then Inlining_Prevented (Call_Node)
+               then
+                  Must_Inline := False;
+               end if;
+
                if Must_Inline then
                   Expand_Inlined_Call (Call_Node, Subp, Orig_Subp);
 
@@ -5676,6 +5686,8 @@ package body Exp_Ch6 is
                                                                        N_Entity
            and then Nkind (Parent (N)) /= N_Function_Call
            and then Nkind (Parent (N)) /= N_Simple_Return_Statement
+           and then not (Optional_Objects_Used
+                          and then Inlining_Prevented (Call_Node))
          then
             Expand_Inlined_Call (Call_Node, Subp, Orig_Subp);
 

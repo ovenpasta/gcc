@@ -332,6 +332,17 @@ package Optional_Objects is
    --       ...
    --    end if;
 
+   function Inlining_Prevented (N : Node_Id) return Boolean;
+   --  Called by Exp_Ch6.Expand_Call before the front-end inlining of call N
+   --  (-gnatN, or a function returning an unconstrained type). Interference
+   --  check: unless it is suppressed, return True if an actual of N goes
+   --  through the dereference of an optional object, so that N is not
+   --  inlined. Front-end inlining replaces the call by the declaration of a
+   --  renaming of the actual and the statements of the body: the region of
+   --  the call, with the pins that protect the actual, would end with the
+   --  renaming, before the body runs. (Back-end inlining is not affected:
+   --  the call and its region remain in the expanded code.)
+
    function Is_Distributed_Assignment (N : Node_Id) return Boolean;
    --  True if assignment statement N is one of the assignments of the
    --  dependent expressions of a conditional expression built by Capture_
