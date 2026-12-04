@@ -2417,36 +2417,47 @@ package body Optional_Objects is
       --  when a scope internal to it is open (the loop of an iterated
       --  component association, for example).
 
+      --  The construct of a block or loop scope is found from the region
+      --  construct upwards, as the block or loop statement whose identifier
+      --  denotes the scope. (The parent of the entity of a loop is not the
+      --  loop statement: every loop, named or not, has an implicit label
+      --  declaration in the enclosing declarative part, and a loop or block
+      --  may have been rewritten since its entity was created.)
+
       Scop := Current_Scope;
 
       if Ekind (Scop) in E_Block | E_Loop
         and then not Scope_Is_Transient
       then
-         if Ekind (Scop) = E_Loop then
-            S_Nd := Parent (Scop);
-         elsif Present (Block_Node (Scop)) then
-            S_Nd := Parent (Block_Node (Scop));
-         else
-            S_Nd := Empty;
-         end if;
-
-         --  The construct of the scope must enclose the statement or
-         --  declaration (or condition) that contains Ctx
-
-         if No (S_Nd) then
-            return;
-         end if;
-
          P := Ctx;
          while Present (P) and then not Is_Region_Construct (P) loop
             P := Parent (P);
          end loop;
 
-         while Present (P) and then P /= S_Nd loop
+         S_Nd := Empty;
+
+         while Present (P) loop
+            if Nkind (P) in N_Block_Statement | N_Loop_Statement
+              and then Present (Identifier (P))
+              and then Is_Entity_Name (Identifier (P))
+              and then Entity (Identifier (P)) = Scop
+            then
+               S_Nd := P;
+               exit;
+            end if;
+
             P := Parent (P);
          end loop;
 
-         if No (P) then
+         --  The construct of the scope must enclose the statement or
+         --  declaration (or condition) that contains Ctx. Otherwise a scope
+         --  internal to the construct is open (the loop of an iterated
+         --  component association or of a quantified expression being
+         --  analyzed): the region is then established when the construct
+         --  is expanded (the dereference is analyzed again in the code
+         --  built for it).
+
+         if No (S_Nd) then
             return;
          end if;
       end if;
