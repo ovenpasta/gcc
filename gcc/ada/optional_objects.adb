@@ -6878,6 +6878,16 @@ package body Optional_Objects is
       --  The dereferences of the region, outer ones of a name first (this is
       --  also the order in which their pins are removed)
 
+      Reached_Twice : Elist_Id := No_Elist;
+      --  The dereferences of the region that are reached more than once by
+      --  the traversal: the expander has made a subtree that contains them
+      --  a part of two constructs (Relocate_Node of a name that remains in
+      --  place, for example the actual of an in out parameter copied into
+      --  the predicate check made after the call). They cannot be rewritten
+      --  as expressions with actions, whose declarations would then be
+      --  elaborated twice: their pins are taken before the construct (see
+      --  Pin_All).
+
       Has_Call : Boolean := False;
       --  Set if the region contains a call that may execute user code
 
@@ -6916,6 +6926,11 @@ package body Optional_Objects is
       --  in (see Note_Copy_In_Renaming). The target of the copy back after
       --  the call is a dereference of its own, which may rely on the facts
       --  established before the call (indexes).
+
+      procedure Hoist_Pin (D : Node_Id; Slot : Entity_Id);
+      --  Evaluate the pointer of dereference D (reached more than once, see
+      --  Reached_Twice) and pin the block it designates in the actions
+      --  before the construct, and replace it with the pointer
 
       procedure Pin_All (L : Elist_Id);
       --  Declare the slots of the dereferences of L, rewrite them so that
@@ -7114,6 +7129,64 @@ package body Optional_Objects is
          return False;
       end In_Loop;
 
+      ---------------
+      -- Hoist_Pin --
+      ---------------
+
+      procedure Hoist_Pin (D : Node_Id; Slot : Entity_Id) is
+         P     : constant Node_Id    := Prefix (D);
+         Loc   : constant Source_Ptr := Sloc (D);
+         Ptr   : constant Entity_Id  := Base_Type (Etype (P));
+         Tmp   : constant Entity_Id  := Make_Temporary (Loc, 'P');
+         Stmts : List_Id;
+         Svg   : constant Suppress_Record := Scope_Suppress;
+
+      begin
+         Stmts := New_List (
+           Make_Procedure_Call_Statement (Loc,
+             Name                   => New_Occurrence_Of (RTE (RE_Pin), Loc),
+             Parameter_Associations => New_List (
+               Make_Block_Address (New_Occurrence_Of (Tmp, Loc)))),
+           Make_Assignment_Statement (Loc,
+             Name       => New_Occurrence_Of (Slot, Loc),
+             Expression => New_Occurrence_Of (Tmp, Loc)));
+
+         Prepend_List_To (Stmts, Make_Unpin_Statements (Slot, Ptr));
+
+         if not Access_Checks_Suppressed (Ptr) then
+            Prepend_To (Stmts,
+              Make_Raise_Constraint_Error (Loc,
+                Condition =>
+                  Make_Op_Eq (Loc,
+                    Left_Opnd  => New_Occurrence_Of (Tmp, Loc),
+                    Right_Opnd => Make_Null (Loc)),
+                Reason    => CE_Access_Check_Failed));
+         end if;
+
+         Stmts := New_List (
+           Make_If_Statement (Loc,
+             Condition       =>
+               Make_Op_Ne (Loc,
+                 Left_Opnd  => New_Occurrence_Of (Tmp, Loc),
+                 Right_Opnd => New_Occurrence_Of (Slot, Loc)),
+             Then_Statements => Stmts));
+
+         Prepend_To (Stmts,
+           Make_Object_Declaration (Loc,
+             Defining_Identifier => Tmp,
+             Constant_Present    => True,
+             Object_Definition   => New_Occurrence_Of (Ptr, Loc),
+             Expression          => Relocate_Node (P)));
+
+         Rewrite (P, New_Occurrence_Of (Tmp, Loc));
+
+         Scope_Suppress.Suppress := (others => True);
+         Store_Before_Actions_In_Scope (Stmts);
+         Scope_Suppress := Svg;
+
+         Analyze (P, Suppress => All_Checks);
+      end Hoist_Pin;
+
       -------------
       -- Pin_All --
       -------------
@@ -7225,17 +7298,32 @@ package body Optional_Objects is
 
          declare
             Slot_Elmt : Elmt_Id := First_Elmt (Slots);
+            Hoisted   : Elist_Id := No_Elist;
+            H_Slots   : Elist_Id := No_Elist;
 
          begin
             Elmt := First_Elmt (L);
             while Present (Elmt) loop
-               Pin_Dereference
-                 (D     => Node (Elmt),
-                  Slot  => Node (Slot_Elmt),
-                  Repin =>
-                    In_Loop (Node (Elmt))
-                      or else (Present (Shared)
-                                and then Contains (Shared, Node (Slot_Elmt))));
+               if Present (Reached_Twice)
+                 and then Contains (Reached_Twice, Node (Elmt))
+               then
+                  if No (Hoisted) then
+                     Hoisted := New_Elmt_List;
+                     H_Slots := New_Elmt_List;
+                  end if;
+
+                  Prepend_Elmt (Node (Elmt), Hoisted);
+                  Prepend_Elmt (Node (Slot_Elmt), H_Slots);
+               else
+                  Pin_Dereference
+                    (D     => Node (Elmt),
+                     Slot  => Node (Slot_Elmt),
+                     Repin =>
+                       In_Loop (Node (Elmt))
+                         or else (Present (Shared)
+                                   and then Contains
+                                              (Shared, Node (Slot_Elmt))));
+               end if;
 
                if not Contains (Unpinned, Node (Slot_Elmt)) then
                   Append_List_To (Unpins,
@@ -7248,6 +7336,35 @@ package body Optional_Objects is
                Next_Elmt (Elmt);
                Next_Elmt (Slot_Elmt);
             end loop;
+
+            --  The dereferences reached more than once are evaluated and
+            --  pinned before the construct, the innermost ones first (in
+            --  the reverse order of L), and replaced by the pointer they
+            --  have evaluated:
+
+            --    Tmp : constant TNIR := Ptr;
+            --    [constraint_error when Tmp = null]
+            --    <unpin Slot if it holds another block>
+            --    Pin (Tmp.all'Address);
+            --    Slot := Tmp;
+
+            --  so they are evaluated once, and the construct and its copy
+            --  read Tmp. This happens for the name of an actual (evaluated
+            --  before the call anyway), whose evaluation may then come
+            --  before that of the other actuals (an order that Ada allows).
+
+            if Present (Hoisted) then
+               declare
+                  H_Elmt : Elmt_Id := First_Elmt (Hoisted);
+                  S_Elmt : Elmt_Id := First_Elmt (H_Slots);
+               begin
+                  while Present (H_Elmt) loop
+                     Hoist_Pin (Node (H_Elmt), Node (S_Elmt));
+                     Next_Elmt (H_Elmt);
+                     Next_Elmt (S_Elmt);
+                  end loop;
+               end;
+            end if;
          end;
 
          --  For a declaration, the pins are removed after it (and, if it is
@@ -7411,6 +7528,35 @@ package body Optional_Objects is
       if No (Derefs) then
          return;
       end if;
+
+      --  Keep one occurrence of the dereferences reached more than once
+
+      declare
+         Next_O : Elmt_Id;
+         Other  : Elmt_Id;
+      begin
+         Elmt := First_Elmt (Derefs);
+         while Present (Elmt) loop
+            Other := Next_Elmt (Elmt);
+            while Present (Other) loop
+               Next_O := Next_Elmt (Other);
+
+               if Node (Other) = Node (Elmt) then
+                  Remove_Elmt (Derefs, Other);
+
+                  if No (Reached_Twice)
+                    or else not Contains (Reached_Twice, Node (Elmt))
+                  then
+                     Append_New_Elmt (Node (Elmt), Reached_Twice);
+                  end if;
+               end if;
+
+               Other := Next_O;
+            end loop;
+
+            Next_Elmt (Elmt);
+         end loop;
+      end;
 
       --  E1: no pins in a region without a call that may execute user code
 
