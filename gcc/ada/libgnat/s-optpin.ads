@@ -38,33 +38,67 @@
 --  unpins it when the reference dies (normally, by exception or by abort).
 --  Releasing or replacing a pinned block raises Program_Error.
 
---  The pins are kept in a table per task (thread-local storage), keyed by
---  the address of the block: the representation of optional objects does
---  not depend on the check, and units compiled with and without the check
---  can be mixed. Pins of one task are not seen by the other tasks.
+--  The pins are kept in a side table keyed by the address of the block: the
+--  representation of optional objects does not depend on the check, and
+--  units compiled with and without the check can be mixed. The table is an
+--  open-addressing hash table with linear probing and backward-shift
+--  deletion; Pin, Unpin and the lookups are O(1) expected.
 
---  The table is an open-addressing hash table with linear probing. It is
---  held in thread-local storage while it has at most 12 entries (no heap
---  allocation), and on the heap beyond (doubling when three quarters full,
---  returned when the last pin is removed). Pin, Unpin and the lookups are
---  O(1) expected.
+--  There are two modes, chosen once, at the first operation of the program:
+
+--  * Sequential (the tasking run time is not part of the program): one
+--    table in thread-local storage, held in a static array while it has at
+--    most 12 entries and on the heap beyond (doubling when three quarters
+--    full, returned when the last pin is removed). No lock.
+
+--  * Shared (the tasking run time is part of the program, which is known
+--    from the soft links for RTS locks, installed by System.Tasking.
+--    Initialization from a linker constructor, before any Ada code runs):
+--    one table for the whole program, so that the pins of every task are
+--    seen by every task (a task may release an object while another task
+--    holds a reference into it, after a rendezvous, a protected action, the
+--    end of a task, a suspension object...). The table is divided into 64
+--    stripes chosen by the hash of the address, each with its own RTS lock,
+--    its own 8 entries and, beyond, its own heap table. The critical
+--    sections only probe or update one stripe: no other lock is taken, no
+--    user code is called and no exception is raised while a stripe lock is
+--    held, so the operations may be used in protected actions. Since the
+--    mode is chosen before any pin can exist, no pin has to be moved from a
+--    sequential table to the shared one. Threads that are not Ada tasks
+--    (foreign threads that call Ada code) use the shared table like tasks
+--    in a program with tasking; without the tasking run time, they are not
+--    supported (as for the rest of the sequential run time).
+
+--  The pins of one task on one block are counted with those of the other
+--  tasks on the same block: a block detached by a task (see Detach) is
+--  finalized and freed by the task that removes its last pin.
 
 --  None of the operations is an abort completion point: with the GCC
 --  zero-cost exception mechanism, an abort is only delivered at polling
---  points, so the table is never left in an inconsistent state.
+--  points, so a table is never left in an inconsistent state, and a stripe
+--  lock is never left held.
 
 package System.Optional_Pins is
    pragma Preelaborate;
 
+   Pins_In_Use : Natural := 0;
+   pragma Atomic (Pins_In_Use);
+   --  Zero if no block is pinned in the program. The compiled code reads it
+   --  before calling Check_Release or Detach: when it is 0, a release needs
+   --  no other check. In the sequential mode, this is the number of pins;
+   --  in the shared mode, the number of stripes of the table that have
+   --  entries (it is updated with the entries, under the lock of the stripe,
+   --  so a task that has synchronized with the task that took a pin sees a
+   --  nonzero value).
+
    Pin_Count : Natural := 0;
    pragma Thread_Local_Storage (Pin_Count);
-   --  Number of pins held by the current task. The compiled code reads it
-   --  before calling Check_Release or Detach: when it is 0 (no pin at all),
-   --  a release needs no other check.
+   --  Number of pins held by the current task (for diagnostics and tests)
 
    procedure Pin (Block : Address);
    --  Add a pin on the block at address Block. Nothing is done if Block is
-   --  Null_Address.
+   --  Null_Address. If the table cannot grow, Storage_Error is raised and
+   --  no pin is added.
 
    function Unpin (Block : Address) return Boolean;
    --  Remove a pin of the block at address Block (added by Pin). Return True
@@ -74,16 +108,16 @@ package System.Optional_Pins is
 
    procedure Check_Release (Block : Address);
    --  Raise Program_Error ("optional object is in use") if the block at
-   --  address Block is pinned by the current task. Called before an explicit
-   --  release or replacement of the value of an optional object, before
-   --  anything is changed.
+   --  address Block is pinned (by any task in the shared mode). Called before
+   --  an explicit release or replacement of the value of an optional object,
+   --  before anything is changed.
 
    function Detach (Block : Address) return Boolean;
    --  Called for an implicit release of the block at address Block (the
-   --  finalization of its owner). If the block is pinned by the current task,
-   --  mark it as detached and return True: the caller sets its owner to null
-   --  and raises Program_Error (see Raise_In_Use), and the block is finalized
-   --  and freed when its last pin is removed. Otherwise return False.
+   --  finalization of its owner). If the block is pinned, mark it as
+   --  detached and return True: the caller sets its owner to null and raises
+   --  Program_Error (see Raise_In_Use), and the block is finalized and freed
+   --  when its last pin is removed. Otherwise return False.
 
    function Group_Mark return Natural;
    --  Return the current position in the group stack of the task (see
@@ -94,6 +128,8 @@ package System.Optional_Pins is
    --  it on the group stack of the task, so that it is unpinned by Unpin_
    --  Group. Used when the number of blocks to pin is not known statically
    --  (the blocks owned by an array of records with optional components).
+   --  If the group stack or the table cannot grow, Storage_Error is raised
+   --  and nothing is pinned or recorded.
 
    procedure Unpin_Group (Mark : Natural);
    --  Unpin the blocks recorded on the group stack after position Mark (a

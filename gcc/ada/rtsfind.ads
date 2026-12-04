@@ -1035,8 +1035,8 @@ package Rtsfind is
      RE_Detach,                          -- System.Optional_Pins
      RE_Group_Mark,                      -- System.Optional_Pins
      RE_Pin,                             -- System.Optional_Pins
-     RE_Pin_Count,                       -- System.Optional_Pins
      RE_Pin_Group,                       -- System.Optional_Pins
+     RE_Pins_In_Use,                     -- System.Optional_Pins
      RE_Raise_In_Use,                    -- System.Optional_Pins
      RE_Unpin,                           -- System.Optional_Pins
      RE_Unpin_Group,                     -- System.Optional_Pins
@@ -2713,8 +2713,8 @@ package Rtsfind is
      RE_Detach                           => System_Optional_Pins,
      RE_Group_Mark                       => System_Optional_Pins,
      RE_Pin                              => System_Optional_Pins,
-     RE_Pin_Count                        => System_Optional_Pins,
      RE_Pin_Group                        => System_Optional_Pins,
+     RE_Pins_In_Use                      => System_Optional_Pins,
      RE_Raise_In_Use                     => System_Optional_Pins,
      RE_Unpin                            => System_Optional_Pins,
      RE_Unpin_Group                      => System_Optional_Pins,

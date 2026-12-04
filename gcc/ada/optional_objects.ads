@@ -326,7 +326,7 @@ package Optional_Objects is
    --  checks that none of the blocks owned directly by the target is pinned,
    --  so that Program_Error is raised before the target is changed:
 
-   --    if Pin_Count /= 0 then
+   --    if Pins_In_Use /= 0 then
    --       Check_Release (Lhs.C1._p.all'Address);  --  if not null
    --       ...
    --    end if;

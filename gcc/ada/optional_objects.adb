@@ -224,7 +224,7 @@ package body Optional_Objects is
    --  optional wrapper, which designates a block about to be released or
    --  replaced explicitly. Return the statement that raises Program_Error if
    --  the block is pinned:
-   --    if Pin_Count /= 0 and then Ptr /= null then
+   --    if Pins_In_Use /= 0 and then Ptr /= null then
    --       Check_Release (Ptr.all'Address);
    --    end if;
 
@@ -2577,7 +2577,7 @@ package body Optional_Objects is
 
       --  Interference check: the explicit release is checked before, so that
       --  Program_Error is raised before anything is changed:
-      --    if Pin_Count /= 0 and then Lhs._p /= null then
+      --    if Pins_In_Use /= 0 and then Lhs._p /= null then
       --       Check_Release (Lhs._p.all'Address);
       --    end if;
 
@@ -3723,7 +3723,8 @@ package body Optional_Objects is
            Make_If_Statement (Loc,
              Condition       =>
                Make_Op_Ne (Loc,
-                 Left_Opnd  => New_Occurrence_Of (RTE (RE_Pin_Count), Loc),
+                 Left_Opnd  =>
+                   New_Occurrence_Of (RTE (RE_Pins_In_Use), Loc),
                  Right_Opnd => Make_Integer_Literal (Loc, 0)),
              Then_Statements => Stmts),
            Suppress => All_Checks);
@@ -4677,7 +4678,7 @@ package body Optional_Objects is
 
    begin
       --  Generate:
-      --    if Pin_Count /= 0 and then Ptr /= null then
+      --    if Pins_In_Use /= 0 and then Ptr /= null then
       --       Check_Release (Ptr.all'Address);
       --    end if;
 
@@ -4687,7 +4688,7 @@ package body Optional_Objects is
             Make_And_Then (Loc,
               Left_Opnd  =>
                 Make_Op_Ne (Loc,
-                  Left_Opnd  => New_Occurrence_Of (RTE (RE_Pin_Count), Loc),
+                  Left_Opnd  => New_Occurrence_Of (RTE (RE_Pins_In_Use), Loc),
                   Right_Opnd => Make_Integer_Literal (Loc, 0)),
               Right_Opnd =>
                 Make_Op_Ne (Loc,
@@ -5565,7 +5566,9 @@ package body Optional_Objects is
       --    begin
       --       V._p := null;
       --       if Old /= null then
-      --          if Pin_Count /= 0 and then Detach (Old.all'Address) then
+      --          if Pins_In_Use /= 0
+      --            and then Detach (Old.all'Address)
+      --          then
       --             Raise_In_Use;
       --          end if;
       --          [Deep_]Finalize (Old.all);
@@ -5597,7 +5600,7 @@ package body Optional_Objects is
                  Left_Opnd  =>
                    Make_Op_Ne (Loc,
                      Left_Opnd  =>
-                       New_Occurrence_Of (RTE (RE_Pin_Count), Loc),
+                       New_Occurrence_Of (RTE (RE_Pins_In_Use), Loc),
                      Right_Opnd => Make_Integer_Literal (Loc, 0)),
                  Right_Opnd =>
                    Make_Function_Call (Loc,
