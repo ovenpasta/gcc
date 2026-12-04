@@ -2191,6 +2191,7 @@ package body Exp_Ch6 is
                   Lhs := New_Copy_Tree (Renamed_Object (Var));
                   Append_List_To (Post_Call,
                     Make_Optional_Null_Checks (Lhs));
+                  Note_Copy_In_Renaming (Var);
 
                else
                   Lhs := New_Occurrence_Of (Var, Loc);

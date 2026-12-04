@@ -2458,6 +2458,27 @@ package body Sem_Ch5 is
 
       Preanalyze_Range (Iter_Name);
 
+      --  GNAT extension (AI22-0152-1): the elements of the value of an
+      --  optional array object are iterated (X._p.all, with an access check)
+
+      if Of_Present (N)
+        and then Optional_Objects_Used
+        and then not Is_Overloaded (Iter_Name)
+        and then Present (Etype (Iter_Name))
+        and then Is_Optional_Wrapper (Etype (Iter_Name))
+        and then Is_Array_Type (Optional_Designated_Type (Etype (Iter_Name)))
+      then
+         Rewrite (Iter_Name,
+           Make_Explicit_Dereference (Sloc (Iter_Name),
+             Prefix =>
+               Make_Selected_Component (Sloc (Iter_Name),
+                 Prefix        => Relocate_Node (Iter_Name),
+                 Selector_Name =>
+                   Make_Identifier (Sloc (Iter_Name),
+                     Wrapper_Component_Name))));
+         Preanalyze_Range (Iter_Name);
+      end if;
+
       --  If the domain of iteration is a function call, make sure the function
       --  itself is frozen. This is an issue if this is a local expression
       --  function.
@@ -2635,6 +2656,14 @@ package body Sem_Ch5 is
             Set_Comes_From_Iterator (Decl);
 
             Insert_Actions (Parent (Parent (N)), New_List (Decl));
+
+            --  GNAT extension (AI22-0152-1): interference check of the
+            --  domain of iteration
+
+            if Optional_Objects_Used then
+               Pin_Iterator_Name (Decl);
+            end if;
+
             Rewrite (Name (N), New_Occurrence_Of (Id, Loc));
             Analyze (Name (N));
             Set_Etype (Id, Typ);

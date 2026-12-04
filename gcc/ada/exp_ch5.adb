@@ -2497,6 +2497,17 @@ package body Exp_Ch5 is
          return;
       end if;
 
+      --  GNAT extension (AI22-0152-1): interference check of the blocks
+      --  owned by the target, which is finalized by the assignment
+
+      if Has_Optional_Component (Typ)
+        and then Chars (Current_Scope) /= Name_uAssign
+        and then not No_Ctrl_Actions (N)
+        and then not No_Finalize_Actions (N)
+      then
+         Insert_Owned_Release_Checks (N);
+      end if;
+
       --  Ada 2005 (AI-327): Handle assignment to priority of protected object
 
       --  Rewrite an assignment to X'Priority into a run-time call
@@ -5903,6 +5914,11 @@ package body Exp_Ch5 is
       Loc    : constant Source_Ptr := Sloc (N);
       Scheme : constant Node_Id    := Iteration_Scheme (N);
       Stmt   : Node_Id;
+
+      Iter_Ent : Entity_Id := Empty;
+      --  GNAT extension (AI22-0152-1): the entity named by an iterator
+      --  specification (see Optional_Objects.Wrap_Pinned_Loop)
+
    begin
       --  Delete null loop
 
@@ -6159,6 +6175,12 @@ package body Exp_Ch5 is
       --  Here to deal with iterator case
 
       elsif Present (Iterator_Specification (Scheme)) then
+         if Optional_Objects_Used
+           and then Is_Entity_Name (Name (Iterator_Specification (Scheme)))
+         then
+            Iter_Ent := Entity (Name (Iterator_Specification (Scheme)));
+         end if;
+
          Expand_Iterator_Loop (N);
 
          --  An iterator loop may generate renaming declarations for elements
@@ -6187,6 +6209,13 @@ package body Exp_Ch5 is
       end if;
 
       Process_Statements_For_Controlled_Objects (Stmt);
+
+      --  GNAT extension (AI22-0152-1): pins of the interference check held
+      --  during the loop
+
+      if Present (Iter_Ent) then
+         Wrap_Pinned_Loop (N, Iter_Ent);
+      end if;
    end Expand_N_Loop_Statement;
 
    --------------------------------

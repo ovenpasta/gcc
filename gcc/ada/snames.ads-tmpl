@@ -1279,6 +1279,7 @@ package Snames is
    Name_Tampering_Check                : constant Name_Id := N + $; -- GNAT
    Name_Tasking_Check                  : constant Name_Id := N + $;
    Name_Raise_Check                    : constant Name_Id := N + $; -- GNAT
+   Name_Interference_Check             : constant Name_Id := N + $; -- GNAT
    Name_All_Checks                     : constant Name_Id := N + $;
    Last_Check_Name                     : constant Name_Id := N + $;
 

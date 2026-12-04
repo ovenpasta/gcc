@@ -150,6 +150,21 @@ package Optional_Objects is
    --    type is passed by copy, its value is read before the call: it is not
    --    taken into account (Set (X, X.Count)).
 
+   --  * Report an error if an actual is an optional object, or an object
+   --    with optional parts (such types are passed by reference), that is a
+   --    component depending on a discriminant of a mutable object (RM
+   --    8.5.1(5), see Sem_Util.Is_Dependent_Component_Of_Mutable_Object): the
+   --    call could change the discriminant while the formal exists, which
+   --    the interference check does not detect (the optional object itself
+   --    would be overwritten, not the value it designates).
+
+   --  * Report an error if a part of the value of an optional object is
+   --    passed for an explicitly aliased formal of a function whose result
+   --    type has access values, unless the result is the prefix of a
+   --    selected component: the result, kept in an object, could designate
+   --    the value after it is released (Reference functions with an access
+   --    discriminant). The interference check only covers the statement.
+
    --  * If Recheck is True (Order_Optional_Actuals or Order_Optional_Default
    --    have evaluated other actuals before, which may release or replace
    --    the optional object), check again that the optional objects in the
@@ -226,6 +241,21 @@ package Optional_Objects is
    --  a record type with a self-referencing optional component is found to
    --  be limited because of a limited component.
 
+   function Declaration_Pin_Cleanups (Scop : Entity_Id) return List_Id;
+   --  Called by Exp_Ch7.Expand_Cleanup_Actions for the block or body whose
+   --  scope is Scop. Return the statements that remove the pins taken by
+   --  the declarations of Scop (see Process_Pin_Region), to be executed by
+   --  its cleanup when the scope is left by an exception, or No_List if
+   --  there are none.
+
+   procedure Establish_Pin_Region (N : Node_Id);
+   --  Called when N, the dereference P._p.all of the value of an optional
+   --  object (or of another value of the access type of an optional
+   --  wrapper), is built or expanded. Unless the interference check is
+   --  suppressed, establish a transient scope for the construct that
+   --  contains N (its region, see Process_Pin_Region): the statement, the
+   --  declaration or the condition, looking through declare expressions.
+
    procedure Expand_Optional_Assignment (N : Node_Id);
    --  Expand assignment statement N, whose target is of an optional wrapper
    --  type W and which is not an initialization (the flags No_Ctrl_Actions
@@ -286,6 +316,19 @@ package Optional_Objects is
    --  are not null, so that the prefix is not evaluated (or captured by a
    --  check) before a call that may release it.
 
+   procedure Insert_Owned_Release_Checks (N : Node_Id);
+   --  Called by Exp_Ch5.Expand_N_Assignment_Statement for assignment
+   --  statement N, whose target is of a type with optional subcomponents
+   --  (flag Has_Optional_Component) and is finalized by the assignment.
+   --  Interference check: unless it is suppressed, insert before N the
+   --  checks that none of the blocks owned directly by the target is pinned,
+   --  so that Program_Error is raised before the target is changed:
+
+   --    if Pin_Count /= 0 then
+   --       Check_Release (Lhs.C1._p.all'Address);  --  if not null
+   --       ...
+   --    end if;
+
    function Is_Distributed_Assignment (N : Node_Id) return Boolean;
    --  True if assignment statement N is one of the assignments of the
    --  dependent expressions of a conditional expression built by Capture_
@@ -343,6 +386,13 @@ package Optional_Objects is
    --  for a new evaluation of Nam (empty if access checks are suppressed).
    --  Used for the copy back of a parameter passed by copy, after the call
    --  (which may have released or replaced an optional object).
+
+   procedure Note_Copy_In_Renaming (Var : Entity_Id);
+   --  Called by Exp_Ch6.Expand_Actuals for Var, the renaming of an elementary
+   --  actual that is a part of the value of an optional object, passed by
+   --  copy for an out or in out formal: Var is used only before the call
+   --  (the copy back evaluates the name of the actual again), so it is not
+   --  a reference that lives across the call (see Process_Pin_Region).
 
    function Needs_Optional_Conversion
      (N    : Node_Id;
@@ -430,6 +480,69 @@ package Optional_Objects is
    --  Process subtype indication Ind, preceded by "null or", in Context (see
    --  Legal_Null_Inclusion): unless already done, check its legality and on
    --  success rewrite it as a reference to the optional wrapper of its type.
+
+   procedure Pin_Iterator_Name (Decl : Node_Id);
+   --  Called by Sem_Ch5.Analyze_Iterator_Specification after the insertion
+   --  and analysis of Decl, the renaming of the name of an iterator
+   --  specification (the domain of iteration of a loop, whose body has not
+   --  been analyzed yet), when the name is not an entity. Interference check:
+   --  unless it is suppressed, the dereferences of optional objects in the
+   --  name pin the blocks they designate, and the pins are removed when the
+   --  loop is left (see Wrap_Pinned_Loop).
+
+   procedure Process_Pin_Region (N : Node_Id);
+   --  Called by Expander.Expand for N, the node of a transient scope, after
+   --  its expansion and before it is wrapped. Interference check: if the
+   --  region of N (N and the actions of the transient scope) contains both a
+   --  dereference of the value of an optional object and a call that may
+   --  execute user code (a subprogram or entry call, explicit or implicit,
+   --  such as a user-defined Adjust, Finalize or "=", other than calls to the
+   --  run-time library and to the subprograms of the optional wrappers whose
+   --  designated type does not reach user code), then each dereference pins
+   --  the heap block it designates when it is evaluated:
+
+   --    Ptr.all   ==>   (do
+   --                        Tmp : constant TNIR := Ptr;
+   --                     begin
+   --                        if Tmp /= Slot then
+   --                           <unpin Slot>;   --  only if Slot is not null
+   --                           Pin (Tmp.all'Address);
+   --                           Slot := Tmp;
+   --                        end if;
+   --                     in Tmp).all
+
+   --  with one Slot : TNIR := null per dereference, declared at the start of
+   --  the region, and the pins are removed when the region is left, also by
+   --  an exception or an abort (cleanup actions of the transient block, or,
+   --  for a declaration, statements after it and the cleanup of the
+   --  enclosing scope, see Declaration_Pin_Cleanups):
+
+   --    if Slot /= null then
+   --       if Unpin (Slot.all'Address) then TNID (Slot); end if;
+   --       Slot := null;
+   --    end if;
+
+   --  where TNID is the Release procedure of the wrapper (a value detached
+   --  while it was pinned is released by its last unpin). Releasing or
+   --  replacing a pinned value raises Program_Error (see Expand_Optional_
+   --  Assignment and the Finalize procedure of the wrappers).
+
+   procedure Wrap_Pinned_Loop (N : Node_Id; Iter : Entity_Id);
+   --  Called by Exp_Ch5.Expand_N_Loop_Statement for N, a loop over an array
+   --  or a container that has been expanded, Iter being the entity named by
+   --  the iterator specification (before the expansion). Interference check:
+   --  if Iter is the renaming of a name through the dereference of optional
+   --  objects, declared before the loop by Sem_Ch5.Analyze_Iterator_
+   --  Specification, the blocks have been pinned by the renaming (see
+   --  Process_Pin_Region) and the pins are removed when the loop is left,
+   --  also by an exception: N is rewritten as
+   --    declare
+   --       <slots, renaming and other declarations made for the loop>
+   --    begin
+   --       <loop>
+   --    at end
+   --       <unpin>
+   --    end;
 
    procedure Resolve_Optional_Conversion (N : Node_Id; Typ : Entity_Id);
    --  N is an expression and Typ the type expected for it. If Typ is an

@@ -43,6 +43,7 @@ with Exp_Ch13;       use Exp_Ch13;
 with Exp_Prag;       use Exp_Prag;
 with Ghost;          use Ghost;
 with Opt;            use Opt;
+with Optional_Objects; use Optional_Objects;
 with Rtsfind;        use Rtsfind;
 with Sem;            use Sem;
 with Sem_Ch8;        use Sem_Ch8;
@@ -536,6 +537,13 @@ package body Expander is
          --  Deal with transient scopes
 
          if Scope_Is_Transient and then N = Node_To_Be_Wrapped then
+
+            --  GNAT extension (AI22-0152-1): pins of the interference check
+
+            if Optional_Objects_Used then
+               Process_Pin_Region (N);
+            end if;
+
             case Nkind (N) is
                when N_Procedure_Call_Statement
                   | N_Statement_Other_Than_Procedure_Call

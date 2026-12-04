@@ -8771,7 +8771,12 @@ package body Exp_Util is
          declare
             Sva : constant Suppress_Array := Scope_Suppress.Suppress;
          begin
-            Scope_Suppress.Suppress := (others => True);
+            --  Not the interference check (AI22-0152-1), which follows the
+            --  suppression state of the user code
+
+            Scope_Suppress.Suppress :=
+              (Interference_Check => Sva (Interference_Check),
+               others             => True);
             Insert_Actions (Assoc_Node, Ins_Actions, Spec_Expr_OK);
             Scope_Suppress.Suppress := Sva;
          end;
@@ -12739,7 +12744,12 @@ package body Exp_Util is
       --  Note: from now on, don't use return statements, instead do a goto
       --  Leave, to ensure that we properly restore Scope_Suppress.Suppress.
 
-      Scope_Suppress.Suppress := (others => True);
+      --  Not the interference check (AI22-0152-1), which follows the
+      --  suppression state of the user code
+
+      Scope_Suppress.Suppress :=
+        (Interference_Check => Svg_Suppress.Suppress (Interference_Check),
+         others             => True);
 
       --  If this is a side-effect-free attribute reference whose expressions
       --  are also side-effect-free and whose prefix is not a name, remove the

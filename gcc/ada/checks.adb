@@ -8093,6 +8093,19 @@ package body Checks is
       end if;
    end Index_Checks_Suppressed;
 
+   ------------------------------------
+   -- Interference_Checks_Suppressed --
+   ------------------------------------
+
+   function Interference_Checks_Suppressed (E : Entity_Id) return Boolean is
+   begin
+      if Present (E) and then Checks_May_Be_Suppressed (E) then
+         return Is_Check_Suppressed (E, Interference_Check);
+      else
+         return Scope_Suppress.Suppress (Interference_Check);
+      end if;
+   end Interference_Checks_Suppressed;
+
    ----------------
    -- Initialize --
    ----------------

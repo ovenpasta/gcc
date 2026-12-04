@@ -850,7 +850,12 @@ package body Sem is
          declare
             Svs : constant Suppress_Array := Scope_Suppress.Suppress;
          begin
-            Scope_Suppress.Suppress := (others => True);
+            --  Not the interference check (AI22-0152-1), which follows the
+            --  suppression state of the user code
+
+            Scope_Suppress.Suppress :=
+              (Interference_Check => Svs (Interference_Check),
+               others             => True);
             Analyze (N);
             Scope_Suppress.Suppress := Svs;
          end;
@@ -889,7 +894,12 @@ package body Sem is
          declare
             Svs : constant Suppress_Array := Scope_Suppress.Suppress;
          begin
-            Scope_Suppress.Suppress := (others => True);
+            --  Not the interference check (AI22-0152-1), which follows the
+            --  suppression state of the user code
+
+            Scope_Suppress.Suppress :=
+              (Interference_Check => Svs (Interference_Check),
+               others             => True);
             Analyze_List (L);
             Scope_Suppress.Suppress := Svs;
          end;
@@ -1154,7 +1164,12 @@ package body Sem is
          declare
             Svs : constant Suppress_Array := Scope_Suppress.Suppress;
          begin
-            Scope_Suppress.Suppress := (others => True);
+            --  Not the interference check (AI22-0152-1), which follows the
+            --  suppression state of the user code
+
+            Scope_Suppress.Suppress :=
+              (Interference_Check => Svs (Interference_Check),
+               others             => True);
             Insert_After_And_Analyze (N, M);
             Scope_Suppress.Suppress := Svs;
          end;
@@ -1214,7 +1229,12 @@ package body Sem is
          declare
             Svs : constant Suppress_Array := Scope_Suppress.Suppress;
          begin
-            Scope_Suppress.Suppress := (others => True);
+            --  Not the interference check (AI22-0152-1), which follows the
+            --  suppression state of the user code
+
+            Scope_Suppress.Suppress :=
+              (Interference_Check => Svs (Interference_Check),
+               others             => True);
             Insert_Before_And_Analyze (N, M);
             Scope_Suppress.Suppress := Svs;
          end;

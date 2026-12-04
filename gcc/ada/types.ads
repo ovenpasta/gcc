@@ -701,10 +701,11 @@ package Types is
    Tampering_Check            : constant := 27;
    Tasking_Check              : constant := 28;
    Raise_Check                : constant := 29;
+   Interference_Check         : constant := 30;
    --  Values used to represent individual predefined checks (including the
    --  pseudo-check _Atomic_Synchronization).
 
-   All_Checks : constant := 30;
+   All_Checks : constant := 31;
    --  Value used to represent All_Checks value
 
    subtype Predefined_Check_Id is Check_Id range 1 .. All_Checks;

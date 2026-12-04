@@ -406,7 +406,12 @@ package body Sem_Res is
          declare
             Sva : constant Suppress_Array := Scope_Suppress.Suppress;
          begin
-            Scope_Suppress.Suppress := (others => True);
+            --  Not the interference check (AI22-0152-1), which follows the
+            --  suppression state of the user code
+
+            Scope_Suppress.Suppress :=
+              (Interference_Check => Sva (Interference_Check),
+               others             => True);
             Analyze_And_Resolve (N, Typ);
             Scope_Suppress.Suppress := Sva;
          end;
@@ -446,7 +451,12 @@ package body Sem_Res is
          declare
             Sva : constant Suppress_Array := Scope_Suppress.Suppress;
          begin
-            Scope_Suppress.Suppress := (others => True);
+            --  Not the interference check (AI22-0152-1), which follows the
+            --  suppression state of the user code
+
+            Scope_Suppress.Suppress :=
+              (Interference_Check => Sva (Interference_Check),
+               others             => True);
             Analyze_And_Resolve (N);
             Scope_Suppress.Suppress := Sva;
          end;
@@ -3646,7 +3656,12 @@ package body Sem_Res is
          declare
             Sva : constant Suppress_Array := Scope_Suppress.Suppress;
          begin
-            Scope_Suppress.Suppress := (others => True);
+            --  Not the interference check (AI22-0152-1), which follows the
+            --  suppression state of the user code
+
+            Scope_Suppress.Suppress :=
+              (Interference_Check => Sva (Interference_Check),
+               others             => True);
             Resolve (N, Typ);
             Scope_Suppress.Suppress := Sva;
          end;

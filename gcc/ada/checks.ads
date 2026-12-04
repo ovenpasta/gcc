@@ -66,6 +66,7 @@ package Checks is
    function Duplicated_Tag_Checks_Suppressed (E : Entity_Id) return Boolean;
    function Elaboration_Checks_Suppressed    (E : Entity_Id) return Boolean;
    function Index_Checks_Suppressed          (E : Entity_Id) return Boolean;
+   function Interference_Checks_Suppressed   (E : Entity_Id) return Boolean;
    function Length_Checks_Suppressed         (E : Entity_Id) return Boolean;
    function Overflow_Checks_Suppressed       (E : Entity_Id) return Boolean;
    function Predicate_Checks_Suppressed      (E : Entity_Id) return Boolean;

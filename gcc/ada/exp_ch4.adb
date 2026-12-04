@@ -5649,6 +5649,13 @@ package body Exp_Ch4 is
 
    procedure Expand_N_Explicit_Dereference (N : Node_Id) is
    begin
+      --  GNAT extension (AI22-0152-1): the dereference of an optional object
+      --  needs a region for the interference check.
+
+      if Optional_Objects_Used then
+         Establish_Pin_Region (N);
+      end if;
+
       --  Insert explicit dereference call for the checked storage pool case
 
       Insert_Dereference_Action (Prefix (N));

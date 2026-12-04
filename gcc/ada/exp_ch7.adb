@@ -49,6 +49,7 @@ with Lib;            use Lib;
 with Nlists;         use Nlists;
 with Nmake;          use Nmake;
 with Opt;            use Opt;
+with Optional_Objects; use Optional_Objects;
 with Output;         use Output;
 with Restrict;       use Restrict;
 with Rident;         use Rident;
@@ -4674,6 +4675,13 @@ package body Exp_Ch7 is
                                  Nkind (N) = N_Block_Statement
                                    and then Present (Cleanup_Actions (N));
 
+      Pin_Cleanups           : constant List_Id :=
+                                 (if Optional_Objects_Used
+                                  then Declaration_Pin_Cleanups (Scop)
+                                  else No_List);
+      --  GNAT extension (AI22-0152-1): removal of the pins taken by the
+      --  declarations of N if N is left by an exception.
+
       Actions_Required       : constant Boolean :=
                                  Requires_Cleanup_Actions (N, True)
                                    or else Is_Asynchronous_Call
@@ -4682,7 +4690,8 @@ package body Exp_Ch7 is
                                    or else Is_Task_Allocation
                                    or else Is_Task_Body
                                    or else Needs_Sec_Stack_Mark
-                                   or else Needs_Custom_Cleanup;
+                                   or else Needs_Custom_Cleanup
+                                   or else Present (Pin_Cleanups);
 
       Loc : Source_Ptr;
       Cln : List_Id;
@@ -4745,6 +4754,14 @@ package body Exp_Ch7 is
          Cln := Cleanup_Actions (N);
       else
          Cln := No_List;
+      end if;
+
+      if Present (Pin_Cleanups) then
+         if No (Cln) then
+            Cln := Pin_Cleanups;
+         else
+            Append_List_To (Cln, Pin_Cleanups);
+         end if;
       end if;
 
       if No (Declarations (N)) then
