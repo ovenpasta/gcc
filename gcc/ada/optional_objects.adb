@@ -38,6 +38,7 @@ with Nmake;          use Nmake;
 with Opt;            use Opt;
 with Restrict;       use Restrict;
 with Rident;         use Rident;
+with Rtsfind;        use Rtsfind;
 with Sem;            use Sem;
 with Sem_Aux;        use Sem_Aux;
 with Sem_Ch8;        use Sem_Ch8;
@@ -615,7 +616,9 @@ package body Optional_Objects is
       --  component of a wrapper.
 
       function Swap (Src : Node_Id; Old_Id : Entity_Id) return List_Id;
-      --  Build the statements Lhs._p := Src._p; Src._p := Old_Id;
+      --  Build the statements Lhs._p := Src._p; Src._p := Old_Id; with abort
+      --  deferred (RM 9.8(11)), so that an abort never leaves the value
+      --  owned by both objects. Nothing in between can raise an exception.
 
       ------------
       -- Assign --
@@ -635,14 +638,21 @@ package body Optional_Objects is
       ----------
 
       function Swap (Src : Node_Id; Old_Id : Entity_Id) return List_Id is
-      begin
-         return New_List (
+         Stmts : constant List_Id := New_List (
            Assign
              (Make_Component_Ref (New_Copy_Tree (Lhs)),
               Make_Component_Ref (New_Copy_Tree (Src))),
            Assign
              (Make_Component_Ref (New_Copy_Tree (Src)),
               New_Occurrence_Of (Old_Id, Loc)));
+
+      begin
+         if Abort_Allowed then
+            Prepend_To (Stmts, Build_Runtime_Call (Loc, RE_Abort_Defer));
+            Append_To (Stmts, Build_Runtime_Call (Loc, RE_Abort_Undefer));
+         end if;
+
+         return Stmts;
       end Swap;
 
       --  Local variables

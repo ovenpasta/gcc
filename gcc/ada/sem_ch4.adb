@@ -5438,6 +5438,7 @@ package body Sem_Ch4 is
 
       if Is_Optional_Wrapper (Prefix_Type)
         and then Chars (Sel) /= Wrapper_Component_Name
+        and then not (Is_Entity_Name (Pref) and then Is_Type (Entity (Pref)))
       then
          Rewrite_Optional_Prefix (Pref);
          Prefix_Type := Etype (Pref);

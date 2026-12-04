@@ -1615,7 +1615,17 @@ package body Sem_Ch5 is
          Resolve (Exp, Etype (Exp));
          Exp_Type := Etype (Exp);
          Is_General_Case_Statement := True;
-         if not (Is_Record_Type (Exp_Type) or Is_Array_Type (Exp_Type)) then
+
+         --  GNAT extension (AI22-0152-1): null as a case choice is not
+         --  supported yet, nor are patterns for the designated value.
+
+         if Is_Optional_Wrapper (Exp_Type) then
+            Error_Msg_N
+              ("case on an optional object is not yet supported", Exp);
+            return;
+
+         elsif not (Is_Record_Type (Exp_Type) or Is_Array_Type (Exp_Type))
+         then
             Error_Msg_N
               ("selecting expression of general case statement " &
                "must be a record or an array",
