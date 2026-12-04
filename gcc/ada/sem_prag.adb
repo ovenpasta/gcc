@@ -12110,6 +12110,16 @@ package body Sem_Prag is
             Check_Optional_Identifier (Arg2, Name_On);
             E_Id := Get_Pragma_Arg (Arg2);
 
+            --  GNAT extension (AI22-0152-1): the interference check is
+            --  suppressed for regions of code and for the optional types
+            --  declared there, not for an entity
+
+            if C = Interference_Check then
+               Error_Pragma_Arg
+                 ("pragma% cannot apply to an entity for Interference_Check",
+                  Arg2);
+            end if;
+
             --  We are going to check the entity that determines the ghost
             --  region of that pragma. We need to disable the checks for ghost
             --  context since the ghost region can only be set after analyzing
