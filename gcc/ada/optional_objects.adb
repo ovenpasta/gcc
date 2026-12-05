@@ -8599,10 +8599,27 @@ package body Optional_Objects is
             while Child /= N loop
                Par := Parent (Child);
 
-               --  A dereference in an action of the region, outside N
+               --  A dereference in an action of the region, outside N:
+               --  it flows only into an action that declares a renaming
+               --  or an object of an access type (which N may designate,
+               --  for example the iterator object of a loop)
 
                if No (Par) then
                   Flows := False;
+                  exit;
+
+               elsif Is_List_Member (Child)
+                 and then Nkind (Par) not in N_Subexpr
+                 and then (Nkind (Child) = N_Object_Renaming_Declaration
+                            or else
+                              (Nkind (Child) = N_Object_Declaration
+                                and then Present
+                                           (Etype (Defining_Identifier
+                                                     (Child)))
+                                and then Is_Access_Type
+                                           (Etype (Defining_Identifier
+                                                     (Child)))))
+               then
                   exit;
 
                elsif Nkind (Child) = N_Allocator
