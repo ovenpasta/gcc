@@ -1212,6 +1212,23 @@ package body Optional_Objects is
 
             Set_Ignore_Errors (Status);
          end;
+
+      --  Likewise a qualified aggregate (FP2), resolved with its subtype
+      --  mark: its components are analyzed only when it is resolved
+
+      elsif Nkind (Rhs) = N_Qualified_Expression
+        and then Nkind (Expression (Rhs)) in N_Aggregate
+                                           | N_Delta_Aggregate
+                                           | N_Extension_Aggregate
+      then
+         declare
+            Status : constant Boolean := Get_Ignore_Errors;
+         begin
+            Set_Ignore_Errors (True);
+            Preanalyze_And_Resolve (Rhs_Copy);
+            Set_Ignore_Errors (Status);
+         end;
+
       else
          Preanalyze_Without_Errors (Rhs_Copy);
       end if;
