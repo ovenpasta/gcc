@@ -44,60 +44,61 @@
 --  open-addressing hash table with linear probing and backward-shift
 --  deletion; Pin, Unpin and the lookups are O(1) expected.
 
---  There are two modes, chosen once, at the first operation of the program:
+--  There are two modes:
 
---  * Sequential (the tasking run time is not part of the program): one
---    table in thread-local storage, held in a static array while it has at
---    most 48 entries and on the heap beyond (doubling when three quarters
---    full, returned when the last pin is removed). No lock. Only the thread
---    that chose the mode (normally the environment task) may use pins: in
---    another thread (a foreign thread, created by C code), Pin,
---    Check_Release and Detach raise Program_Error, since its pins would
---    not be seen by the other threads and the counts would be updated
---    without synchronization (Unpin does nothing there: the thread holds no
---    pin).
+--  * Sequential, from the first operation of the program when the tasking
+--    run time is not part of the program (it installs its soft links from
+--    a linker constructor, before any Ada code runs, and tells this unit,
+--    which then chooses the shared mode at once), as long as a single
+--    thread (normally the environment task) uses optional objects:
+--    one table, held in a static array while it has at most 48 entries
+--    and on the heap beyond (doubling when three quarters full, returned
+--    when the last pin is removed). No lock: the thread that made the first
+--    operation owns the table, and marks it busy (an atomic flag) during
+--    each operation.
 
---  * Shared (the tasking run time is part of the program, which is known
---    from the soft links for RTS locks, installed by System.Tasking.
---    Initialization from a linker constructor, before any Ada code runs):
---    the pins of every task are seen by every task (a task may release an
---    object while another task holds a reference into it, after a
---    rendezvous, a protected action, the end of a task, a suspension
---    object...). Each task that holds pins owns a table (with 48 static
---    entries) on the heap, registered in a list: the task changes only its
---    own table (under the RTS lock of the table, which the other tasks take
---    only to look up a block), so the pins of different tasks do not
---    contend; a release check looks up the block in the tables of all the
---    tasks that may hold it (each table has a summary of its entries per
---    bucket of hash values, readable without the lock). A task keeps its
---    table after its last pin (idle), so that a task that pins and unpins
---    repeatedly writes no shared location; idle tables are taken back by
---    the release checks of the tasks, or reused by other tasks (so the
---    tables are about as many as the tasks that hold pins at the same
---    time). The critical sections take no other lock (except the global
---    lock of detached blocks, taken first), call no user code and raise no
---    exception, so the operations may be used in protected actions.
---    Threads that are not Ada tasks (foreign threads that call Ada code)
---    own tables like tasks in a program with tasking.
+--  * Shared, from the first operation made by another thread (a task, or a
+--    foreign thread created by C code, with or without the tasking run
+--    time, which may have been loaded with a shared library since): that
+--    thread switches the mode, which moves the pins of the owner of the
+--    sequential table to a table of the shared mode (after the owner has
+--    finished the operation it may be in, and before it starts another
+--    one). Then the pins of every task are seen by every task (a task may
+--    release an object while another task holds a reference into it, after
+--    a rendezvous, a protected action, the end of a task, a suspension
+--    object, a mutex of C code...). Each task that holds pins owns a table
+--    (with 48 static entries) on the heap, registered in a list: the task
+--    changes only its own table (under the lock of the table, a POSIX
+--    mutex, which the other tasks take only to look up a block), so the
+--    pins of different tasks do not contend; a release check looks up the
+--    block in the tables of all the tasks that may hold it (each table has
+--    a summary of its entries per bucket of hash values, readable without
+--    the lock). A task keeps its table after its last pin (idle), so that
+--    a task that pins and unpins repeatedly writes no shared location;
+--    idle tables are taken back by the release checks of the tasks, or
+--    reused by other tasks (so the tables are about as many as the tasks
+--    that hold pins at the same time). The critical sections take no other
+--    lock (except the global lock of detached blocks, taken first), call no
+--    user code and raise no exception, so the operations may be used in
+--    protected actions.
 
---  The tasking run time is normally part of the program from the start, so
---  the mode is chosen before any pin can exist. When it is loaded later,
---  with a shared library (dlopen) after the first pin, it calls the switch
---  routine of this unit (System.Tasking.Initialization, from a linker
---  constructor), which moves the pins of the thread that loads it to a
---  table of the shared mode. If that is not possible, the sequential mode
---  stays and Pin, Check_Release and Detach raise Program_Error from then
---  on (fail safe, see the body).
+--  Neither the choice nor the switch raises Program_Error: threads that use
+--  optional objects with proper synchronization get no exception from
+--  them (review 8: the former rule that only the thread that chose the
+--  sequential mode may use pins rejected such programs).
 
 --  The pins of one task on one block are counted with those of the other
 --  tasks on the same block: a block detached by a task (see Detach) is
 --  finalized and freed by the task that removes its last pin.
 
 --  None of the operations is an abort completion point: with the GCC
---  zero-cost exception mechanism, an abort is only delivered at polling
---  points, so a table is never left in an inconsistent state, and a lock
---  is never left held. A stack overflow (Storage_Error) is detected before
---  a lock is taken, and leaves no table in an inconsistent state: Pin
+--  zero-cost exception mechanism (ZCX), an abort is only delivered at
+--  polling points, so a table is never left in an inconsistent state, and
+--  a lock is never left held. (This depends on ZCX: with the setjmp/longjmp
+--  mechanism, an asynchronous abort could interrupt a critical section,
+--  and the operations would have to defer abort.) A stack overflow
+--  (Storage_Error) is detected before a lock is taken, and leaves no table
+--  in an inconsistent state: Pin
 --  probes the stack deep enough for itself and for the Unpin of the pin,
 --  so Unpin never fails (see Stack use in the body).
 

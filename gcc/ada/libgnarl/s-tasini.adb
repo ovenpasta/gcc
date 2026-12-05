@@ -128,10 +128,14 @@ package body System.Tasking.Initialization is
                   "__gnat_optional_pins_tasking_init");
    pragma Weak_External (Optional_Pins_Tasking_Init);
    --  Defined in System.Optional_Pins (interference check of optional
-   --  objects), which moves the pins taken before the tasking run time was
-   --  loaded (by dlopen) to its shared table, and does nothing otherwise.
-   --  The reference is weak, so that the unit is not linked into programs
-   --  that do not use it (the address is then null).
+   --  objects), which records that the tasking run time is present (the
+   --  first operation of the program then chooses the shared mode of that
+   --  unit; after a dlopen, the first operation of a task other than the
+   --  one that used optional objects first switches to it). The reference
+   --  is weak, so that the unit is not
+   --  linked into programs that do not use it (the address is then null):
+   --  this relies on weak symbols (pragma Weak_External), available with
+   --  ELF and the other object formats of the targets of this run time.
 
    --------------------------
    -- Change_Base_Priority --

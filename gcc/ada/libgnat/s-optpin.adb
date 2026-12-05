@@ -33,14 +33,59 @@ with Ada.Unchecked_Conversion;
 with Interfaces;              use Interfaces;
 with System.CRTL;
 with System.OS_Locks;
-with System.Soft_Links;
 with System.Storage_Elements; use System.Storage_Elements;
 
 package body System.Optional_Pins is
 
-   package SSL renames System.Soft_Links;
-
    use type System.CRTL.size_t;
+
+   -----------
+   -- Locks --
+   -----------
+
+   --  The locks of the shared mode are POSIX mutexes, used directly (not
+   --  through the soft links for RTS locks, which are installed only by the
+   --  tasking run time): the shared mode is also used by programs without
+   --  the tasking run time when a thread other than the first one uses
+   --  optional objects (see Sequential mode). An RTS_Lock is a mutex on the
+   --  targets of this unit (POSIX threads), which is also what the tasking
+   --  run time uses for its RTS locks; none of the critical sections is an
+   --  abort completion point (see the spec).
+
+   function pthread_mutex_init
+     (Mutex : Address; Attr : Address) return Integer;
+   pragma Import (C, pthread_mutex_init, "pthread_mutex_init");
+
+   function pthread_mutex_lock (Mutex : Address) return Integer;
+   pragma Import (C, pthread_mutex_lock, "pthread_mutex_lock");
+
+   function pthread_mutex_unlock (Mutex : Address) return Integer;
+   pragma Import (C, pthread_mutex_unlock, "pthread_mutex_unlock");
+
+   procedure Init_Lock (L : Address);
+   procedure Acquire_Lock (L : Address);
+   procedure Release_Lock (L : Address);
+   pragma Inline (Acquire_Lock);
+   pragma Inline (Release_Lock);
+   --  Initialize, acquire and release the mutex at address L
+
+   procedure Init_Lock (L : Address) is
+      Ignore : Integer;
+   begin
+      Ignore := pthread_mutex_init (L, Null_Address);
+   end Init_Lock;
+
+   procedure Acquire_Lock (L : Address) is
+      Ignore : Integer;
+   begin
+      Ignore := pthread_mutex_lock (L);
+   end Acquire_Lock;
+
+   procedure Release_Lock (L : Address) is
+      Ignore : Integer;
+   begin
+      Ignore := pthread_mutex_unlock (L);
+   end Release_Lock;
 
    ------------
    -- Tables --
@@ -140,6 +185,10 @@ package body System.Optional_Pins is
    --  is needed and D cannot grow.
 
    procedure Remove_Pin (D : Desc_Ptr; Pos : Index; Removed : out Boolean);
+
+   function Needs_Growth (D : Desc_Ptr) return Boolean;
+   pragma Inline (Needs_Growth);
+   --  True if the addition of a new key to D may allocate (grow the table)
    --  Remove a pin of the key of the used entry at Pos of D. Removed is set
    --  if this was the last pin of the key (its entry is then removed).
 
@@ -159,14 +208,20 @@ package body System.Optional_Pins is
    --  before the critical parts, deeper than they go:
 
    --  * Pin probes Pin_Depth bytes below its frame, in both modes, before
-   --    anything is changed. This covers Pin itself (malloc of a table or
-   --    of a bigger hash table, the RTS locks) and the Unpin of the pin:
-   --    Unpin is called by the scope that holds the pin (its finalizer, on
-   --    normal exit, exception or abort), so its stack pointer is at most
-   --    the size of a finalizer frame below that of the Pin, and Unpin uses
-   --    a small, bounded amount of stack (no recursion, the RTS locks and
-   --    free, a few hundred bytes in glibc) far below Pin_Depth. Unpin does
-   --    not probe: a successful Pin guarantees that its Unpin can run.
+   --    anything is changed. This covers Pin itself when it does not
+   --    allocate (the locks) and the Unpin of the pin: Unpin is called by
+   --    the scope that holds the pin (its finalizer, on normal exit,
+   --    exception or abort), so its stack pointer is at most the size of a
+   --    finalizer frame below that of the Pin, and Unpin uses a small,
+   --    bounded amount of stack (no recursion, the locks and free, a few
+   --    hundred bytes in glibc, plus the abort signal handler of the tasking
+   --    run time, which runs on the stack of the task) below Pin_Depth.
+   --    Unpin does not probe: a successful Pin guarantees that its Unpin can
+   --    run. Before an allocation (malloc of a table, of a bigger hash
+   --    table, of the group stack, of the global area), Alloc_Depth bytes
+   --    are probed, before any lock is taken: so a task with a small stack
+   --    can pin while its tables are big enough (review 8: probing 16 KiB
+   --    at every pin made a task of 24 KiB unable to pin at all).
 
    --  * Check_Release and Detach probe Lock_Depth bytes (they take locks
    --    but do not allocate; measured with glibc on x86-64: about a hundred
@@ -207,10 +262,15 @@ package body System.Optional_Pins is
    --  Size of the array in the frame of Probe_Down (the frame is a few words
    --  bigger, much smaller than a page in any case)
 
-   Pin_Depth : constant := 16 * Probe_Frame;
+   Pin_Depth : constant := 3 * Probe_Frame;
    --  Depth probed by Pin
 
-   Lock_Depth : constant := 4 * Probe_Frame;
+   Alloc_Depth : constant := 6 * Probe_Frame;
+   --  Depth probed before an allocation (malloc: measured with glibc on
+   --  x86-64, the first allocations of a new thread, which create its arena
+   --  and map memory, with a mutex, use 1.7 KiB below the caller)
+
+   Lock_Depth : constant := 3 * Probe_Frame;
    --  Depth probed by Check_Release and Detach before they take a lock
 
    Probed_Low : Integer_Address := Integer_Address'Last;
@@ -444,6 +504,15 @@ package body System.Optional_Pins is
       end if;
    end Add;
 
+   ------------------
+   -- Needs_Growth --
+   ------------------
+
+   function Needs_Growth (D : Desc_Ptr) return Boolean is
+   begin
+      return D.Mask /= 0 and then 4 * (D.Used + 1) > 3 * (D.Mask + 1);
+   end Needs_Growth;
+
    ------------
    -- Remove --
    ------------
@@ -536,10 +605,13 @@ package body System.Optional_Pins is
    -- Sequential mode --
    ---------------------
 
-   --  The table of the task (of the program) in thread-local storage
+   --  The table of the sequential mode, used by one thread at a time, its
+   --  owner (see Enter_Sequential): it is not in thread-local storage, so
+   --  the thread that switches to the shared mode can move it, and so that
+   --  the threads of a program do not each carry a copy of its static
+   --  entries (review 8)
 
    Seq_Inline : Inline_Entries := (others => (Null_Address, 0, False));
-   pragma Thread_Local_Storage (Seq_Inline);
 
    Seq : aliased Table_Desc :=
      (Table  => Null_Address,
@@ -547,9 +619,7 @@ package body System.Optional_Pins is
       Mask   => 0,
       Log    => 0,
       Used   => 0);
-   pragma Thread_Local_Storage (Seq);
-   --  Inline is set when the table is first used (the address of a variable
-   --  in thread-local storage is not static)
+   --  Inline is set when the table is first used
 
    function Seq_Desc return Desc_Ptr;
    pragma Inline (Seq_Desc);
@@ -689,9 +759,13 @@ package body System.Optional_Pins is
    Mode_Unknown    : constant := 0;
    Mode_Sequential : constant := 1;
    Mode_Shared     : constant := 2;
+   Mode_Switching  : constant := 3;
 
    Mode : Unsigned_8 := Mode_Unknown;
-   --  Read with acquire semantics and written with release semantics
+   pragma Volatile (Mode);
+   --  Accessed atomically only: Unknown until the first operation, then
+   --  Sequential, then possibly Switching (while a thread moves the pins of
+   --  the owner of the sequential mode to the shared mode) and Shared
 
    State_Free   : constant := 0;
    State_Active : constant := 1;
@@ -699,10 +773,26 @@ package body System.Optional_Pins is
    State_Marked : constant := 3;
    --  The states of a table (see above)
 
-   Seq_Owner : Address := Null_Address;
-   --  In the sequential mode, the address of Seq_Inline in the thread that
-   --  chose the mode (set before Mode): the only thread that may use pins
-   --  (see Check_Sequential)
+   Seq_Owner : Integer_Address := 0;
+   pragma Volatile (Seq_Owner);
+   --  In the sequential mode, the identity of the thread that owns the
+   --  sequential table (the address of its Pin_Count, in thread-local
+   --  storage), set before Mode, accessed atomically
+
+   Owner_Mine : Address := Null_Address;
+   --  The address of Mine in the thread-local storage of the owner (set
+   --  before Mode), so that the thread that switches to the shared mode can
+   --  give the owner the table where its pins are moved
+
+   Seq_Busy : Unsigned_8 := 0;
+   pragma Volatile (Seq_Busy);
+   --  Set (atomically) by the owner while it uses the sequential table
+
+   Tasking_Present : Unsigned_8 := 0;
+   pragma Volatile (Tasking_Present);
+   --  Set (atomically) by Tasking_Init: the tasking run time is part of
+   --  the program (when it is set before the first operation, the shared
+   --  mode is chosen at once)
 
    Global : Address := Null_Address;
    --  The global area (on the heap) in the shared mode, set before Mode
@@ -763,51 +853,69 @@ package body System.Optional_Pins is
    pragma Import
      (Intrinsic, Compare_Exchange_Address, "__atomic_compare_exchange_n");
 
-   function Current_Mode return Unsigned_8;
-   pragma Inline (Current_Mode);
-   --  The mode, chosen at the first call
+   function Exchange_8
+     (Ptr : Address; Val : Unsigned_8; Model : Integer) return Unsigned_8;
+   pragma Import (Intrinsic, Exchange_8, "__atomic_exchange_1");
 
-   procedure Choose_Mode;
-   --  Choose the mode (see the spec). In the shared mode, allocate the
-   --  global area and initialize its lock; if another task has done it
-   --  concurrently, use its area and give ours back.
+   function Compare_Exchange_8
+     (Ptr           : Address;
+      Expected      : Address;
+      Desired       : Unsigned_8;
+      Weak          : Boolean;
+      Success_Model : Integer;
+      Failure_Model : Integer) return Boolean;
+   pragma Import
+     (Intrinsic, Compare_Exchange_8, "__atomic_compare_exchange_1");
 
-   procedure Check_Sequential;
-   pragma Inline (Check_Sequential);
-   --  Called by the operations that add a pin or look up a block in the
-   --  sequential mode. Raise Program_Error (see Raise_Not_Shared) if the
-   --  current thread is not the one that chose the sequential mode (a
-   --  foreign thread in a program without the tasking run time: its pins
-   --  would not be seen by the other threads, and Pins_In_Use would be
-   --  updated by several threads without synchronization), or if the soft
-   --  links for RTS locks have been set since then (the tasking run time
-   --  has been loaded, by dlopen, and Tasking_Init could not move the pins
-   --  to the shared mode, see there).
+   function Enter_Sequential return Boolean;
+   --  Called at the start of each operation (after the stack probe). If the
+   --  mode is sequential and the current thread owns the sequential table
+   --  (the first thread that used optional objects), set Seq_Busy and
+   --  return True: the caller uses the sequential table and calls Leave_
+   --  Sequential before it returns or raises an exception. Otherwise return
+   --  False, in the shared mode: when another thread owns the sequential
+   --  table, the mode is first switched to the shared mode (see Switch_To_
+   --  Shared). Raise Storage_Error if the switch cannot allocate memory.
 
-   procedure Raise_Not_Shared;
-   pragma No_Inline (Raise_Not_Shared);
-   pragma No_Return (Raise_Not_Shared);
-   --  Raise Program_Error for Check_Sequential
+   procedure Leave_Sequential;
+   pragma Inline (Leave_Sequential);
+   --  Clear Seq_Busy
+
+   procedure Choose_Shared;
+   --  Called at the first operation of the program if the tasking run time
+   --  is part of it: choose the shared mode at once (allocate the global
+   --  area). Raise Storage_Error if it cannot be allocated.
+
+   procedure Switch_To_Shared;
+   --  Called by a thread that does not own the sequential table, in the
+   --  sequential mode: switch to the shared mode. The mode becomes Switching
+   --  first, which stops the owner from starting an operation on the
+   --  sequential table; then the pins of the owner (all the pins of the
+   --  program, Pins_In_Use of them) are moved, once it has finished the
+   --  operation it may be in (Seq_Busy), to a new table of the shared mode
+   --  owned by the owner; then the mode becomes Shared. The handshake on
+   --  Mode and Seq_Busy (each side writes its own flag, then reads the other
+   --  one, with sequential consistency) guarantees that the owner never uses
+   --  the sequential table after it has been moved, and that the pins it
+   --  holds are moved (review 8: the switch made by Tasking_Init in the
+   --  thread that called dlopen raced with the owner).
 
    procedure Tasking_Init;
    pragma Export (C, Tasking_Init, "__gnat_optional_pins_tasking_init");
    --  Called by System.Tasking.Initialization (through a weak reference, so
    --  that this unit is not linked into every program with tasking) when it
    --  installs the soft links for RTS locks, from a linker constructor of
-   --  the tasking run time: before the elaboration of the program when the
-   --  tasking run time is part of it, and during dlopen when it is loaded
-   --  with a shared library (in the thread that calls dlopen). In the first
-   --  case, the mode is not chosen yet and nothing is done. In the second
-   --  case, if the sequential mode has been chosen, switch to the shared
-   --  mode (no other thread uses pins at that point, see Check_Sequential):
-   --  allocate the global area, move the pins of the thread (whose number
-   --  is then Pins_In_Use) to a new table owned by the thread, which takes
-   --  over the heap table of the sequential mode if any, and set Pins_In_Use
-   --  to the number of tables. If memory is not available, or if the pins
-   --  were taken by another thread than the calling one, the mode stays
-   --  sequential, and Check_Sequential raises Program_Error at the next
-   --  operation that adds a pin or looks up a block (the pins of the
-   --  sequential table can still be removed). No exception is raised.
+   --  the tasking run time (before the elaboration of the program when the
+   --  tasking run time is part of it, during dlopen when it is loaded with
+   --  a shared library). Record that the tasking run time is present: if
+   --  no operation has been made yet, the first one chooses the shared mode
+   --  at once (so that the tasks of the program never have to switch, which
+   --  allocates, possibly next to the guard page of a task whose stack
+   --  overflows, from the finalization of its objects). Otherwise nothing
+   --  is done here: the locks of the shared mode do not depend on the
+   --  tasking run time, and the first operation of a task other than the
+   --  owner of the sequential table switches to the shared mode (see
+   --  Switch_To_Shared).
 
    function Bucket (Key : Address) return Natural;
    pragma Inline (Bucket);
@@ -834,6 +942,13 @@ package body System.Optional_Pins is
    --  Active (owned by another task). Counted is set if T was Idle or Marked
    --  (it is counted in Pins_In_Use), otherwise Pins_In_Use must be
    --  incremented by the caller.
+
+   function Alloc_Table return Task_Table_Ptr;
+   --  Allocate and initialize a new table, Active, not in the list. Return
+   --  null if no memory is available.
+
+   procedure Publish_Table (T : Task_Table_Ptr);
+   --  Add T to the list of tables (Pins_In_Use is not changed)
 
    function New_Table return Task_Table_Ptr;
    --  Allocate a new table, Active, and add it to the list (Pins_In_Use is
@@ -894,130 +1009,138 @@ package body System.Optional_Pins is
       return Unsigned_32 (Hash (Key) and 16#FF_FFFF#);
    end Fingerprint;
 
-   -----------------
-   -- Choose_Mode --
-   -----------------
+   ----------------------
+   -- Enter_Sequential --
+   ----------------------
 
-   procedure Choose_Mode is
-      Size     : constant System.CRTL.size_t :=
-                   System.CRTL.size_t (Global_Area'Size / Storage_Unit);
-      New_Addr : Address;
-      Expected : aliased Integer_Address := 0;
+   function Enter_Sequential return Boolean is
+      Me       : constant Integer_Address := To_Integer (Pin_Count'Address);
+      Expected : aliased Integer_Address;
+      M        : Unsigned_8;
+      Ignore   : Unsigned_8;
 
    begin
-      if SSL."=" (SSL.Acquire_RTS_Lock, SSL.Null_Set_Address'Access) then
-         Seq_Owner := Seq_Inline'Address;
-         Store_8 (Mode'Address, Mode_Sequential, Release);
-         return;
-      end if;
-
-      if Load_Address (Global'Address, Acquire) = 0 then
-         New_Addr := System.CRTL.malloc (Size);
-
-         if New_Addr = Null_Address then
-            raise Storage_Error with "cannot allocate the pin table";
-         end if;
-
-         SSL.Initialize_RTS_Lock (To_Global (New_Addr).Detach_Lock'Address);
-
-         if not Compare_Exchange_Address
-                  (Global'Address, Expected'Address, To_Integer (New_Addr),
-                   False, Seq_Cst, Seq_Cst)
-         then
-            SSL.Finalize_RTS_Lock (To_Global (New_Addr).Detach_Lock'Address);
-            System.CRTL.free (New_Addr);
-         end if;
-      end if;
-
-      Store_8 (Mode'Address, Mode_Shared, Release);
-   end Choose_Mode;
-
-   ------------------
-   -- Current_Mode --
-   ------------------
-
-   function Current_Mode return Unsigned_8 is
-      M : Unsigned_8 := Load_8 (Mode'Address, Acquire);
-   begin
-      if M = Mode_Unknown then
-         Choose_Mode;
+      loop
          M := Load_8 (Mode'Address, Acquire);
-      end if;
 
-      return M;
-   end Current_Mode;
+         case M is
+            when Mode_Shared =>
+               return False;
+
+            --  The first operation of the program: the thread becomes the
+            --  owner of the sequential table (another thread may have done
+            --  so concurrently, then wait for the mode)
+
+            when Mode_Unknown =>
+               if Load_8 (Tasking_Present'Address, Acquire) /= 0 then
+                  Choose_Shared;
+               else
+                  Expected := 0;
+
+                  if Compare_Exchange_Address
+                       (Seq_Owner'Address, Expected'Address, Me, False,
+                        Seq_Cst, Seq_Cst)
+                  then
+                     Owner_Mine := Mine'Address;
+                     Store_8 (Mode'Address, Mode_Sequential, Release);
+                  end if;
+               end if;
+
+            when Mode_Switching =>
+               null;
+
+            when others =>
+               if Load_Address (Seq_Owner'Address, Acquire) /= Me then
+                  Switch_To_Shared;
+                  return False;
+               end if;
+
+               --  Mark the table busy, then check that no switch has begun
+               --  (see Switch_To_Shared)
+
+               Ignore := Exchange_8 (Seq_Busy'Address, 1, Seq_Cst);
+
+               if Load_8 (Mode'Address, Seq_Cst) = Mode_Sequential then
+                  return True;
+               end if;
+
+               Store_8 (Seq_Busy'Address, 0, Release);
+         end case;
+      end loop;
+   end Enter_Sequential;
 
    ----------------------
-   -- Check_Sequential --
+   -- Leave_Sequential --
    ----------------------
 
-   procedure Check_Sequential is
+   procedure Leave_Sequential is
    begin
-      if Seq_Inline'Address /= Seq_Owner
-        or else not SSL."=" (SSL.Acquire_RTS_Lock, SSL.Null_Set_Address'Access)
-      then
-         Raise_Not_Shared;
-      end if;
-   end Check_Sequential;
+      Store_8 (Seq_Busy'Address, 0, Release);
+   end Leave_Sequential;
 
    ----------------------
-   -- Raise_Not_Shared --
+   -- Switch_To_Shared --
    ----------------------
 
-   procedure Raise_Not_Shared is
-   begin
-      if SSL."=" (SSL.Acquire_RTS_Lock, SSL.Null_Set_Address'Access) then
-         raise Program_Error with
-           "optional objects used by a thread that is not an Ada task";
-      else
-         raise Program_Error with
-           "optional objects used before the tasking run time was loaded";
-      end if;
-   end Raise_Not_Shared;
-
-   ------------------
-   -- Tasking_Init --
-   ------------------
-
-   procedure Tasking_Init is
-      Size       : constant System.CRTL.size_t :=
+   procedure Switch_To_Shared is
+      G_Size     : constant System.CRTL.size_t :=
                      System.CRTL.size_t (Global_Area'Size / Storage_Unit);
+      Expected   : aliased Unsigned_8 := Mode_Sequential;
       New_Global : Address;
-      T          : Task_Table_Ptr := null;
+      T          : Task_Table_Ptr;
 
    begin
-      if Load_8 (Mode'Address, Acquire) /= Mode_Sequential then
-         return;
-      end if;
+      --  Everything that may fail is done before the mode changes: the
+      --  stack probe, the allocations
 
-      --  In the sequential mode, Pins_In_Use is the number of pins, all held
-      --  by the thread that chose the mode (see Check_Sequential): if they
-      --  are not those of the calling thread, they cannot be moved.
-
-      if Pins_In_Use /= Pin_Count then
-         return;
-      end if;
-
-      New_Global := System.CRTL.malloc (Size);
+      Probe_Stack (Alloc_Depth);
+      New_Global := System.CRTL.malloc (G_Size);
 
       if New_Global = Null_Address then
+         raise Storage_Error with "cannot allocate the pin table";
+      end if;
+
+      T := Alloc_Table;
+
+      if T = null then
+         System.CRTL.free (New_Global);
+         raise Storage_Error with "cannot allocate the pin table";
+      end if;
+
+      if not Compare_Exchange_8
+               (Mode'Address, Expected'Address, Mode_Switching, False,
+                Seq_Cst, Seq_Cst)
+      then
+         --  Another thread switches (or has switched): wait for it
+
+         System.CRTL.free (T.all'Address);
+         System.CRTL.free (New_Global);
+
+         while Load_8 (Mode'Address, Acquire) /= Mode_Shared loop
+            null;
+         end loop;
+
          return;
       end if;
 
-      if Pin_Count > 0 then
-         T := New_Table;
+      --  Wait for the owner to finish the operation it may be in: it starts
+      --  no other one on the sequential table
 
-         if T = null then
-            System.CRTL.free (New_Global);
-            return;
-         end if;
+      while Load_8 (Seq_Busy'Address, Seq_Cst) /= 0 loop
+         null;
+      end loop;
 
-         --  The table of the sequential mode is moved as it is (the hash
-         --  function and the capacity are the same): its heap entries are
-         --  taken over, its static entries are copied.
+      Init_Lock (To_Global (New_Global).Detach_Lock'Address);
+      Global := New_Global;
 
+      --  In the sequential mode, Pins_In_Use is the number of pins of the
+      --  owner, which holds them while they are moved: they are moved as
+      --  they are (the hash function and the capacity are the same), its
+      --  heap entries are taken over, its static entries are copied.
+
+      if Pins_In_Use > 0 then
          if Seq.Table = Seq.Inline then
-            T.Inline := Seq_Inline;
+            T.Inline     := Seq_Inline;
             T.Desc.Table := T.Inline'Address;
          else
             T.Desc.Table := Seq.Table;
@@ -1037,7 +1160,23 @@ package body System.Optional_Pins is
             end;
          end loop;
 
-         Mine := T.all'Address;
+         Publish_Table (T);
+
+         declare
+            Owner_Table : Address;
+            for Owner_Table'Address use Owner_Mine;
+            pragma Import (Ada, Owner_Table);
+         begin
+            Owner_Table := T.all'Address;
+         end;
+
+         --  Pins_In_Use becomes the number of tables, never zero while a
+         --  pin is held
+
+         Pins_In_Use := 1;
+
+      else
+         System.CRTL.free (T.all'Address);
       end if;
 
       Seq_Inline := (others => Free_Entry);
@@ -1048,17 +1187,50 @@ package body System.Optional_Pins is
          Log    => 0,
          Used   => 0);
 
-      SSL.Initialize_RTS_Lock (To_Global (New_Global).Detach_Lock'Address);
-      Global := New_Global;
+      Store_8 (Mode'Address, Mode_Shared, Release);
+   end Switch_To_Shared;
 
-      --  Pins_In_Use becomes the number of tables, never zero while a pin
-      --  is held
+   -------------------
+   -- Choose_Shared --
+   -------------------
 
-      if Pin_Count > 0 then
-         Pins_In_Use := 1;
+   procedure Choose_Shared is
+      G_Size     : constant System.CRTL.size_t :=
+                     System.CRTL.size_t (Global_Area'Size / Storage_Unit);
+      Expected   : aliased Unsigned_8 := Mode_Unknown;
+      New_Global : Address;
+
+   begin
+      Probe_Stack (Alloc_Depth);
+      New_Global := System.CRTL.malloc (G_Size);
+
+      if New_Global = Null_Address then
+         raise Storage_Error with "cannot allocate the pin table";
       end if;
 
-      Store_8 (Mode'Address, Mode_Shared, Release);
+      if Compare_Exchange_8
+           (Mode'Address, Expected'Address, Mode_Switching, False,
+            Seq_Cst, Seq_Cst)
+      then
+         Init_Lock (To_Global (New_Global).Detach_Lock'Address);
+         Global := New_Global;
+         Store_8 (Mode'Address, Mode_Shared, Release);
+
+      --  Another task has done it concurrently (the caller waits for the
+      --  mode)
+
+      else
+         System.CRTL.free (New_Global);
+      end if;
+   end Choose_Shared;
+
+   ------------------
+   -- Tasking_Init --
+   ------------------
+
+   procedure Tasking_Init is
+   begin
+      Store_8 (Tasking_Present'Address, 1, Release);
    end Tasking_Init;
 
    ---------
@@ -1143,6 +1315,7 @@ package body System.Optional_Pins is
          T := To_Task_Table (T.Next);
       end loop;
 
+      Probe_Stack (Alloc_Depth);
       T := New_Table;
 
       if T = null then
@@ -1154,14 +1327,13 @@ package body System.Optional_Pins is
       return T;
    end Claim;
 
-   ---------------
-   -- New_Table --
-   ---------------
+   -----------------
+   -- Alloc_Table --
+   -----------------
 
-   function New_Table return Task_Table_Ptr is
+   function Alloc_Table return Task_Table_Ptr is
       Size     : constant System.CRTL.size_t :=
                    System.CRTL.size_t (Task_Table'Size / Storage_Unit) + 64;
-      Expected : aliased Integer_Address;
       New_Addr : Address;
       T        : Task_Table_Ptr;
 
@@ -1177,7 +1349,7 @@ package body System.Optional_Pins is
       end if;
 
       T := To_Task_Table (New_Addr);
-      SSL.Initialize_RTS_Lock (T.Lock'Address);
+      Init_Lock (T.Lock'Address);
       T.Inline  := (others => Free_Entry);
       T.Desc    :=
         (Table  => Null_Address,
@@ -1188,7 +1360,17 @@ package body System.Optional_Pins is
       T.Owner   := State_Active;
       T.Counts  := (others => 0);
       T.Summary := (others => 0);
+      T.Next    := Null_Address;
+      return T;
+   end Alloc_Table;
 
+   -------------------
+   -- Publish_Table --
+   -------------------
+
+   procedure Publish_Table (T : Task_Table_Ptr) is
+      Expected : aliased Integer_Address;
+   begin
       --  Add the table at the head of the list (it is complete before it
       --  is published)
 
@@ -1200,6 +1382,18 @@ package body System.Optional_Pins is
                      (Tables'Address, Expected'Address,
                       To_Integer (T.all'Address), False, Seq_Cst, Seq_Cst);
       end loop;
+   end Publish_Table;
+
+   ---------------
+   -- New_Table --
+   ---------------
+
+   function New_Table return Task_Table_Ptr is
+      T : constant Task_Table_Ptr := Alloc_Table;
+   begin
+      if T /= null then
+         Publish_Table (T);
+      end if;
 
       return T;
    end New_Table;
@@ -1259,7 +1453,7 @@ package body System.Optional_Pins is
 
    procedure Lock (T : Task_Table_Ptr) is
    begin
-      SSL.Acquire_RTS_Lock (T.Lock'Address);
+      Acquire_Lock (T.Lock'Address);
    end Lock;
 
    --------------
@@ -1328,7 +1522,7 @@ package body System.Optional_Pins is
 
    procedure Unlock (T : Task_Table_Ptr) is
    begin
-      SSL.Release_RTS_Lock (T.Lock'Address);
+      Release_Lock (T.Lock'Address);
    end Unlock;
 
    -------------------
@@ -1344,12 +1538,12 @@ package body System.Optional_Pins is
          return;
       end if;
 
-      if Current_Mode = Mode_Sequential then
-         Check_Sequential;
-
+      if Enter_Sequential then
          if Seq.Mask /= 0 then
             Find (Seq_Desc, Block, Pos, Found);
          end if;
+
+         Leave_Sequential;
 
       else
          declare
@@ -1399,9 +1593,7 @@ package body System.Optional_Pins is
          return False;
       end if;
 
-      if Current_Mode = Mode_Sequential then
-         Check_Sequential;
-
+      if Enter_Sequential then
          if Seq.Mask /= 0 then
             Find (Seq_Desc, Block, Pos, Found);
 
@@ -1410,6 +1602,7 @@ package body System.Optional_Pins is
             end if;
          end if;
 
+         Leave_Sequential;
          return Found;
       end if;
 
@@ -1451,7 +1644,7 @@ package body System.Optional_Pins is
          end if;
 
          Probe_Stack (Lock_Depth);
-         SSL.Acquire_RTS_Lock (DL);
+         Acquire_Lock (DL);
 
          T := First_Table;
          while T /= null loop
@@ -1470,7 +1663,7 @@ package body System.Optional_Pins is
             T := To_Task_Table (T.Next);
          end loop;
 
-         SSL.Release_RTS_Lock (DL);
+         Release_Lock (DL);
       end;
 
       return Found;
@@ -1490,8 +1683,9 @@ package body System.Optional_Pins is
    ---------
 
    procedure Pin (Block : Address) is
-      OK        : Boolean;
-      New_Entry : Boolean;
+      OK         : Boolean;
+      New_Entry  : Boolean;
+      Sequential : Boolean;
 
    begin
       if Block = Null_Address then
@@ -1502,16 +1696,30 @@ package body System.Optional_Pins is
       --  for Pin and for the Unpin of the pin (see Stack use)
 
       Probe_Stack (Pin_Depth);
+      Sequential := Enter_Sequential;
 
-      if Current_Mode = Mode_Sequential then
-         Check_Sequential;
+      --  Before an allocation (the table is three quarters full), probe the
+      --  stack deeper, out of the operation (a Storage_Error must not leave
+      --  the sequential table busy)
+
+      if Sequential and then Needs_Growth (Seq_Desc) then
+         Leave_Sequential;
+         Probe_Stack (Alloc_Depth);
+         Sequential := Enter_Sequential;
+      end if;
+
+      if Sequential then
          Add (Seq_Desc, Block, OK, New_Entry);
+
+         if OK then
+            Pins_In_Use := Pins_In_Use + 1;
+         end if;
+
+         Leave_Sequential;
 
          if not OK then
             raise Storage_Error with "too many optional objects in use";
          end if;
-
-         Pins_In_Use := Pins_In_Use + 1;
 
       else
          declare
@@ -1521,6 +1729,12 @@ package body System.Optional_Pins is
                T := Claim;
             else
                T := To_Task_Table (Mine);
+            end if;
+
+            --  Only the owner changes T: it is read without the lock
+
+            if Needs_Growth (T.Desc'Access) then
+               Probe_Stack (Alloc_Depth);
             end if;
 
             Lock (T);
@@ -1566,6 +1780,10 @@ package body System.Optional_Pins is
             raise Storage_Error with "too many optional objects in use";
          end if;
 
+         --  The stack first (see Stack use): Pin probes it too, but after
+         --  this allocation
+
+         Probe_Stack (Alloc_Depth);
          New_Addr :=
            System.CRTL.malloc
              (System.CRTL.size_t (2 * Group_Size)
@@ -1651,17 +1869,18 @@ package body System.Optional_Pins is
          return False;
       end if;
 
-      --  Unpin cannot fail: no stack probe (see Stack use), and no call to
-      --  Check_Sequential (the pins of the thread are removed from its table
-      --  even if the tasking run time has been loaded since they were added)
+      --  Unpin cannot fail: no stack probe (see Stack use). A thread that
+      --  holds pins owns the sequential table in the sequential mode, so
+      --  Enter_Sequential does not switch or allocate here.
 
-      if Current_Mode = Mode_Sequential then
+      if Enter_Sequential then
          declare
             D : constant Desc_Ptr := Seq_Desc;
          begin
             Find (D, Block, Pos, Found);
 
             if not Found then
+               Leave_Sequential;
                return False;
             end if;
 
@@ -1670,6 +1889,8 @@ package body System.Optional_Pins is
             Last := Detached and then Removed;
             Pins_In_Use := Pins_In_Use - 1;
          end;
+
+         Leave_Sequential;
 
       else
          declare
@@ -1710,7 +1931,7 @@ package body System.Optional_Pins is
                          To_Global (Global).Detach_Lock'Address;
                   U  : Task_Table_Ptr;
                begin
-                  SSL.Acquire_RTS_Lock (DL);
+                  Acquire_Lock (DL);
                   Lock (T);
                   Find (T.Desc'Access, Block, Pos, Found);
                   Remove_Pin (T.Desc'Access, Pos, Removed);
@@ -1738,7 +1959,7 @@ package body System.Optional_Pins is
                      end loop;
                   end if;
 
-                  SSL.Release_RTS_Lock (DL);
+                  Release_Lock (DL);
                end;
             end if;
 
