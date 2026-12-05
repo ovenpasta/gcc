@@ -2480,8 +2480,11 @@ package body Optional_Objects is
       function Rebuild (Nam, Inner, Dep : Node_Id) return Node_Id is
          Loc : constant Source_Ptr := Sloc (Nam);
       begin
+         --  (a copy of Dep: the parent of Dep must not change, Dep may be a
+         --  member of the list of the dependent expressions of Inner)
+
          if Nam = Inner then
-            return Dep;
+            return New_Copy_Tree (Dep);
          end if;
 
          case Nkind (Nam) is
@@ -6793,6 +6796,16 @@ package body Optional_Objects is
       W      : Entity_Id;
 
    begin
+      --  The extension is not supported by the expansion of GNATprove mode
+      --  (-gnatd.F), which does not make the optional wrappers
+
+      if GNATprove_Mode then
+         Error_Msg_N
+           ("null inclusion is not supported in formal verification mode",
+            Ind);
+         return;
+      end if;
+
       Null_Inclusions_Used := True;
 
       if Present (Self_Typ) then
