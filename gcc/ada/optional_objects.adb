@@ -1856,11 +1856,23 @@ package body Optional_Objects is
                        and then (Info (I).Writable or else Info (J).Writable)
                        and then Cover (Info (I), Info (J), K)
                      then
-                        Error_Msg_Node_2 := Info (I).Formal;
-                        Error_Msg_NE
-                          ("actual for & is part of an optional object that "
-                           & "is (part of) the actual for &",
-                           Info (J).Actual, Info (J).Formal);
+                        --  (the protected object of an internal call of a
+                        --  protected subprogram is passed as the actual of
+                        --  a formal made by the compiler)
+
+                        if Comes_From_Source (Info (I).Formal) then
+                           Error_Msg_Node_2 := Info (I).Formal;
+                           Error_Msg_NE
+                             ("actual for & is part of an optional object "
+                              & "that is (part of) the actual for &",
+                              Info (J).Actual, Info (J).Formal);
+                        else
+                           Error_Msg_NE
+                             ("actual for & is part of an optional object "
+                              & "that is (part of) the protected object of "
+                              & "the call",
+                              Info (J).Actual, Info (J).Formal);
+                        end if;
                         Error_Msg_N
                           ("\the call could release it while the formal "
                            & "exists", Info (J).Actual);
@@ -3345,6 +3357,257 @@ package body Optional_Objects is
             return False;
       end case;
    end Evaluated_Before;
+
+   ---------------------------
+   -- Hoist_Allocator_Calls --
+   ---------------------------
+
+   procedure Hoist_Allocator_Calls (N : Node_Id) is
+
+      function Has_Call (E : Node_Id) return Boolean;
+      --  True if E contains a function call (other than in an expression
+      --  with actions, whose actions would be moved too)
+
+      function Has_Any_Call (E : Node_Id) return Boolean;
+      --  True if E contains a function call anywhere
+
+      function Has_Optional_Deref (E : Node_Id) return Boolean;
+      --  True if E contains the dereference of the value of an optional
+      --  object (whose access check may fail)
+
+      procedure Hoist_In (Agg : Node_Id; Names : Boolean);
+      --  Process the components of aggregate Agg: those that call a
+      --  function, or if Names, those that dereference optional objects
+
+      --------------
+      -- Has_Call --
+      --------------
+
+      function Has_Call (E : Node_Id) return Boolean is
+         Found : Boolean := False;
+
+         function Visit (Nod : Node_Id) return Traverse_Result;
+         --  Look for a function call
+
+         function Visit (Nod : Node_Id) return Traverse_Result is
+         begin
+            if Nkind (Nod) = N_Function_Call then
+               Found := True;
+               return Abandon;
+            elsif Nkind (Nod) in N_Expression_With_Actions
+                               | N_If_Expression
+                               | N_Case_Expression
+                               | N_Quantified_Expression
+                               | N_Short_Circuit
+                               | N_Iterated_Component_Association
+                               | N_Iterated_Element_Association
+            then
+               --  (conditional or repeated evaluation, or actions: not
+               --  hoisted)
+
+               Found := False;
+               return Abandon;
+            end if;
+
+            return OK;
+         end Visit;
+
+         procedure Search is new Traverse_Proc (Visit);
+
+      begin
+         Search (E);
+         return Found;
+      end Has_Call;
+
+      ------------------
+      -- Has_Any_Call --
+      ------------------
+
+      function Has_Any_Call (E : Node_Id) return Boolean is
+         Found : Boolean := False;
+
+         function Visit (Nod : Node_Id) return Traverse_Result;
+         --  Look for a function call
+
+         function Visit (Nod : Node_Id) return Traverse_Result is
+         begin
+            if Nkind (Nod) = N_Function_Call then
+               Found := True;
+               return Abandon;
+            end if;
+
+            return OK;
+         end Visit;
+
+         procedure Search is new Traverse_Proc (Visit);
+
+      begin
+         Search (E);
+         return Found;
+      end Has_Any_Call;
+
+      ------------------------
+      -- Has_Optional_Deref --
+      ------------------------
+
+      function Has_Optional_Deref (E : Node_Id) return Boolean is
+         Found : Boolean := False;
+
+         function Visit (Nod : Node_Id) return Traverse_Result;
+         --  Look for an optional dereference
+
+         function Visit (Nod : Node_Id) return Traverse_Result is
+         begin
+            if Is_Optional_Dereference (Nod) then
+               Found := True;
+               return Abandon;
+            elsif Nkind (Nod) in N_Expression_With_Actions
+                               | N_If_Expression
+                               | N_Case_Expression
+                               | N_Quantified_Expression
+                               | N_Short_Circuit
+            then
+               Found := False;
+               return Abandon;
+            end if;
+
+            return OK;
+         end Visit;
+
+         procedure Search is new Traverse_Proc (Visit);
+
+      begin
+         Search (E);
+         return Found;
+      end Has_Optional_Deref;
+
+      --------------
+      -- Hoist_In --
+      --------------
+
+      procedure Hoist_In (Agg : Node_Id; Names : Boolean) is
+         procedure Hoist (E : Node_Id);
+         --  Process component expression E
+
+         -----------
+         -- Hoist --
+         -----------
+
+         procedure Hoist (E : Node_Id) is
+            X : Node_Id := E;
+         begin
+            if Nkind (X) = N_Qualified_Expression then
+               X := Expression (X);
+            end if;
+
+            if Nkind (X) in N_Aggregate | N_Extension_Aggregate then
+               Hoist_In (X, Names);
+
+            elsif not Names
+              and then Present (Etype (E))
+              and then Is_Elementary_Type (Etype (E))
+              and then not Is_Static_Expression (E)
+              and then Has_Call (E)
+            then
+               Remove_Side_Effects (E);
+
+            --  (a renaming of the result of the call; not for a result that
+            --  needs finalization: it would be copied into the block, with
+            --  an adjustment, instead of being moved there)
+
+            elsif not Names
+              and then Nkind (E) = N_Function_Call
+              and then Present (Etype (E))
+              and then not Needs_Finalization (Etype (E))
+            then
+               Remove_Side_Effects (E, Name_Req => True);
+
+            --  (after the calls: no call comes between the evaluation of the
+            --  name and the copy of its value into the block)
+
+            elsif Names
+              and then Present (Etype (E))
+              and then Is_Object_Reference (E)
+              and then Has_Optional_Deref (E)
+            then
+               Remove_Side_Effects
+                 (E, Name_Req => True, Variable_Ref => True);
+            end if;
+         end Hoist;
+
+         Assoc  : Node_Id;
+         Choice : Node_Id;
+         Expr   : Node_Id;
+
+      begin
+         if Present (Expressions (Agg)) then
+            Expr := First (Expressions (Agg));
+            while Present (Expr) loop
+               Hoist (Expr);
+               Next (Expr);
+            end loop;
+         end if;
+
+         if Present (Component_Associations (Agg)) then
+            Assoc := First (Component_Associations (Agg));
+            while Present (Assoc) loop
+
+               --  (not an expression for several components, which is
+               --  evaluated for each of them)
+
+               if Nkind (Assoc) = N_Component_Association
+                 and then not Box_Present (Assoc)
+                 and then Present (Expression (Assoc))
+                 and then List_Length (Choices (Assoc)) = 1
+               then
+                  Choice := First (Choices (Assoc));
+
+                  if Nkind (Choice) not in N_Others_Choice | N_Range
+                    and then not (Is_Entity_Name (Choice)
+                                   and then Present (Entity (Choice))
+                                   and then Is_Type (Entity (Choice)))
+                  then
+                     Hoist (Expression (Assoc));
+                  end if;
+               end if;
+
+               Next (Assoc);
+            end loop;
+         end if;
+      end Hoist_In;
+
+      Expr : Node_Id;
+
+   --  Start of processing for Hoist_Allocator_Calls
+
+   begin
+      if Nkind (N) /= N_Allocator
+        or else No (Etype (N))
+        or else not Is_Access_Type (Etype (N))
+        or else not Is_Optional_Wrapper_Access (Base_Type (Etype (N)))
+        or else Nkind (Expression (N)) /= N_Qualified_Expression
+        or else not Expander_Active
+      then
+         return;
+      end if;
+
+      Expr := Expression (Expression (N));
+
+      while Nkind (Expr) = N_Qualified_Expression loop
+         Expr := Expression (Expr);
+      end loop;
+
+      --  (the names only if no call is left in the aggregate: the reference
+      --  that the name yields must not live across a call)
+
+      if Nkind (Expr) = N_Aggregate then
+         Hoist_In (Expr, Names => False);
+
+         if not Has_Any_Call (Expr) then
+            Hoist_In (Expr, Names => True);
+         end if;
+      end if;
+   end Hoist_Allocator_Calls;
 
    -----------------------------------------
    -- Finalize_Declare_Expression_Objects --
@@ -11219,6 +11482,122 @@ package body Optional_Objects is
       Analyze (N);
       return True;
    end Rewrite_Optional_Membership;
+
+   -------------------------------------
+   -- Rewrite_Optional_Set_Membership --
+   -------------------------------------
+
+   function Rewrite_Optional_Set_Membership (N : Node_Id) return Boolean is
+      L    : constant Node_Id    := Left_Opnd (N);
+      Loc  : constant Source_Ptr := Sloc (N);
+      Alt  : Node_Id;
+      Des  : Entity_Id;
+      Expr : Node_Id := Empty;
+      Has  : Boolean := False;
+      Test : Node_Id;
+      W    : Entity_Id;
+
+      function Is_Designated_Mark (A : Node_Id) return Boolean is
+        (Is_Entity_Name (A)
+          and then Present (Entity (A))
+          and then Is_Type (Entity (A))
+          and then Base_Type (Entity (A)) = Base_Type (Des));
+      --  True if A is a subtype mark of the designated type
+
+   begin
+      if No (Alternatives (N))
+        or else Is_Overloaded (L)
+        or else No (Etype (L))
+        or else not Is_Optional_Wrapper (Base_Type (Etype (L)))
+      then
+         return False;
+      end if;
+
+      W   := Base_Type (Etype (L));
+      Des := Optional_Designated_Type (W);
+
+      Alt := First (Alternatives (N));
+      while Present (Alt) loop
+         if Nkind (Alt) /= N_Null then
+            Analyze (Alt);
+         end if;
+
+         if Is_Designated_Mark (Alt) then
+            Has := True;
+         end if;
+
+         Next (Alt);
+      end loop;
+
+      if not Has then
+         return False;
+      end if;
+
+      --  The left operand is evaluated once for each choice
+
+      if not Side_Effect_Free (L) then
+         Error_Msg_N
+           ("membership test of an optional object with several choices "
+            & "is not yet supported when the object is not a name", N);
+         Error_Msg_N ("\possible fix: copy it into a constant first", N);
+         Set_Etype (N, Standard_Boolean);
+         return True;
+      end if;
+
+      Alt := First (Alternatives (N));
+      while Present (Alt) loop
+         if Is_Designated_Mark (Alt) then
+            if Has_Predicates (Entity (Alt))
+              or else (Entity (Alt) /= Des
+                        and then Entity (Alt) /= Base_Type (Des)
+                        and then Is_Constrained (Entity (Alt))
+                        and then not Is_Constrained (Des))
+            then
+               Error_Msg_NE
+                 ("membership test of an optional object in subtype& is not "
+                  & "yet supported", Alt, Entity (Alt));
+               Set_Etype (N, Standard_Boolean);
+               return True;
+            end if;
+
+            Test :=
+              Make_Op_Ne (Loc,
+                Left_Opnd  => New_Copy_Tree (L),
+                Right_Opnd => Make_Null (Loc));
+
+         elsif Nkind (Alt) = N_Null then
+            Test :=
+              Make_Op_Eq (Loc,
+                Left_Opnd  => New_Copy_Tree (L),
+                Right_Opnd => Make_Null (Loc));
+
+         else
+            Test :=
+              Make_Op_Eq (Loc,
+                Left_Opnd  => New_Copy_Tree (L),
+                Right_Opnd => New_Copy_Tree (Alt));
+         end if;
+
+         if No (Expr) then
+            Expr := Test;
+         else
+            Expr :=
+              Make_Or_Else (Loc,
+                Left_Opnd  => Expr,
+                Right_Opnd => Test);
+         end if;
+
+         Next (Alt);
+      end loop;
+
+      if Nkind (N) = N_Not_In then
+         Expr := Make_Op_Not (Loc, Right_Opnd => Expr);
+      end if;
+
+      Rewrite (N, Expr);
+      Analyze (N);
+      return True;
+   end Rewrite_Optional_Set_Membership;
 
    -------------------------
    -- Source_May_Be_Owned --

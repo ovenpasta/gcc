@@ -4555,6 +4555,14 @@ package body Exp_Ch4 is
    --  Start of processing for Expand_N_Allocator
 
    begin
+      --  GNAT extension (AI22-0152-1): the calls in the components of the
+      --  aggregate of the value of an optional object are made before the
+      --  block is allocated (an exception would leave it allocated)
+
+      if Optional_Objects_Used then
+         Hoist_Allocator_Calls (N);
+      end if;
+
       --  Warn on the presence of an allocator of an anonymous access type when
       --  enabled, except when it's an object declaration at library level.
 

@@ -283,6 +283,17 @@ package Optional_Objects is
    --  as well, review 8: a read of a dead stack slot, which may then hold
    --  another object, and the release of the block whose address it holds).
 
+   procedure Hoist_Allocator_Calls (N : Node_Id);
+   --  Called at the start of the expansion of allocator N. If N allocates
+   --  the block of an optional object (its type is the access type of an
+   --  optional wrapper) and its value is an aggregate, the components of the
+   --  aggregate (and of its subaggregates) that call a function, and whose
+   --  type is elementary or which are a function call, are evaluated before
+   --  the allocation (Remove_Side_Effects), then the names of components
+   --  that dereference optional objects (their access checks): an exception
+   --  would otherwise leave the block allocated and lost. The order of
+   --  evaluation of the components of an aggregate is arbitrary.
+
    procedure Expand_Optional_Assignment (N : Node_Id);
    --  Expand assignment statement N, whose target is of an optional wrapper
    --  type W and which is not an initialization (the flags No_Ctrl_Actions
@@ -634,6 +645,15 @@ package Optional_Objects is
    --  excludes null and every value of the designated type satisfies it (AI22-
    --  0152-1, 4.5.2(28)). For another subtype of the designated type, report
    --  that it is not yet supported and return True. Otherwise return False.
+
+   function Rewrite_Optional_Set_Membership (N : Node_Id) return Boolean;
+   --  N is a membership test with several choices whose left operand has
+   --  been analyzed. If the left operand is of an optional wrapper type and
+   --  a choice is a subtype mark that denotes its designated type (as for
+   --  Rewrite_Optional_Membership), rewrite N as the disjunction of the
+   --  tests of its choices (L /= null for such a subtype mark, L = null for
+   --  null, L = C for another choice C), negated for not in, analyze it and
+   --  return True. Otherwise return False.
 
    function Source_May_Be_Owned (N : Node_Id) return Boolean;
    --  N is an assignment statement whose target is of a type with optional

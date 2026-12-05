@@ -3536,6 +3536,15 @@ package body Sem_Ch4 is
       if No (R) then
          pragma Assert (Ada_Version >= Ada_2012);
 
+         --  GNAT extension (AI22-0152-1): choices that are subtype marks of
+         --  the designated type of an optional object
+
+         if Optional_Objects_Used
+           and then Rewrite_Optional_Set_Membership (N)
+         then
+            return;
+         end if;
+
          Analyze_Set_Membership;
 
          declare
