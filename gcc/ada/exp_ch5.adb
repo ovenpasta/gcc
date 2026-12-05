@@ -2315,11 +2315,23 @@ package body Exp_Ch5 is
          --  Generate:
          --    T : LHS_Typ := LHS;
 
-         Insert_Before_And_Analyze (N,
-           Make_Object_Declaration (Loc,
-             Defining_Identifier => Ent,
-             Object_Definition   => New_Occurrence_Of (LHS_Typ, Loc),
-             Expression          => New_Copy_Tree (LHS)));
+         --  GNAT extension (AI22-0152-1): the copy of a left-hand side that
+         --  goes through the dereference of an optional object is analyzed
+         --  again, so that it gets its own access checks
+
+         declare
+            Init : constant Node_Id := New_Copy_Tree (LHS);
+         begin
+            if Has_Optional_Dereference (LHS) then
+               Reset_Analyzed_Flags (Init);
+            end if;
+
+            Insert_Before_And_Analyze (N,
+              Make_Object_Declaration (Loc,
+                Defining_Identifier => Ent,
+                Object_Definition   => New_Occurrence_Of (LHS_Typ, Loc),
+                Expression          => Init));
+         end;
 
          --  GNAT extension (AI22-0152-1): if the left-hand side goes through
          --  the dereference of an optional object, which the right-hand side

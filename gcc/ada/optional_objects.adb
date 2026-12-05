@@ -4943,7 +4943,6 @@ package body Optional_Objects is
                E := Entity (P);
 
                if No (E)
-                 or else Comes_From_Source (E)
                  or else Ekind (E) not in E_Constant | E_Variable
                  or else Present (Renamed_Object (E))
                then
@@ -4951,6 +4950,21 @@ package body Optional_Objects is
                end if;
 
                Decl := Parent (E);
+
+               --  A constant of a declare expression owns its value (a copy,
+               --  adjusted in its declaration), and no code outside the
+               --  declare expression can name it: only its finalization, at
+               --  the end of the declare expression, releases its blocks
+               --  (review 7 d23, review 8 dx4)
+
+               if Comes_From_Source (E) then
+                  return Ekind (E) = E_Constant
+                    and then Nkind (Decl) = N_Object_Declaration
+                    and then Is_List_Member (Decl)
+                    and then Nkind (Parent (Decl)) = N_Expression_With_Actions
+                    and then List_Containing (Decl) = Actions (Parent (Decl))
+                    and then Is_Ancestor_Node (Parent (Decl), D);
+               end if;
 
                --  A temporary initialized by a function call, or in which an
                --  aggregate is built
@@ -14082,8 +14096,28 @@ package body Optional_Objects is
          --  the source is not one.
 
          declare
-            X   : Node_Id := D;
-            Max : Source_Ptr;
+            X : Node_Id := D;
+
+            function Lowest (Nod : Node_Id) return Traverse_Result;
+            --  Lower Lo to the location of Nod if Nod comes from source and
+            --  is in the same file
+
+            function Lowest (Nod : Node_Id) return Traverse_Result is
+            begin
+               if Comes_From_Source (Nod)
+                 and then Sloc (Nod) > No_Location
+                 and then Get_Source_File_Index (Sloc (Nod)) =
+                            Get_Source_File_Index (Lo)
+                 and then Sloc (Nod) < Lo
+               then
+                  Lo := Sloc (Nod);
+               end if;
+
+               return OK;
+            end Lowest;
+
+            procedure Search is new Traverse_Proc (Lowest);
+
          begin
             while Present (X) loop
                if From_Source (X)
@@ -14092,7 +14126,15 @@ package body Optional_Objects is
                                       and then Present (Parent (X))
                                       and then not From_Source (Parent (X))))
                then
-                  Sloc_Range (Original_Node (X), Lo, Max);
+                  --  The lowest location of the nodes that come from
+                  --  source in the construct (its first token, or lower)
+
+                  Lo := Sloc (X);
+
+                  if Lo > No_Location then
+                     Search (X);
+                  end if;
+
                   exit;
                end if;
 
