@@ -123,6 +123,16 @@ package body System.Tasking.Initialization is
    --  the initialization of RTS_Lock objects, which means that it must only
    --  contain code to which pragma Restrictions (No_Elaboration_Code) applies.
 
+   procedure Optional_Pins_Tasking_Init;
+   pragma Import (C, Optional_Pins_Tasking_Init,
+                  "__gnat_optional_pins_tasking_init");
+   pragma Weak_External (Optional_Pins_Tasking_Init);
+   --  Defined in System.Optional_Pins (interference check of optional
+   --  objects), which moves the pins taken before the tasking run time was
+   --  loaded (by dlopen) to its shared table, and does nothing otherwise.
+   --  The reference is weak, so that the unit is not linked into programs
+   --  that do not use it (the address is then null).
+
    --------------------------
    -- Change_Base_Priority --
    --------------------------
@@ -446,6 +456,10 @@ package body System.Tasking.Initialization is
       SSL.Finalize_RTS_Lock   := Finalize_RTS_Lock'Access;
       SSL.Acquire_RTS_Lock    := Acquire_RTS_Lock'Access;
       SSL.Release_RTS_Lock    := Release_RTS_Lock'Access;
+
+      if Optional_Pins_Tasking_Init'Address /= Null_Address then
+         Optional_Pins_Tasking_Init;
+      end if;
    end Tasking_Runtime_Initialize;
 
    ---------------------------

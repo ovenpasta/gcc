@@ -49,7 +49,13 @@
 --  * Sequential (the tasking run time is not part of the program): one
 --    table in thread-local storage, held in a static array while it has at
 --    most 48 entries and on the heap beyond (doubling when three quarters
---    full, returned when the last pin is removed). No lock.
+--    full, returned when the last pin is removed). No lock. Only the thread
+--    that chose the mode (normally the environment task) may use pins: in
+--    another thread (a foreign thread, created by C code), Pin,
+--    Check_Release and Detach raise Program_Error, since its pins would
+--    not be seen by the other threads and the counts would be updated
+--    without synchronization (Unpin does nothing there: the thread holds no
+--    pin).
 
 --  * Shared (the tasking run time is part of the program, which is known
 --    from the soft links for RTS locks, installed by System.Tasking.
@@ -62,18 +68,26 @@
 --    own table (under the RTS lock of the table, which the other tasks take
 --    only to look up a block), so the pins of different tasks do not
 --    contend; a release check looks up the block in the tables of all the
---    tasks that may hold it (each table has a count of entries per bucket
---    of hash values, readable without the lock). A task gives its table
---    back when it removes its last pin (the table is then reused, so the
---    tables are as many as the tasks that hold pins at the same time).
---    The critical sections take no other lock (except the global lock of
---    detached blocks, taken first), call no user code and raise no
---    exception, so the operations may be used in protected actions. Since
---    the mode is chosen before any pin can exist, no pin has to be moved
---    from a sequential table to the shared one. Threads that are not Ada
---    tasks (foreign threads that call Ada code) own tables like tasks in
---    a program with tasking; without the tasking run time, they are not
---    supported (as for the rest of the sequential run time).
+--    tasks that may hold it (each table has a summary of its entries per
+--    bucket of hash values, readable without the lock). A task keeps its
+--    table after its last pin (idle), so that a task that pins and unpins
+--    repeatedly writes no shared location; idle tables are taken back by
+--    the release checks of the tasks, or reused by other tasks (so the
+--    tables are about as many as the tasks that hold pins at the same
+--    time). The critical sections take no other lock (except the global
+--    lock of detached blocks, taken first), call no user code and raise no
+--    exception, so the operations may be used in protected actions.
+--    Threads that are not Ada tasks (foreign threads that call Ada code)
+--    own tables like tasks in a program with tasking.
+
+--  The tasking run time is normally part of the program from the start, so
+--  the mode is chosen before any pin can exist. When it is loaded later,
+--  with a shared library (dlopen) after the first pin, it calls the switch
+--  routine of this unit (System.Tasking.Initialization, from a linker
+--  constructor), which moves the pins of the thread that loads it to a
+--  table of the shared mode. If that is not possible, the sequential mode
+--  stays and Pin, Check_Release and Detach raise Program_Error from then
+--  on (fail safe, see the body).
 
 --  The pins of one task on one block are counted with those of the other
 --  tasks on the same block: a block detached by a task (see Detach) is
@@ -83,7 +97,9 @@
 --  zero-cost exception mechanism, an abort is only delivered at polling
 --  points, so a table is never left in an inconsistent state, and a lock
 --  is never left held. A stack overflow (Storage_Error) is detected before
---  a lock is taken, and leaves no table in an inconsistent state.
+--  a lock is taken, and leaves no table in an inconsistent state: Pin
+--  probes the stack deep enough for itself and for the Unpin of the pin,
+--  so Unpin never fails (see Stack use in the body).
 
 package System.Optional_Pins is
    pragma Preelaborate;
@@ -93,10 +109,12 @@ package System.Optional_Pins is
    --  Zero if no block is pinned in the program. The compiled code reads it
    --  before calling Check_Release or Detach: when it is 0, a release needs
    --  no other check. In the sequential mode, this is the number of pins;
-   --  in the shared mode, the number of tasks that hold pins (it is
-   --  incremented before the first pin of a task and decremented after its
-   --  last unpin, so a task that has synchronized with a task that holds a
-   --  pin sees a nonzero value).
+   --  in the shared mode, the number of tables owned by tasks (it is
+   --  incremented before the first pin of a task that has no table, and
+   --  decremented when a table that has been idle since its last unpin is
+   --  taken back, see the body, so a task that has synchronized with a task
+   --  that holds a pin sees a nonzero value; it may be nonzero when no pin
+   --  is held, which only costs a call to Check_Release or Detach).
 
    Pin_Count : Natural := 0;
    pragma Thread_Local_Storage (Pin_Count);

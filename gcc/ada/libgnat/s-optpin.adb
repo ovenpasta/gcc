@@ -147,28 +147,135 @@ package body System.Optional_Pins is
    --  Remove the entry at Pos (backward-shift deletion, so that no probe
    --  sequence is broken), and give the heap table back when D is empty.
 
-   procedure Probe_Stack;
-   pragma No_Inline (Probe_Stack);
-   --  Touch the stack below the frame of the caller, deeper than any of the
-   --  operations below goes (including malloc and free, and the RTS locks),
-   --  so that a stack overflow raises Storage_Error before a lock is taken,
-   --  never while it is held (called first by each operation of the shared
-   --  mode). The changes of a table are ordered so that it is consistent
-   --  at each call (only malloc and free are called, before and after the
-   --  change), so a stack overflow there leaves no inconsistent state.
+   ---------------
+   -- Stack use --
+   ---------------
+
+   --  A stack overflow is detected by the guard page(s) below the stack of
+   --  each thread: an access there raises Storage_Error (synchronously, at
+   --  the faulting instruction). An overflow must not happen while an RTS
+   --  lock is held (the lock would stay held), and Unpin must not fail at
+   --  all (the pin would stay forever, see Unpin). So the stack is probed
+   --  before the critical parts, deeper than they go:
+
+   --  * Pin probes Pin_Depth bytes below its frame, in both modes, before
+   --    anything is changed. This covers Pin itself (malloc of a table or
+   --    of a bigger hash table, the RTS locks) and the Unpin of the pin:
+   --    Unpin is called by the scope that holds the pin (its finalizer, on
+   --    normal exit, exception or abort), so its stack pointer is at most
+   --    the size of a finalizer frame below that of the Pin, and Unpin uses
+   --    a small, bounded amount of stack (no recursion, the RTS locks and
+   --    free, a few hundred bytes in glibc) far below Pin_Depth. Unpin does
+   --    not probe: a successful Pin guarantees that its Unpin can run.
+
+   --  * Check_Release and Detach probe Lock_Depth bytes (they take locks
+   --    but do not allocate; measured with glibc on x86-64: about a hundred
+   --    bytes, but the abort signal handler of the tasking run time runs on
+   --    the stack of the task and may interrupt them), and only when they
+   --    have to take a lock: when the table of the task holds the block, or
+   --    when the summary of another table does not exclude it (see Shared
+   --    mode). So the release of a block that is not pinned, by the
+   --    finalization of its owner while a stack overflow is propagated,
+   --    does not fail, unless another table holds two blocks or more of the
+   --    bucket of the block (one in 256), or one with its fingerprint.
+
+   --  The probe touches the stack from the frame of the caller downwards,
+   --  by steps smaller than a page (the guard is at least one page, and
+   --  pages are at least 4 KiB on all targets): the first access below the
+   --  stack is always in the guard, never beyond it (in the stack of another
+   --  task, say). For that it calls Probe_Down recursively, each call with
+   --  a frame of about Probe_Frame bytes: a call writes its return address
+   --  at most one frame below the previous write, and the frame is touched
+   --  at both ends before the next call. The stack pointer itself goes down
+   --  by steps of one frame (a single big frame would move it 16 KiB below
+   --  the last address known to be in the stack, beyond the guard page, and
+   --  the frame of a signal handler could then be written there).
+
+   --  Every address between the lowest address touched successfully by a
+   --  thread and the top of its stack is in its stack (thread stacks are
+   --  fixed mappings, and the stack of the environment task never shrinks):
+   --  the lowest such address is kept, and nothing is touched again when
+   --  the requested depth is above it, so the probe costs a comparison in
+   --  the usual case. This assumes that a thread runs Ada code on a single
+   --  stack, as the rest of the run time does.
+
+   --  The changes of a table are ordered so that it is consistent at each
+   --  call (only malloc and free are called, before and after the change),
+   --  so a stack overflow there leaves no inconsistent state.
+
+   Probe_Frame : constant := 1024;
+   --  Size of the array in the frame of Probe_Down (the frame is a few words
+   --  bigger, much smaller than a page in any case)
+
+   Pin_Depth : constant := 16 * Probe_Frame;
+   --  Depth probed by Pin
+
+   Lock_Depth : constant := 4 * Probe_Frame;
+   --  Depth probed by Check_Release and Detach before they take a lock
+
+   Probed_Low : Integer_Address := Integer_Address'Last;
+   pragma Thread_Local_Storage (Probed_Low);
+   --  The lowest stack address touched by Probe_Down in the thread (or 'Last
+   --  if none)
+
+   function Probe_Down (Levels : Positive) return Integer_Address;
+   pragma No_Inline (Probe_Down);
+   --  Touch the stack below the frame of the caller, down to Levels frames
+   --  of Probe_Frame bytes (see above), and return the lowest address
+   --  touched. Raise Storage_Error (from the guard page) if the stack is
+   --  not that deep.
+
+   procedure Probe_Stack (Depth : Integer_Address);
+   pragma Inline (Probe_Stack);
+   --  Make sure that the stack has at least Depth bytes below the frame of
+   --  the caller (see above): raise Storage_Error otherwise. Depth is a
+   --  multiple of Probe_Frame.
+
+   ----------------
+   -- Probe_Down --
+   ----------------
+
+   function Probe_Down (Levels : Positive) return Integer_Address is
+      Area : array (1 .. Probe_Frame) of Unsigned_8;
+      pragma Volatile (Area);
+      --  Area (Area'Last) is the highest address of the array, closest to
+      --  the frame of the caller (the order of the components in memory is
+      --  that of the indices, whatever the layout of the frame).
+
+      Low : Integer_Address;
+
+   begin
+      Area (Area'Last)  := 0;
+      Area (Area'First) := 0;
+
+      if Levels = 1 then
+         Low := To_Integer (Area (Area'First)'Address);
+      else
+         Low := Probe_Down (Levels - 1);
+      end if;
+
+      --  The frame is used after the call, so the call is not turned into
+      --  a jump (which would reuse the frame)
+
+      Area (Area'Last) := 0;
+      return Low;
+   end Probe_Down;
 
    -----------------
    -- Probe_Stack --
    -----------------
 
-   procedure Probe_Stack is
-      Page : constant := 4096;
-      Area : array (1 .. 4 * Page) of Character;
-      pragma Volatile (Area);
+   procedure Probe_Stack (Depth : Integer_Address) is
+      Here : aliased Unsigned_8;
+      SP   : constant Integer_Address := To_Integer (Here'Address);
+      --  An address in the current frame
+
    begin
-      for J in 0 .. 3 loop
-         Area (1 + J * Page) := ' ';
-      end loop;
+      if SP < Probed_Low or else SP - Probed_Low < Depth then
+         Probed_Low :=
+           Integer_Address'Min
+             (Probed_Low, Probe_Down (Positive (Depth / Probe_Frame)));
+      end if;
    end Probe_Stack;
 
    ----------
@@ -467,20 +574,58 @@ package body System.Optional_Pins is
    --  release checks look up the block in the tables of all the tasks.
 
    --  A table has an RTS lock, taken by its owner to change it and by the
-   --  other tasks to read it. For each of 256 buckets of hash values, it
-   --  also has the number of blocks of the bucket that it holds, written
-   --  by the owner (under the lock, with release semantics) and read by the
-   --  other tasks without the lock (with acquire semantics): a task that
-   --  finds 0 for the bucket of a block need not lock the table. If a pin
-   --  happened before a check (the two tasks synchronized in between), the
-   --  check sees a nonzero count and then finds the entry under the lock.
+   --  other tasks to read it. For each of 256 buckets of hash values (the
+   --  high bits of the hash of the key), it also has a summary of the keys
+   --  of the bucket that it holds, written by the owner (under the lock,
+   --  with release semantics) and read by the other tasks without the lock
+   --  (with acquire semantics), in one atomic word: the number of keys (at
+   --  most 255, which stands for 255 or more), and the exclusive or of the
+   --  fingerprints of the keys (the low 24 bits of their hash, which are
+   --  those of the address divided by 16). A task need not lock the table
+   --  to look up a block if the summary of its bucket says that the table
+   --  holds no key of the bucket, or a single key with another fingerprint
+   --  (when a table holds a single key of the bucket, its fingerprint is
+   --  the exclusive or). If a pin happened before a check (the two tasks
+   --  synchronized in between), the check reads a summary written after the
+   --  key was added and before it was removed, which counts the key: so the
+   --  check does not skip the table, and finds the entry under the lock.
+   --  The owner of a table reads its own table without the lock (only the
+   --  owner changes the keys).
 
    --  A task owns a table while it holds pins: it claims one (preferably
-   --  the one it used last) when it takes its first pin, and gives it back
-   --  when it removes its last one, so the tables of terminated tasks are
-   --  reused and their number is that of the tasks that hold pins at the
-   --  same time. Tables are never freed (other tasks may be walking the
-   --  list).
+   --  the one it used last) when it takes its first pin. When it removes its
+   --  last pin, it does not give the table back but marks it idle, and it
+   --  takes it again with a compare-and-swap on the table (next to its
+   --  lock, which it writes anyway) at its next first pin: a task that takes
+   --  and removes a single pin again and again does not write any location
+   --  shared by the tasks (Pins_In_Use in particular, which is read by all
+   --  the release checks of the compiled code). An idle table may be
+   --  taken by another task that claims a table, and it is given back by the
+   --  release checks of the tasks (Check_Release and Detach, which walk all
+   --  the tables) when they see it idle twice: the first one marks it, the
+   --  second one frees it if it is still marked (the owner clears the mark
+   --  when it takes the table again). So the tables of terminated tasks are
+   --  reused, and Pins_In_Use goes back to zero after the last pin has been
+   --  removed, the second release check after it (or at once if no task has
+   --  pinned anything). Tables are never freed (other tasks may be walking
+   --  the list).
+
+   --  The state of a table (its Owner component) is Free, Active (owned by
+   --  a task that may hold pins in it), Idle (owned, no pin) or Marked
+   --  (Idle, seen by a release check). Only the owner changes an Active
+   --  table (to Idle, after its last unpin); every other change is a
+   --  compare-and-swap. Pins_In_Use is the number of tables that are not
+   --  Free, except for transient differences that are on the safe side: it
+   --  is incremented after a table becomes Active from Free but before the
+   --  first pin is added, and decremented after a table becomes Free (from
+   --  Marked). A table holds entries only while it is Active, and it stays
+   --  counted until it becomes Free again, which requires its owner to have
+   --  removed all its pins: so if a task holds a pin (added after its table
+   --  was counted), Pins_In_Use is not zero from the increment that counted
+   --  the table until after the pin is removed; a task that synchronized
+   --  with the holder after the pin was added (and before it was removed)
+   --  reads Pins_In_Use after the increment in its modification order, and
+   --  before the matching decrement, and sees a nonzero value.
 
    --  A detached block (see Detach) is freed by the task that removes its
    --  last pin in the program. The marking of the entries of a block as
@@ -495,7 +640,7 @@ package body System.Optional_Pins is
 
    Bucket_Bits : constant := 8;
 
-   type Bucket_Counts is array (0 .. 2 ** Bucket_Bits - 1) of Unsigned_32;
+   type Bucket_Words is array (0 .. 2 ** Bucket_Bits - 1) of Unsigned_32;
 
    type Task_Table is record
       Lock : aliased System.OS_Locks.RTS_Lock;
@@ -505,14 +650,19 @@ package body System.Optional_Pins is
       --  The table
 
       Owner : Unsigned_32;
-      --  1 while a task owns the table, 0 when it is free (atomic)
+      --  The state of the table: Free, Active, Idle or Marked (atomic)
 
       Next : Address;
       --  The next table of the list (set before the table is published)
 
-      Counts : Bucket_Counts;
-      --  Number of entries of each bucket (written under the lock, read
-      --  without it, atomically)
+      Counts : Bucket_Words;
+      --  Number of entries of each bucket (used by the owner only, under
+      --  the lock)
+
+      Summary : Bucket_Words;
+      --  Summary of the keys of each bucket (see above): the exclusive or of
+      --  their fingerprints times 256, plus Min (Counts (B), 255) (written
+      --  under the lock, read without it, atomically)
 
       Inline : Inline_Entries;
       --  The static entries of the table
@@ -542,6 +692,17 @@ package body System.Optional_Pins is
 
    Mode : Unsigned_8 := Mode_Unknown;
    --  Read with acquire semantics and written with release semantics
+
+   State_Free   : constant := 0;
+   State_Active : constant := 1;
+   State_Idle   : constant := 2;
+   State_Marked : constant := 3;
+   --  The states of a table (see above)
+
+   Seq_Owner : Address := Null_Address;
+   --  In the sequential mode, the address of Seq_Inline in the thread that
+   --  chose the mode (set before Mode): the only thread that may use pins
+   --  (see Check_Sequential)
 
    Global : Address := Null_Address;
    --  The global area (on the heap) in the shared mode, set before Mode
@@ -611,22 +772,82 @@ package body System.Optional_Pins is
    --  global area and initialize its lock; if another task has done it
    --  concurrently, use its area and give ours back.
 
+   procedure Check_Sequential;
+   pragma Inline (Check_Sequential);
+   --  Called by the operations that add a pin or look up a block in the
+   --  sequential mode. Raise Program_Error (see Raise_Not_Shared) if the
+   --  current thread is not the one that chose the sequential mode (a
+   --  foreign thread in a program without the tasking run time: its pins
+   --  would not be seen by the other threads, and Pins_In_Use would be
+   --  updated by several threads without synchronization), or if the soft
+   --  links for RTS locks have been set since then (the tasking run time
+   --  has been loaded, by dlopen, and Tasking_Init could not move the pins
+   --  to the shared mode, see there).
+
+   procedure Raise_Not_Shared;
+   pragma No_Inline (Raise_Not_Shared);
+   pragma No_Return (Raise_Not_Shared);
+   --  Raise Program_Error for Check_Sequential
+
+   procedure Tasking_Init;
+   pragma Export (C, Tasking_Init, "__gnat_optional_pins_tasking_init");
+   --  Called by System.Tasking.Initialization (through a weak reference, so
+   --  that this unit is not linked into every program with tasking) when it
+   --  installs the soft links for RTS locks, from a linker constructor of
+   --  the tasking run time: before the elaboration of the program when the
+   --  tasking run time is part of it, and during dlopen when it is loaded
+   --  with a shared library (in the thread that calls dlopen). In the first
+   --  case, the mode is not chosen yet and nothing is done. In the second
+   --  case, if the sequential mode has been chosen, switch to the shared
+   --  mode (no other thread uses pins at that point, see Check_Sequential):
+   --  allocate the global area, move the pins of the thread (whose number
+   --  is then Pins_In_Use) to a new table owned by the thread, which takes
+   --  over the heap table of the sequential mode if any, and set Pins_In_Use
+   --  to the number of tables. If memory is not available, or if the pins
+   --  were taken by another thread than the calling one, the mode stays
+   --  sequential, and Check_Sequential raises Program_Error at the next
+   --  operation that adds a pin or looks up a block (the pins of the
+   --  sequential table can still be removed). No exception is raised.
+
    function Bucket (Key : Address) return Natural;
    pragma Inline (Bucket);
    --  The bucket of Key
+
+   function Fingerprint (Key : Address) return Unsigned_32;
+   pragma Inline (Fingerprint);
+   --  The fingerprint of Key (see above), less than 2 ** 24
 
    function First_Table return Task_Table_Ptr;
    pragma Inline (First_Table);
    --  The first table of the list (null if none)
 
    function Claim return Task_Table_Ptr;
-   --  Claim a table for the task, which holds no pin: the one it owned last
-   --  if it is free, otherwise another free one, otherwise a new one. Raise
+   --  Claim a table for the task, which holds no pin, and make it Active:
+   --  the one it owned last if it is not Active (no other task owns it),
+   --  otherwise another one that is not Active, otherwise a new one. Raise
    --  Storage_Error if a new table cannot be allocated.
 
-   procedure Give_Back (T : Task_Table_Ptr);
-   pragma Inline (Give_Back);
-   --  Make T, which has no entry, free (the task removed its last pin)
+   function Take
+     (T : Task_Table_Ptr; Counted : out Boolean) return Boolean;
+   pragma Inline (Take);
+   --  Make T Active if it is not, and return True; return False if it is
+   --  Active (owned by another task). Counted is set if T was Idle or Marked
+   --  (it is counted in Pins_In_Use), otherwise Pins_In_Use must be
+   --  incremented by the caller.
+
+   function New_Table return Task_Table_Ptr;
+   --  Allocate a new table, Active, and add it to the list (Pins_In_Use is
+   --  not changed). Return null if no memory is available.
+
+   procedure Set_Idle (T : Task_Table_Ptr);
+   pragma Inline (Set_Idle);
+   --  Make T, the Active table of the task, which has no entry, Idle (the
+   --  task removed its last pin)
+
+   procedure Age (T : Task_Table_Ptr);
+   pragma Inline (Age);
+   --  Called by the release checks for each table T: if it is Idle, mark
+   --  it; if it is Marked, make it Free and decrement Pins_In_Use
 
    procedure Lock (T : Task_Table_Ptr);
    procedure Unlock (T : Task_Table_Ptr);
@@ -636,13 +857,20 @@ package body System.Optional_Pins is
 
    procedure Note_Entry (T : Task_Table_Ptr; Key : Address; Added : Boolean);
    pragma Inline (Note_Entry);
-   --  Update the count of the bucket of Key in T after the addition (Added)
-   --  or the removal of an entry for Key (called with the lock of T held)
+   --  Update the count and the summary of the bucket of Key in T after the
+   --  addition (Added) or the removal of an entry for Key (called with the
+   --  lock of T held)
 
-   function May_Hold (T : Task_Table_Ptr; B : Natural) return Boolean;
+   function May_Hold
+     (T : Task_Table_Ptr; B : Natural; F : Unsigned_32) return Boolean;
    pragma Inline (May_Hold);
-   --  False if T holds no entry of bucket B (as far as the current task can
-   --  know: see above)
+   --  False if T holds no entry for the keys of bucket B and fingerprint F
+   --  (as far as the current task can know: see above)
+
+   function Own (T : Task_Table_Ptr) return Boolean;
+   pragma Inline (Own);
+   --  True if T is the Active table of the current task (which may then
+   --  read it without the lock)
 
    function Pinned_In (T : Task_Table_Ptr; Key : Address) return Boolean;
    --  True if T holds an entry for Key (the lock of T is taken for the
@@ -658,6 +886,15 @@ package body System.Optional_Pins is
    end Bucket;
 
    -----------------
+   -- Fingerprint --
+   -----------------
+
+   function Fingerprint (Key : Address) return Unsigned_32 is
+   begin
+      return Unsigned_32 (Hash (Key) and 16#FF_FFFF#);
+   end Fingerprint;
+
+   -----------------
    -- Choose_Mode --
    -----------------
 
@@ -669,6 +906,7 @@ package body System.Optional_Pins is
 
    begin
       if SSL."=" (SSL.Acquire_RTS_Lock, SSL.Null_Set_Address'Access) then
+         Seq_Owner := Seq_Inline'Address;
          Store_8 (Mode'Address, Mode_Sequential, Release);
          return;
       end if;
@@ -709,74 +947,250 @@ package body System.Optional_Pins is
       return M;
    end Current_Mode;
 
+   ----------------------
+   -- Check_Sequential --
+   ----------------------
+
+   procedure Check_Sequential is
+   begin
+      if Seq_Inline'Address /= Seq_Owner
+        or else not SSL."=" (SSL.Acquire_RTS_Lock, SSL.Null_Set_Address'Access)
+      then
+         Raise_Not_Shared;
+      end if;
+   end Check_Sequential;
+
+   ----------------------
+   -- Raise_Not_Shared --
+   ----------------------
+
+   procedure Raise_Not_Shared is
+   begin
+      if SSL."=" (SSL.Acquire_RTS_Lock, SSL.Null_Set_Address'Access) then
+         raise Program_Error with
+           "optional objects used by a thread that is not an Ada task";
+      else
+         raise Program_Error with
+           "optional objects used before the tasking run time was loaded";
+      end if;
+   end Raise_Not_Shared;
+
+   ------------------
+   -- Tasking_Init --
+   ------------------
+
+   procedure Tasking_Init is
+      Size       : constant System.CRTL.size_t :=
+                     System.CRTL.size_t (Global_Area'Size / Storage_Unit);
+      New_Global : Address;
+      T          : Task_Table_Ptr := null;
+
+   begin
+      if Load_8 (Mode'Address, Acquire) /= Mode_Sequential then
+         return;
+      end if;
+
+      --  In the sequential mode, Pins_In_Use is the number of pins, all held
+      --  by the thread that chose the mode (see Check_Sequential): if they
+      --  are not those of the calling thread, they cannot be moved.
+
+      if Pins_In_Use /= Pin_Count then
+         return;
+      end if;
+
+      New_Global := System.CRTL.malloc (Size);
+
+      if New_Global = Null_Address then
+         return;
+      end if;
+
+      if Pin_Count > 0 then
+         T := New_Table;
+
+         if T = null then
+            System.CRTL.free (New_Global);
+            return;
+         end if;
+
+         --  The table of the sequential mode is moved as it is (the hash
+         --  function and the capacity are the same): its heap entries are
+         --  taken over, its static entries are copied.
+
+         if Seq.Table = Seq.Inline then
+            T.Inline := Seq_Inline;
+            T.Desc.Table := T.Inline'Address;
+         else
+            T.Desc.Table := Seq.Table;
+         end if;
+
+         T.Desc.Mask := Seq.Mask;
+         T.Desc.Log  := Seq.Log;
+         T.Desc.Used := Seq.Used;
+
+         for J in 0 .. T.Desc.Mask loop
+            declare
+               K : constant Address := To_Table (T.Desc.Table) (J).Key;
+            begin
+               if K /= Null_Address then
+                  Note_Entry (T, K, Added => True);
+               end if;
+            end;
+         end loop;
+
+         Mine := T.all'Address;
+      end if;
+
+      Seq_Inline := (others => Free_Entry);
+      Seq        :=
+        (Table  => Null_Address,
+         Inline => Null_Address,
+         Mask   => 0,
+         Log    => 0,
+         Used   => 0);
+
+      SSL.Initialize_RTS_Lock (To_Global (New_Global).Detach_Lock'Address);
+      Global := New_Global;
+
+      --  Pins_In_Use becomes the number of tables, never zero while a pin
+      --  is held
+
+      if Pin_Count > 0 then
+         Pins_In_Use := 1;
+      end if;
+
+      Store_8 (Mode'Address, Mode_Shared, Release);
+   end Tasking_Init;
+
+   ---------
+   -- Age --
+   ---------
+
+   procedure Age (T : Task_Table_Ptr) is
+      Expected : aliased Unsigned_32;
+      Ignore   : Unsigned_32;
+
+   begin
+      --  If a compare-and-swap fails, the owner (or another task) has taken
+      --  the table again, or another release check has done the same step
+
+      case Load_32 (T.Owner'Address, Acquire) is
+         when State_Idle =>
+            Expected := State_Idle;
+
+            if Compare_Exchange_32
+                 (T.Owner'Address, Expected'Address, State_Marked, False,
+                  Acquire, Acquire)
+            then
+               null;
+            end if;
+
+         --  Free the table first, then decrement Pins_In_Use (the other
+         --  order would leave a window where the owner may take the table
+         --  again and pin while its count is missing)
+
+         when State_Marked =>
+            Expected := State_Marked;
+
+            if Compare_Exchange_32
+                 (T.Owner'Address, Expected'Address, State_Free, False,
+                  Seq_Cst, Acquire)
+            then
+               Ignore := Sub_Fetch_32 (Pins_In_Use'Address, 1, Seq_Cst);
+            end if;
+
+         when others =>
+            null;
+      end case;
+   end Age;
+
    -----------
    -- Claim --
    -----------
 
    function Claim return Task_Table_Ptr is
-      Size     : constant System.CRTL.size_t :=
-                   System.CRTL.size_t (Task_Table'Size / Storage_Unit) + 64;
-      Zero     : aliased Unsigned_32;
-      Expected : aliased Integer_Address;
-      New_Addr : Address;
-      T        : Task_Table_Ptr;
-      Ignore   : Unsigned_32;
+      T       : Task_Table_Ptr;
+      Counted : Boolean;
+      Ignore  : Unsigned_32;
 
    begin
-      --  The table owned last, if it is still free
+      --  The table owned last, if no other task owns it, otherwise another
+      --  one that no task owns, otherwise a new one (each is counted in
+      --  Pins_In_Use before the first pin is added)
 
       if Mine /= Null_Address then
-         T    := To_Task_Table (Mine);
-         Zero := 0;
+         T := To_Task_Table (Mine);
 
-         if Compare_Exchange_32
-              (T.Owner'Address, Zero'Address, 1, False, Acquire, Acquire)
-         then
-            Ignore := Add_Fetch_32 (Pins_In_Use'Address, 1, Seq_Cst);
+         if Take (T, Counted) then
+            if not Counted then
+               Ignore := Add_Fetch_32 (Pins_In_Use'Address, 1, Seq_Cst);
+            end if;
+
             return T;
          end if;
       end if;
 
-      --  Another free table
-
       T := First_Table;
       while T /= null loop
-         Zero := 0;
+         if Take (T, Counted) then
+            if not Counted then
+               Ignore := Add_Fetch_32 (Pins_In_Use'Address, 1, Seq_Cst);
+            end if;
 
-         if Load_32 (T.Owner'Address, Acquire) = 0
-           and then Compare_Exchange_32
-                      (T.Owner'Address, Zero'Address, 1, False,
-                       Acquire, Acquire)
-         then
-            Mine   := T.all'Address;
-            Ignore := Add_Fetch_32 (Pins_In_Use'Address, 1, Seq_Cst);
+            Mine := T.all'Address;
             return T;
          end if;
 
          T := To_Task_Table (T.Next);
       end loop;
 
-      --  A new table, owned, added at the head of the list (followed by a
-      --  cache line of padding, so that the lines it shares with other
-      --  tables, written by other tasks, are as few as possible)
+      T := New_Table;
+
+      if T = null then
+         raise Storage_Error with "cannot allocate a pin table";
+      end if;
+
+      Ignore := Add_Fetch_32 (Pins_In_Use'Address, 1, Seq_Cst);
+      Mine   := T.all'Address;
+      return T;
+   end Claim;
+
+   ---------------
+   -- New_Table --
+   ---------------
+
+   function New_Table return Task_Table_Ptr is
+      Size     : constant System.CRTL.size_t :=
+                   System.CRTL.size_t (Task_Table'Size / Storage_Unit) + 64;
+      Expected : aliased Integer_Address;
+      New_Addr : Address;
+      T        : Task_Table_Ptr;
+
+   begin
+      --  The table is followed by a cache line of padding, so that the
+      --  lines it shares with other tables, written by other tasks, are as
+      --  few as possible.
 
       New_Addr := System.CRTL.malloc (Size);
 
       if New_Addr = Null_Address then
-         raise Storage_Error with "cannot allocate a pin table";
+         return null;
       end if;
 
       T := To_Task_Table (New_Addr);
       SSL.Initialize_RTS_Lock (T.Lock'Address);
-      T.Inline := (others => Free_Entry);
-      T.Desc   :=
+      T.Inline  := (others => Free_Entry);
+      T.Desc    :=
         (Table  => Null_Address,
          Inline => T.Inline'Address,
          Mask   => 0,
          Log    => 0,
          Used   => 0);
-      T.Owner  := 1;
-      T.Counts := (others => 0);
+      T.Owner   := State_Active;
+      T.Counts  := (others => 0);
+      T.Summary := (others => 0);
+
+      --  Add the table at the head of the list (it is complete before it
+      --  is published)
 
       loop
          Expected := Load_Address (Tables'Address, Acquire);
@@ -787,10 +1201,47 @@ package body System.Optional_Pins is
                       To_Integer (T.all'Address), False, Seq_Cst, Seq_Cst);
       end loop;
 
-      Mine   := T.all'Address;
-      Ignore := Add_Fetch_32 (Pins_In_Use'Address, 1, Seq_Cst);
       return T;
-   end Claim;
+   end New_Table;
+
+   --------------
+   -- Set_Idle --
+   --------------
+
+   procedure Set_Idle (T : Task_Table_Ptr) is
+   begin
+      Store_32 (T.Owner'Address, State_Idle, Release);
+   end Set_Idle;
+
+   ----------
+   -- Take --
+   ----------
+
+   function Take
+     (T : Task_Table_Ptr; Counted : out Boolean) return Boolean
+   is
+      Expected : aliased Unsigned_32;
+   begin
+      --  Retry while the state changes under us (Idle may become Marked or
+      --  Marked Free concurrently)
+
+      loop
+         Expected := Load_32 (T.Owner'Address, Acquire);
+
+         if Expected = State_Active then
+            Counted := False;
+            return False;
+         end if;
+
+         Counted := Expected /= State_Free;
+
+         exit when Compare_Exchange_32
+                     (T.Owner'Address, Expected'Address, State_Active, False,
+                      Acquire, Acquire);
+      end loop;
+
+      return True;
+   end Take;
 
    -----------------
    -- First_Table --
@@ -801,17 +1252,6 @@ package body System.Optional_Pins is
       return
         To_Task_Table (To_Address (Load_Address (Tables'Address, Acquire)));
    end First_Table;
-
-   ---------------
-   -- Give_Back --
-   ---------------
-
-   procedure Give_Back (T : Task_Table_Ptr) is
-      Ignore : Unsigned_32;
-   begin
-      Ignore := Sub_Fetch_32 (Pins_In_Use'Address, 1, Seq_Cst);
-      Store_32 (T.Owner'Address, 0, Release);
-   end Give_Back;
 
    ----------
    -- Lock --
@@ -826,9 +1266,16 @@ package body System.Optional_Pins is
    -- May_Hold --
    --------------
 
-   function May_Hold (T : Task_Table_Ptr; B : Natural) return Boolean is
+   function May_Hold
+     (T : Task_Table_Ptr; B : Natural; F : Unsigned_32) return Boolean
+   is
+      W : constant Unsigned_32 := Load_32 (T.Summary (B)'Address, Acquire);
    begin
-      return Load_32 (T.Counts (B)'Address, Acquire) /= 0;
+      case W and 255 is
+         when 0      => return False;
+         when 1      => return Shift_Right (W, 8) = F;
+         when others => return True;
+      end case;
    end May_Hold;
 
    ----------------
@@ -840,11 +1287,26 @@ package body System.Optional_Pins is
       B : constant Natural := Bucket (Key);
    begin
       if Added then
-         Store_32 (T.Counts (B)'Address, T.Counts (B) + 1, Release);
+         T.Counts (B) := T.Counts (B) + 1;
       else
-         Store_32 (T.Counts (B)'Address, T.Counts (B) - 1, Release);
+         T.Counts (B) := T.Counts (B) - 1;
       end if;
+
+      Store_32
+        (T.Summary (B)'Address,
+         Shift_Left (Shift_Right (T.Summary (B), 8) xor Fingerprint (Key), 8)
+           or Unsigned_32'Min (T.Counts (B), 255),
+         Release);
    end Note_Entry;
+
+   ---------
+   -- Own --
+   ---------
+
+   function Own (T : Task_Table_Ptr) return Boolean is
+   begin
+      return Pin_Count > 0 and then T.all'Address = Mine;
+   end Own;
 
    ---------------
    -- Pinned_In --
@@ -883,21 +1345,35 @@ package body System.Optional_Pins is
       end if;
 
       if Current_Mode = Mode_Sequential then
+         Check_Sequential;
+
          if Seq.Mask /= 0 then
             Find (Seq_Desc, Block, Pos, Found);
          end if;
 
       else
          declare
-            B : constant Natural := Bucket (Block);
-            T : Task_Table_Ptr   := First_Table;
+            B : constant Natural     := Bucket (Block);
+            F : constant Unsigned_32 := Fingerprint (Block);
+            T : Task_Table_Ptr       := First_Table;
          begin
-            Probe_Stack;
-
             while T /= null loop
-               if May_Hold (T, B) and then Pinned_In (T, Block) then
-                  Found := True;
-                  exit;
+               Age (T);
+
+               --  The table of the task is read without the lock; the stack
+               --  is probed before the lock of another table is taken.
+
+               if Own (T) then
+                  Find (T.Desc'Access, Block, Pos, Found);
+                  exit when Found;
+
+               elsif May_Hold (T, B, F) then
+                  Probe_Stack (Lock_Depth);
+
+                  if Pinned_In (T, Block) then
+                     Found := True;
+                     exit;
+                  end if;
                end if;
 
                T := To_Task_Table (T.Next);
@@ -924,6 +1400,8 @@ package body System.Optional_Pins is
       end if;
 
       if Current_Mode = Mode_Sequential then
+         Check_Sequential;
+
          if Seq.Mask /= 0 then
             Find (Seq_Desc, Block, Pos, Found);
 
@@ -936,23 +1414,33 @@ package body System.Optional_Pins is
       end if;
 
       declare
-         B      : constant Natural := Bucket (Block);
-         DL     : constant Address :=
-                    To_Global (Global).Detach_Lock'Address;
-         T      : Task_Table_Ptr := First_Table;
-         Any    : Boolean := False;
-         Here   : Boolean;
+         B    : constant Natural     := Bucket (Block);
+         F    : constant Unsigned_32 := Fingerprint (Block);
+         DL   : constant Address     :=
+                  To_Global (Global).Detach_Lock'Address;
+         T    : Task_Table_Ptr       := First_Table;
+         Any  : Boolean              := False;
+         Here : Boolean;
 
       begin
-         Probe_Stack;
-
-         --  Nothing to do (and no global lock to take) unless a table may
-         --  hold the block
+         --  Nothing to do (and no lock to take, so no stack to probe) unless
+         --  a table may hold the block: the table of the task holds it, or
+         --  the summary of another table does not exclude it. Detach is
+         --  called by finalization, in particular while a stack overflow is
+         --  being propagated: then the probe may fail, but only if the block
+         --  is pinned (and the caller would raise Program_Error anyway), or
+         --  if another table holds two keys or more of its bucket, or one
+         --  key with its fingerprint.
 
          while T /= null loop
-            if May_Hold (T, B) then
-               Any := True;
-               exit;
+            Age (T);
+
+            if not Any then
+               if Own (T) then
+                  Find (T.Desc'Access, Block, Pos, Any);
+               else
+                  Any := May_Hold (T, B, F);
+               end if;
             end if;
 
             T := To_Task_Table (T.Next);
@@ -962,11 +1450,12 @@ package body System.Optional_Pins is
             return False;
          end if;
 
+         Probe_Stack (Lock_Depth);
          SSL.Acquire_RTS_Lock (DL);
 
          T := First_Table;
          while T /= null loop
-            if May_Hold (T, B) then
+            if May_Hold (T, B, F) then
                Lock (T);
                Find (T.Desc'Access, Block, Pos, Here);
 
@@ -1009,7 +1498,13 @@ package body System.Optional_Pins is
          return;
       end if;
 
+      --  Before anything is changed, make sure that the stack is deep enough
+      --  for Pin and for the Unpin of the pin (see Stack use)
+
+      Probe_Stack (Pin_Depth);
+
       if Current_Mode = Mode_Sequential then
+         Check_Sequential;
          Add (Seq_Desc, Block, OK, New_Entry);
 
          if not OK then
@@ -1022,8 +1517,6 @@ package body System.Optional_Pins is
          declare
             T : Task_Table_Ptr;
          begin
-            Probe_Stack;
-
             if Pin_Count = 0 then
                T := Claim;
             else
@@ -1041,7 +1534,7 @@ package body System.Optional_Pins is
 
             if not OK then
                if Pin_Count = 0 then
-                  Give_Back (T);
+                  Set_Idle (T);
                end if;
 
                raise Storage_Error with "too many optional objects in use";
@@ -1158,6 +1651,10 @@ package body System.Optional_Pins is
          return False;
       end if;
 
+      --  Unpin cannot fail: no stack probe (see Stack use), and no call to
+      --  Check_Sequential (the pins of the thread are removed from its table
+      --  even if the tasking run time has been loaded since they were added)
+
       if Current_Mode = Mode_Sequential then
          declare
             D : constant Desc_Ptr := Seq_Desc;
@@ -1178,7 +1675,9 @@ package body System.Optional_Pins is
          declare
             T : constant Task_Table_Ptr := To_Task_Table (Mine);
          begin
-            Probe_Stack;
+            --  No stack probe: the Pin of the pin has made sure that the stack
+            --  is deep enough for this (see Stack use), so Unpin cannot fail
+
             Lock (T);
             Find (T.Desc'Access, Block, Pos, Found);
 
@@ -1228,7 +1727,7 @@ package body System.Optional_Pins is
 
                      while U /= null loop
                         if U /= T
-                          and then May_Hold (U, B)
+                          and then May_Hold (U, B, Fingerprint (Block))
                           and then Pinned_In (U, Block)
                         then
                            Last := False;
@@ -1243,8 +1742,10 @@ package body System.Optional_Pins is
                end;
             end if;
 
+            --  The table is kept (see Shared mode)
+
             if Pin_Count = 1 then
-               Give_Back (T);
+               Set_Idle (T);
             end if;
          end;
       end if;
