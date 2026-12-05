@@ -272,6 +272,17 @@ package Optional_Objects is
    --  with actions, after its analysis, for the dereferences of its actions
    --  and expression that could not get a region while its scope was open.
 
+   procedure Finalize_Declare_Expression_Objects (N : Node_Id);
+   --  Called at the end of the expansion of N, an expression with actions
+   --  (a declare expression), whose value has been captured. Finalize the
+   --  constants of N of an optional wrapper type, or of a type with optional
+   --  parts, at the end of the actions of N, if the value of N is an
+   --  elementary copy: the general finalization mechanism finalizes them at
+   --  the end of the enclosing scope, after the storage of the declare
+   --  expression is gone (a defect of the compiler with controlled objects
+   --  as well, review 8: a read of a dead stack slot, which may then hold
+   --  another object, and the release of the block whose address it holds).
+
    procedure Expand_Optional_Assignment (N : Node_Id);
    --  Expand assignment statement N, whose target is of an optional wrapper
    --  type W and which is not an initialization (the flags No_Ctrl_Actions

@@ -5785,6 +5785,13 @@ package body Exp_Ch4 is
 
       Process_Transients_In_Expression (N, Acts);
 
+      --  GNAT extension (AI22-0152-1): the constants of a declare expression
+      --  of a type with optional parts are finalized at the end of it
+
+      if Optional_Objects_Used then
+         Finalize_Declare_Expression_Objects (N);
+      end if;
+
       --  Deal with case where there are no actions. In this case we simply
       --  rewrite the node with its expression since we don't need the actions
       --  and the specification of this node does not allow a null action list.
