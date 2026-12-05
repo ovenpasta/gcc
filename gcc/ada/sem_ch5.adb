@@ -2165,7 +2165,9 @@ package body Sem_Ch5 is
         --  the interference check (which moves calls into actions)
 
         and then (not Optional_Objects_Used
-                   or else not Has_Actions (Condition (N)))
+                   or else (not Has_Actions (Condition (N))
+                             and then Has_No_Obvious_Side_Effects
+                                        (Original_Node (Condition (N)))))
 
         --  No elsif parts of else part
 

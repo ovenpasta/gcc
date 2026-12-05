@@ -9924,7 +9924,16 @@ package body Optional_Objects is
       --  The number of dereferences of each verdict in the current unit
 
       Rejected : Elist_Id;
-      --  The dereferences rejected in the current unit (for -gnatd_O)
+      Reasons  : Elist_Id;
+      --  The dereferences rejected in the current unit, and the reasons
+      --  (for -gnatd_O): an integer literal node, 1 = a pinned dereference
+      --  with no window, 5 = whose pointer was captured before a call, 6 =
+      --  whose pin is removed in the base of its window (not after a call
+      --  with an elementary result), 2 = a
+      --  pinned dereference whose pin is removed before a call of its
+      --  window, 3 = an elided dereference (E2) with more than one call in
+      --  its window, 4 = a dereference with no pin and a call in its window
+      --  (or no known window)
 
       type Cache_Header is range 0 .. 1023;
 
@@ -10413,6 +10422,7 @@ package body Optional_Objects is
          Info      : constant Deref_Info := Deref_States.Get (D);
          P         : constant Node_Id    := Prefix (D);
          Slot      : Entity_Id;
+         Reason    : Int := 0;
          Unpin_Pos : Nat;
          V         : Verdict;
          W         : Elist_Id;
@@ -10451,11 +10461,18 @@ package body Optional_Objects is
             if Present (Slot) then
                W := Window (D);
 
-               if No (W)
-                 or else not Pin_Of_Fresh_Pointer (D)
-                 or else not Unpins_In_Base_OK (W, Base_Counts.Get (D), Slot, D)
+               if No (W) then
+                  V := V_Rejected;
+                  Reason := 1;
+
+               elsif not Pin_Of_Fresh_Pointer (D) then
+                  V := V_Rejected;
+                  Reason := 5;
+
+               elsif not Unpins_In_Base_OK (W, Base_Counts.Get (D), Slot, D)
                then
                   V := V_Rejected;
+                  Reason := 6;
 
                --  If the pin is removed in the extension of the window, no
                --  call that may execute user code may follow in the window
@@ -10479,6 +10496,7 @@ package body Optional_Objects is
                      V := V_Pinned;
                   else
                      V := V_Rejected;
+                     Reason := 2;
                   end if;
                end if;
 
@@ -10486,6 +10504,7 @@ package body Optional_Objects is
                case Info.State is
                   when Elided_E2 =>
                      V := (if Judge (D, 1) then V_E2 else V_Rejected);
+                     Reason := 3;
 
                   when Elided_Copy_In =>
                      V := V_Copy_In;
@@ -10515,6 +10534,7 @@ package body Optional_Objects is
                               else V_No_Region_Needed);
                      else
                         V := V_Rejected;
+                        Reason := 4;
                      end if;
                end case;
             end if;
@@ -10528,6 +10548,7 @@ package body Optional_Objects is
 
          if V = V_Rejected then
             Append_New_Elmt (D, Rejected);
+            Append_New_Elmt (Make_Integer_Literal (Sloc (D), Reason), Reasons);
             Error_Msg
               ("optional object used in a construct where interference "
                & "cannot be checked (not yet supported)", Sloc (D));
@@ -10905,7 +10926,8 @@ package body Optional_Objects is
          Par : constant Node_Id := Parent (N);
       begin
          if (Nkind (N) in N_Subexpr
-              and then Nkind (N) not in N_Raise_xxx_Error)
+              and then Nkind (N) not in N_Procedure_Call_Statement
+                                      | N_Raise_xxx_Error)
            or else Nkind (N) in N_Case_Expression_Alternative
                               | N_Component_Association
                               | N_Discriminant_Association
@@ -11680,10 +11702,14 @@ package body Optional_Objects is
             if Nkind (Nod) = N_Subprogram_Body then
                return Skip;
 
+            --  (Not the removal of the previous pin of the slot by D
+            --  itself, in a loop: see Pin_Dereference.)
+
             elsif Nkind (Nod) = N_Assignment_Statement
               and then Is_Entity_Name (Name (Nod))
               and then Entity (Name (Nod)) = Slot
               and then Nkind (Expression (Nod)) = N_Null
+              and then not Is_Ancestor_Node (Prefix (D), Nod)
             then
                P := Parent (Nod);
                while Present (P)
@@ -12311,6 +12337,7 @@ package body Optional_Objects is
          then
             Counts   := (others => 0);
             Rejected := No_Elist;
+            Reasons  := No_Elist;
             Verify_Tree (Cunit (U));
 
             if Debug_Flag_Underscore_OO then
@@ -12351,12 +12378,28 @@ package body Optional_Objects is
                if Present (Rejected) then
                   declare
                      Elmt : Elmt_Id := First_Elmt (Rejected);
+                     R_El : Elmt_Id := First_Elmt (Reasons);
                   begin
                      while Present (Elmt) loop
                         Write_Str ("  rejected at ");
                         Write_Location (Sloc (Node (Elmt)));
+                        Write_Str (" (reason ");
+                        Write_Int (UI_To_Int (Intval (Node (R_El))));
+                        Write_Str (")");
+
+                        if Present (Windows.Get (Node (Elmt))) then
+                           Write_Str (" window from ");
+                           Write_Location
+                             (Sloc (Node (First_Elmt
+                                      (Windows.Get (Node (Elmt))))));
+                           Write_Str (" ");
+                           Write_Str (Node_Kind'Image
+                             (Nkind (Node (First_Elmt
+                                      (Windows.Get (Node (Elmt)))))));
+                        end if;
                         Write_Eol;
                         Next_Elmt (Elmt);
+                        Next_Elmt (R_El);
                      end loop;
                   end;
                end if;
