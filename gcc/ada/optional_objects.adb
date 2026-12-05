@@ -10128,10 +10128,16 @@ package body Optional_Objects is
             Child := Par;
          end loop;
 
+         --  (an elementary result other than an access value, or a result
+         --  of a nonlimited composite type that cannot designate a part of
+         --  an actual: a copy, Set_L (L, Id (L.Next)), review 8)
+
          if not Is_Entity_Name (Name (Par))
            or else No (Etype (Par))
-           or else not Is_Elementary_Type (Etype (Par))
            or else Is_Access_Type (Etype (Par))
+           or else (not Is_Elementary_Type (Etype (Par))
+                     and then (Is_Limited_Type (Etype (Par))
+                                or else Result_May_Refer (Par)))
          then
             return Empty;
          end if;
@@ -10594,6 +10600,26 @@ package body Optional_Objects is
                      Next_Elmt (C_Elmt);
                      Next_Elmt (C_Elmt);
 
+                     --  A composite result captured by reference in an
+                     --  action of the region (Rnn : constant Acc :=
+                     --  Call'Reference, see Remove_Side_Effects): the pins
+                     --  are removed after that declaration (the result
+                     --  object lives until the end of the region, it must
+                     --  not become a transient object of an expression)
+
+                     if not Is_Elementary_Type (Etype (Call)) then
+                        if Nkind (Parent (Call)) = N_Reference
+                          and then Nkind (Parent (Parent (Call))) =
+                                     N_Object_Declaration
+                          and then Is_List_Member (Parent (Parent (Call)))
+                        then
+                           Insert_List_After_And_Analyze
+                             (Parent (Parent (Call)), Stmts);
+                        end if;
+
+                        goto Next_Pair;
+                     end if;
+
                      --  Generate:
                      --    (do
                      --        Res : constant T := Call;
@@ -10716,6 +10742,58 @@ package body Optional_Objects is
                   end if;
                end;
             else
+               --  An assignment whose source has been captured in a
+               --  temporary declared by the block that replaces it (see
+               --  Capture_Assignment_Source), all the dereferences of the
+               --  region being in that declaration: the temporary owns its
+               --  value once it has been adjusted, so the pins are removed
+               --  at the end of the declarations of the block, before the
+               --  target is replaced or finalized (P := P.Left into a plain
+               --  record target), and by the cleanup if an exception is
+               --  propagated before
+
+               if Nkind (N) = N_Block_Statement
+                 and then Nkind (Original_Node (N)) = N_Assignment_Statement
+                 and then Present (Declarations (N))
+                 and then Present (First (Declarations (N)))
+               then
+                  declare
+                     Capture : Node_Id := First (Declarations (N));
+                     All_In  : Boolean := True;
+                     E       : Elmt_Id := First_Elmt (L);
+                  begin
+                     --  (the capture: the declaration that contains the
+                     --  first dereference)
+
+                     while Present (Capture)
+                       and then not (Nkind (Capture) = N_Object_Declaration
+                                      and then Is_Ancestor_Node
+                                                 (Capture, Node (E)))
+                     loop
+                        Next (Capture);
+                     end loop;
+
+                     if No (Capture) or else Comes_From_Source (Capture)
+                       or else No (Expression (Capture))
+                       or else Is_Access_Type
+                                 (Etype (Defining_Identifier (Capture)))
+                     then
+                        All_In := False;
+                     end if;
+
+                     while All_In and then Present (E) loop
+                        All_In := Is_Ancestor_Node (Capture, Node (E));
+                        Next_Elmt (E);
+                     end loop;
+
+                     if All_In then
+                        Insert_List_After_And_Analyze
+                          (Last (Declarations (N)),
+                           New_Copy_List_Tree (Unpins));
+                     end if;
+                  end;
+               end if;
+
                Store_Cleanup_Actions_In_Scope (Unpins);
             end if;
 
@@ -14921,6 +14999,20 @@ package body Optional_Objects is
 
                      elsif No (Expression (M))
                        or else not Mentions (Expression (M), Ptr)
+                     then
+                        return False;
+
+                     --  (not the capture of the result of a function call
+                     --  by reference, Rnn : constant Acc := F (...)'
+                     --  Reference: a new object, unless it may designate a
+                     --  part of an actual)
+
+                     elsif Present (T)
+                       and then Is_Access_Type (T)
+                       and then Nkind (Expression (M)) = N_Reference
+                       and then Nkind (Prefix (Expression (M))) =
+                                  N_Function_Call
+                       and then not Result_May_Refer (Prefix (Expression (M)))
                      then
                         return False;
 
