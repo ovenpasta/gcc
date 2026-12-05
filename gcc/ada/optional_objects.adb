@@ -8079,9 +8079,14 @@ package body Optional_Objects is
       --  Pairs (function call, slot) of the pins to remove after the call
       --  (see Unpin_After_Call)
 
+      function Elementary_Call_Of (D : Node_Id) return Node_Id;
+      --  The innermost function call of the region that has D in an actual
+      --  if its result is of an elementary type other than an access type,
+      --  otherwise Empty
+
       procedure Unpin_After_Call (D : Node_Id; Slot : Entity_Id);
-      --  D is a pinned dereference whose pin is held in Slot, which no other
-      --  dereference shares. If D is in an actual of a function call (the
+      --  D is a pinned dereference whose pin is held in Slot (if other
+      --  dereferences share the slot, each of them qualifies too). If D is in an actual of a function call (the
       --  innermost one) whose result is of an elementary type other than an
       --  access type, record that the pin is to be removed when the call
       --  returns (FP1: Set_Len (L, Len (L.Next)) then replaces L in Set_Len
@@ -8527,7 +8532,7 @@ package body Optional_Objects is
       -- Unpin_After_Call --
       ----------------------
 
-      procedure Unpin_After_Call (D : Node_Id; Slot : Entity_Id) is
+      function Elementary_Call_Of (D : Node_Id) return Node_Id is
          Child : Node_Id := D;
          Par   : Node_Id;
 
@@ -8535,10 +8540,12 @@ package body Optional_Objects is
          loop
             Par := Parent (Child);
 
-            if No (Par) or else Par = N or else Nkind (Par) not in N_Subexpr
-              | N_Parameter_Association
+            if No (Par)
+              or else Par = N
+              or else Nkind (Par) not in N_Subexpr | N_Parameter_Association
+              or else Nkind (Par) = N_Procedure_Call_Statement
             then
-               return;
+               return Empty;
 
             elsif Nkind (Par) = N_Function_Call and then Child /= Name (Par)
             then
@@ -8553,6 +8560,17 @@ package body Optional_Objects is
            or else not Is_Elementary_Type (Etype (Par))
            or else Is_Access_Type (Etype (Par))
          then
+            return Empty;
+         end if;
+
+         return Par;
+      end Elementary_Call_Of;
+
+      procedure Unpin_After_Call (D : Node_Id; Slot : Entity_Id) is
+         Par : constant Node_Id := Elementary_Call_Of (D);
+
+      begin
+         if No (Par) then
             return;
          end if;
 
@@ -8578,11 +8596,16 @@ package body Optional_Objects is
             Child := Node (Elmt);
             Flows := True;
 
-            while Present (Child) and then Child /= N loop
+            while Child /= N loop
                Par := Parent (Child);
-               exit when No (Par);
 
-               if Nkind (Child) = N_Allocator
+               --  A dereference in an action of the region, outside N
+
+               if No (Par) then
+                  Flows := False;
+                  exit;
+
+               elsif Nkind (Child) = N_Allocator
                  or else (Nkind (Par) = N_Function_Call
                            and then Child /= Name (Par)
                            and then not Result_May_Refer (Par))
@@ -8848,22 +8871,77 @@ package body Optional_Objects is
             --  function call whose result is a copy are removed when the
             --  call returns (see Unpin_After_Call)
 
-            Slot_Elmt := First_Elmt (Slots);
-            Elmt      := First_Elmt (L);
-            while Present (Elmt) loop
-               if not (Present (Reached_Twice)
-                        and then Contains (Reached_Twice, Node (Elmt)))
-                 and then not (Present (Shared)
-                                and then Contains (Shared, Node (Slot_Elmt)))
-                 and then not In_Loop (Node (Elmt))
-                 and then not In_Fact_Action (Node (Elmt))
-               then
-                  Unpin_After_Call (Node (Elmt), Node (Slot_Elmt));
-               end if;
+            --  A slot shared by several dereferences (of the same name)
+            --  qualifies only if each of them qualifies: the slot is then
+            --  set again by the next of them after an unpin (see Pin_
+            --  Dereference), and no other dereference relies on its pin.
 
-               Next_Elmt (Elmt);
-               Next_Elmt (Slot_Elmt);
-            end loop;
+            declare
+               Bad : constant Elist_Id := New_Elmt_List;
+            begin
+               Slot_Elmt := First_Elmt (Slots);
+               Elmt      := First_Elmt (L);
+               while Present (Elmt) loop
+                  if (Present (Reached_Twice)
+                       and then Contains (Reached_Twice, Node (Elmt)))
+                    or else In_Loop (Node (Elmt))
+                    or else In_Fact_Action (Node (Elmt))
+                    or else No (Elementary_Call_Of (Node (Elmt)))
+                  then
+                     Append_Elmt (Node (Slot_Elmt), Bad);
+                  end if;
+
+                  Next_Elmt (Elmt);
+                  Next_Elmt (Slot_Elmt);
+               end loop;
+
+               --  The calls of the dereferences that share a slot must be
+               --  disjoint: the unpin after one of them must not remove the
+               --  pin of another one whose call has not returned yet
+
+               declare
+                  E1, E2 : Elmt_Id;
+                  S1, S2 : Elmt_Id;
+                  C1, C2 : Node_Id;
+               begin
+                  E1 := First_Elmt (L);
+                  S1 := First_Elmt (Slots);
+                  while Present (E1) loop
+                     E2 := First_Elmt (L);
+                     S2 := First_Elmt (Slots);
+                     while Present (E2) loop
+                        if E1 /= E2
+                          and then Node (S1) = Node (S2)
+                          and then not Contains (Bad, Node (S1))
+                        then
+                           C1 := Elementary_Call_Of (Node (E1));
+                           C2 := Elementary_Call_Of (Node (E2));
+
+                           if C1 /= C2 and then Is_Ancestor_Node (C1, C2) then
+                              Append_Elmt (Node (S1), Bad);
+                           end if;
+                        end if;
+
+                        Next_Elmt (E2);
+                        Next_Elmt (S2);
+                     end loop;
+
+                     Next_Elmt (E1);
+                     Next_Elmt (S1);
+                  end loop;
+               end;
+
+               Slot_Elmt := First_Elmt (Slots);
+               Elmt      := First_Elmt (L);
+               while Present (Elmt) loop
+                  if not Contains (Bad, Node (Slot_Elmt)) then
+                     Unpin_After_Call (Node (Elmt), Node (Slot_Elmt));
+                  end if;
+
+                  Next_Elmt (Elmt);
+                  Next_Elmt (Slot_Elmt);
+               end loop;
+            end;
 
             if Present (Call_Unpins) then
                declare
@@ -11687,6 +11765,46 @@ package body Optional_Objects is
       is
          All_OK : Boolean := True;
 
+         function Is_Elementary_Call (C : Node_Id) return Boolean is
+           (Nkind (C) = N_Function_Call
+             and then Present (Etype (C))
+             and then Is_Elementary_Type (Etype (C))
+             and then not Is_Access_Type (Etype (C)));
+         --  True if C is a function call with an elementary result other
+         --  than an access value
+
+         function Call_Of (Nod : Node_Id) return Node_Id;
+         --  The innermost function call that has Nod in an actual, if it is
+         --  an elementary call, otherwise Empty
+
+         -------------
+         -- Call_Of --
+         -------------
+
+         function Call_Of (Nod : Node_Id) return Node_Id is
+            Child : Node_Id := Nod;
+            Par   : Node_Id;
+         begin
+            loop
+               Par := Parent (Child);
+
+               if No (Par)
+                 or else Nkind (Par) not in N_Subexpr
+                                           | N_Parameter_Association
+                 or else Nkind (Par) = N_Procedure_Call_Statement
+               then
+                  return Empty;
+
+               elsif Nkind (Par) = N_Function_Call
+                 and then Child /= Name (Par)
+               then
+                  return (if Is_Elementary_Call (Par) then Par else Empty);
+               end if;
+
+               Child := Par;
+            end loop;
+         end Call_Of;
+
          function Visit (Nod : Node_Id) return Traverse_Result;
          --  Check each Slot := null
 
@@ -11728,11 +11846,20 @@ package body Optional_Objects is
                   then
                      Call := Expression (Decl);
 
-                     All_OK := Nkind (Call) = N_Function_Call
-                       and then Present (Etype (Call))
-                       and then Is_Elementary_Type (Etype (Call))
-                       and then not Is_Access_Type (Etype (Call))
-                       and then Is_Ancestor_Node (Call, D);
+                     --  The call contains D, or (a slot shared with other
+                     --  dereferences) D is in another such call, which is
+                     --  disjoint from it: D's reference is then used only
+                     --  during its own call, while the slot holds a pin
+                     --  taken again by D (see Pin_Dereference)
+
+                     All_OK := Is_Elementary_Call (Call)
+                       and then (Is_Ancestor_Node (Call, D)
+                                  or else
+                                    (Present (Call_Of (D))
+                                      and then not Is_Ancestor_Node
+                                                     (Call, Call_Of (D))
+                                      and then not Is_Ancestor_Node
+                                                     (Call_Of (D), Call)));
                   end if;
                end if;
 
