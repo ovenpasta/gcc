@@ -6465,6 +6465,9 @@ package body Exp_Ch7 is
       --       <stmts>
       --    end Finalize_Address;
 
+      --  GNAT extension (AI22-0152-1): the blocks of the optional parts of
+      --  the copy are pinned during its adjustment
+
       Discard_Node (
         Make_Subprogram_Body (Loc,
           Specification =>
@@ -6475,7 +6478,11 @@ package body Exp_Ch7 is
           Declarations => Empty_List,
 
           Handled_Statement_Sequence =>
-            Make_Handled_Sequence_Of_Statements (Loc, Statements => Stmts)));
+            Make_Handled_Sequence_Of_Statements (Loc,
+              Statements =>
+                (if Prim = Adjust_Case and then Optional_Objects_Used
+                 then Pin_Adjusted_Parts (Typ, Stmts)
+                 else Stmts))));
 
       --  If there are no calls to component initialization, indicate that
       --  the procedure is trivial, so prevent calls to it.

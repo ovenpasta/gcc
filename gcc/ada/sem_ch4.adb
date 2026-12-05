@@ -3577,6 +3577,15 @@ package body Sem_Ch4 is
             Find_Type (R);
             Check_Fully_Declared (Entity (R), R);
 
+            --  GNAT extension (AI22-0152-1): membership test of an optional
+            --  object in a subtype of the designated type
+
+            if Optional_Objects_Used
+              and then Rewrite_Optional_Membership (N)
+            then
+               return;
+            end if;
+
             if Has_Ghost_Predicate_Aspect (Entity (R)) then
                Error_Msg_NE
                  ("subtype& has ghost predicate, "

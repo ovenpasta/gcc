@@ -24,21 +24,25 @@
 ------------------------------------------------------------------------------
 
 with Accessibility;  use Accessibility;
+with Aspects;        use Aspects;
 with Atree;          use Atree;
 with Checks;         use Checks;
 with Einfo.Entities; use Einfo.Entities;
 with Einfo.Utils;    use Einfo.Utils;
+with Debug;          use Debug;
 with Elists;         use Elists;
 with Errout;         use Errout;
 with Exp_Ch4;        use Exp_Ch4;
 with Exp_Ch7;        use Exp_Ch7;
 with Exp_Tss;        use Exp_Tss;
 with Exp_Util;       use Exp_Util;
+with GNAT.HTable;
 with Ghost;          use Ghost;
 with Lib;            use Lib;
 with Nlists;         use Nlists;
 with Nmake;          use Nmake;
 with Opt;            use Opt;
+with Output;         use Output;
 with Restrict;       use Restrict;
 with Rident;         use Rident;
 with Rtsfind;        use Rtsfind;
@@ -53,11 +57,13 @@ with Sem_Type;       use Sem_Type;
 with Sem_Util;       use Sem_Util;
 with Sinfo.Nodes;    use Sinfo.Nodes;
 with Sinfo.Utils;    use Sinfo.Utils;
+with Sinput;         use Sinput;
 with Snames;         use Snames;
 with Stand;          use Stand;
 with Tbuild;         use Tbuild;
 with Ttypes;         use Ttypes;
 with Uintp;          use Uintp;
+with Uname;          use Uname;
 
 package body Optional_Objects is
 
@@ -153,6 +159,9 @@ package body Optional_Objects is
    --  the declarations of an optional wrapper used in Context (see
    --  Legal_Null_Inclusion) are to be inserted, or Empty if there is none.
 
+   function Is_Ancestor_Node (A, N : Node_Id) return Boolean;
+   --  True if node A is N or one of its ancestors
+
    function Is_Fully_Frozen (Typ : Entity_Id) return Boolean;
    --  True if type Typ and its base type are frozen and their freeze actions
    --  have already been expanded.
@@ -194,6 +203,33 @@ package body Optional_Objects is
    --  whose operations (copy, finalization, equality, the subprograms of
    --  their packages) execute no user code: Unbounded_String and its wide
    --  variants, the wide sets and mappings of characters, big numbers.
+
+   function Is_Inert_Type (T : Entity_Id) return Boolean;
+   --  True if no operation of type T (a subtype) that code may apply to its
+   --  values without naming a subprogram of the program (copy, assignment,
+   --  finalization, equality, default initialization, membership, stream
+   --  attributes, Put_Image and Image, conversion) can execute user code or
+   --  release the value of an optional object. That is, T and its parts are:
+
+   --    * elementary, other than access-to-subprogram types and access types
+   --      with a user-defined storage pool; or
+
+   --    * array or record types (not tagged, class-wide, interface, task or
+   --      protected types, and without controlled or Finalizable parts or
+   --      optional parts: Needs_Finalization is False), without a user-
+   --      defined primitive equality, and whose components and discriminants
+   --      have no default expression with a call that may execute user code
+   --      (see Call_May_Run_User_Code); or
+
+   --    * one of the language-defined types whose operations execute no user
+   --      code (see Is_Known_Safe_Type);
+
+   --  and neither T nor a part has a predicate, a type invariant, a Default_
+   --  Initial_Condition, or a user-specified Put_Image, Read, Write, Input or
+   --  Output attribute (also inherited). A private type is inert if its full
+   --  view is. This is used for the actual types of instances of generic
+   --  units of the library (see Is_Safe_Run_Time_Entity), and by Type_May_
+   --  Run_User_Code.
 
    function Is_Passed_By_Copy (F : Entity_Id) return Boolean;
    --  True if formal F is of mode in, of an elementary type, and is known to
@@ -240,6 +276,15 @@ package body Optional_Objects is
    function Make_Designated_Ref (Pref : Node_Id) return Node_Id;
    --  Return the dereference Pref._p.all, Pref being of a wrapper type
 
+   function Make_Group_Pins
+     (C_Typ    : Entity_Id;
+      Full_Ref : Node_Id;
+      Loc      : Source_Ptr) return List_Id;
+   --  Return the statements that pin, on the group stack of the task (see
+   --  System.Optional_Pins.Pin_Group), each block owned directly by
+   --  Full_Ref, a name of type C_Typ (designated by an optional subcomponent of Ref
+   --  that is not inside another block)
+
    function Make_Release_Check (Ptr : Node_Id) return Node_Id;
    --  Ptr is an expression without side effects of the access type of an
    --  optional wrapper, which designates a block about to be released or
@@ -277,6 +322,13 @@ package body Optional_Objects is
    --  may still be live: Program_Error is raised, the pin is kept.
 
    function Pins_Enabled return Boolean;
+
+   function Result_May_Refer (Call : Node_Id) return Boolean;
+   --  True if the result of function call Call may designate a part of
+   --  one of its actuals: the function has an aliased formal, or its result
+   --  type is an access type or has a part of an access type (other than
+   --  the access type of an optional wrapper, whose values are copied with
+   --  the wrapper) or an access discriminant
 
    function Same_Name (A, B : Node_Id) return Boolean;
    --  True if A and B are the same name without side effects: the same
@@ -371,15 +423,121 @@ package body Optional_Objects is
 
    Declaration_Slots  : Elist_Id := No_Elist;
    Declaration_Scopes : Elist_Id := No_Elist;
+   Declaration_Guards : Elist_Id := No_Elist;
    --  The objects that hold the pins of declarations, to be cleaned up by
    --  the enclosing scope if it is left by an exception (see Process_Pin_
    --  Region and Declaration_Pin_Cleanups), and at the same position, the
-   --  entity of that scope, or Empty if it is the scope of the object
+   --  entity of that scope, or Empty if it is the scope of the object, and
+   --  the Boolean variable that is set when the object has been elaborated,
+   --  or Empty if it is elaborated before anything else in the scope
 
    Null_Inclusions_Used : Boolean := False;
    --  Set when a null inclusion is processed in the current compilation (in
    --  the main unit or in a unit it depends on): checks that are needed only
    --  for programs that use optional objects are skipped otherwise.
+
+   --  What the interference check has decided for each dereference of a
+   --  value of the access type of an optional wrapper that has been
+   --  expanded in the compilation (see Establish_Pin_Region and Process_Pin_
+   --  Region), keyed by the node of the dereference. The verifier (see
+   --  Verify_Pins) judges every such dereference of the final tree: it
+   --  trusts the recorded elisions whose argument is local to the
+   --  dereference, checks the pins, and judges itself the dereferences that
+   --  have no entry (copies made by the expander), that were expanded with
+   --  no region, or for which no pin was needed because the region had no
+   --  call that may execute user code.
+
+   type Deref_State is
+     (Unrecorded,
+      --  No decision recorded (also: the dereference has been seen by the
+      --  scan of a region, which has not decided anything yet)
+
+      Unregioned,
+      --  Expanded with the check enabled, but no region could be established
+      --  for it at that point (see Establish_Pin_Region): a region may still
+      --  be established for the construct that contains it, when it is
+      --  expanded (see Establish_Deferred_Pin_Region); otherwise the verifier
+      --  judges it.
+
+      Pinned,
+      --  Pinned (see Pin_Dereference and Process_Pin_Region.Hoist_Pin)
+
+      Elided_E1,
+      --  No pin: the region has no call that may execute user code. The
+      --  verifier checks this again itself.
+
+      Elided_E2,
+      --  No pin: read by value for the only call of the region (an actual
+      --  passed by copy, see Is_Read_By_Value). The verifier checks again
+      --  that its window has at most one call that may execute user code.
+
+      Elided_Copy_In,
+      --  No pin: copy in of an actual passed by copy (see In_Copy_In)
+
+      Elided_E5,
+      --  No pin: in an operand sequenced before the rest of the construct
+      --  (see In_Sequenced_Operand)
+
+      Elided_Null_Check,
+      --  No pin: in the access check of a dereference, which is made again
+      --  by the pinned dereferences (see In_Null_Check)
+
+      Elided_Fresh,
+      --  No pin: the block is owned by a function result or another
+      --  temporary of the region (see Is_Fresh_Root)
+
+      Elided_Facts,
+      --  No pin: a fact (a check, a bound) of a region whose other
+      --  dereferences are all elided
+
+      Suppressed);
+      --  Expanded with the interference check suppressed
+
+   type Deref_Info is record
+      State : Deref_State;
+      Slot  : Entity_Id;
+      --  The object that holds the pin, for a pinned dereference
+   end record;
+
+   No_Deref_Info : constant Deref_Info := (Unrecorded, Empty);
+
+   type Deref_Header is range 0 .. 4095;
+
+   function Deref_Hash (N : Node_Id) return Deref_Header is
+     (Deref_Header (N mod 4096));
+
+   package Deref_States is new GNAT.HTable.Simple_HTable
+     (Header_Num => Deref_Header,
+      Element    => Deref_Info,
+      No_Element => No_Deref_Info,
+      Key        => Node_Id,
+      Hash       => Deref_Hash,
+      Equal      => "=");
+
+   Unregioned_Count : Nat := 0;
+   --  Number of dereferences whose state is Unregioned
+
+   procedure Set_Deref_State
+     (D     : Node_Id;
+      State : Deref_State;
+      Slot  : Entity_Id := Empty);
+   --  Record State (and Slot) for dereference D, keeping Unregioned_Count
+   --  up to date
+
+   function Is_User_Code_Node (Nod : Node_Id) return Boolean;
+   --  True if node Nod is a call that may execute user code (see Call_May_
+   --  Run_User_Code), a user-defined operator that has not been rewritten as
+   --  a call, or an allocator with a user-defined storage pool. This is the
+   --  classification used by the regions (Process_Pin_Region, Has_User_Code_
+   --  Call) and by the verifier (Verify_Pins).
+
+   function Transient_Scope_Open return Boolean;
+   --  True if a transient scope is open within the innermost enclosing
+   --  package or subprogram (it then services the construct being analyzed,
+   --  see Exp_Ch7.Establish_Transient_Scope)
+
+   function Contains_Unregioned (N : Node_Id) return Boolean;
+   --  True if N contains a dereference whose state is Unregioned
 
    ---------------------------------
    -- Allocator_May_Run_User_Code --
@@ -495,7 +653,6 @@ package body Optional_Objects is
       Ptr_Id   : Entity_Id;
       Rel_Decl  : Node_Id;
       Rel_Id    : Entity_Id;
-      Saved_Rel : Boolean;
       W_Decl   : Node_Id;
       W_Id     : Entity_Id;
 
@@ -617,40 +774,32 @@ package body Optional_Objects is
       --  Generate:
       --    procedure TNID (V : TNIR);
 
-      --  The release procedure of a detached block is needed only by the
-      --  interference check. The support of the type follows the state of
-      --  the check where the wrapper is declared (in the unit of the type,
-      --  before its first null inclusion, which is the declaration of the
-      --  type for a type with a component of its own optional type), and
-      --  not where the type is used: the wrapper has a release procedure
-      --  only if the check is not suppressed there; otherwise its Adjust,
-      --  Finalize and equality take no pin and detach no block (see Make_
-      --  Wrapper_Bodies), and no dereference of its values is pinned, even
-      --  in code where the check is not suppressed (Is_Pinnable_Derefe-
-      --  rence): the interference with such values is not detected. With
-      --  the check suppressed, the wrapper is then the same as without the
-      --  interference check.
+      --  The release procedure of a detached block, called by its last
+      --  unpin. Like the release check of Finalize and the pins of Adjust
+      --  and of the equality (see Make_Wrapper_Bodies), it is generated
+      --  whatever the state of the interference check: the check may be
+      --  suppressed where the type is declared and not where its values are
+      --  used (pinned), or the reverse, and units compiled with different
+      --  switches must link and protect each other's implicit releases.
+      --  Suppressing the check only removes the pins and the explicit
+      --  release checks from the code compiled with the check suppressed.
 
-      Saved_Rel := Interference_Checks_Suppressed (Empty);
+      Rel_Decl :=
+        Make_Subprogram_Declaration (Loc,
+          Specification =>
+            Make_Procedure_Specification (Loc,
+              Defining_Unit_Name       => Rel_Id,
+              Parameter_Specifications => New_List (
+                Make_Parameter_Specification (Loc,
+                  Defining_Identifier =>
+                    Make_Defining_Identifier (Loc, Name_V),
+                  Parameter_Type      =>
+                    New_Occurrence_Of (Ptr_Id, Loc)))));
+      Insert_Before (Decl, Rel_Decl);
+      Analyze (Rel_Decl);
 
-      if not Saved_Rel then
-         Rel_Decl :=
-           Make_Subprogram_Declaration (Loc,
-             Specification =>
-               Make_Procedure_Specification (Loc,
-                 Defining_Unit_Name       => Rel_Id,
-                 Parameter_Specifications => New_List (
-                   Make_Parameter_Specification (Loc,
-                     Defining_Identifier =>
-                       Make_Defining_Identifier (Loc, Name_V),
-                     Parameter_Type      =>
-                       New_Occurrence_Of (Ptr_Id, Loc)))));
-         Insert_Before (Decl, Rel_Decl);
-         Analyze (Rel_Decl);
-
-         Set_Optional_Wrapper_Release (W_Id, Rel_Id);
-         Set_Optional_Wrapper_Release (Ptr_Id, Rel_Id);
-      end if;
+      Set_Optional_Wrapper_Release (W_Id, Rel_Id);
+      Set_Optional_Wrapper_Release (Ptr_Id, Rel_Id);
 
       Set_Optional_Wrapper_Adjust   (W_Id, Adj_Id);
       Set_Optional_Wrapper_Equality (W_Id, Eq_Id);
@@ -2391,17 +2540,102 @@ package body Optional_Objects is
       Ignore := Check_Wrapped_Type (Full_T, Sloc (W));
    end Complete_Optional_Wrapper;
 
+   -------------------------
+   -- Contains_Unregioned --
+   -------------------------
+
+   function Contains_Unregioned (N : Node_Id) return Boolean is
+      Found : Boolean := False;
+
+      procedure Scan_List (L : List_Id);
+      --  Scan the nodes of L
+
+      function Visit (Nod : Node_Id) return Traverse_Result;
+      --  Process one node
+
+      procedure Scan is new Traverse_Proc (Visit);
+
+      ---------------
+      -- Scan_List --
+      ---------------
+
+      procedure Scan_List (L : List_Id) is
+         Nod : Node_Id;
+      begin
+         if Present (L) then
+            Nod := First (L);
+            while Present (Nod) and then not Found loop
+               Scan (Nod);
+               Next (Nod);
+            end loop;
+         end if;
+      end Scan_List;
+
+      -----------
+      -- Visit --
+      -----------
+
+      function Visit (Nod : Node_Id) return Traverse_Result is
+      begin
+         if Found then
+            return Abandon;
+         end if;
+
+         case Nkind (Nod) is
+            when N_Explicit_Dereference =>
+               Found := Deref_States.Get (Nod).State = Unregioned;
+
+            --  Actions held in semantic fields, which are not traversed
+
+            when N_And_Then
+               | N_Or_Else
+            =>
+               Scan_List (Actions (Nod));
+
+            when N_If_Expression =>
+               Scan_List (Then_Actions (Nod));
+               Scan_List (Else_Actions (Nod));
+
+            when N_Case_Expression_Alternative =>
+               Scan_List (Actions (Nod));
+
+            when N_Elsif_Part
+               | N_Iteration_Scheme
+            =>
+               Scan_List (Condition_Actions (Nod));
+
+            when others =>
+               null;
+         end case;
+
+         if Found then
+            return Abandon;
+         else
+            return OK;
+         end if;
+      end Visit;
+
+   --  Start of processing for Contains_Unregioned
+
+   begin
+      Scan (N);
+      return Found;
+   end Contains_Unregioned;
+
    ------------------------------
    -- Declaration_Pin_Cleanups --
    ------------------------------
 
    function Declaration_Pin_Cleanups (Scop : Entity_Id) return List_Id is
       Elmt   : Elmt_Id;
+      G_Elmt : Elmt_Id;
       Next_E : Elmt_Id;
+      Next_G : Elmt_Id;
       Next_S : Elmt_Id;
       Result : List_Id := No_List;
       S_Elmt : Elmt_Id;
       Target : Entity_Id;
+      Unpins : List_Id;
 
    begin
       if No (Declaration_Slots) then
@@ -2410,9 +2644,11 @@ package body Optional_Objects is
 
       Elmt   := First_Elmt (Declaration_Slots);
       S_Elmt := First_Elmt (Declaration_Scopes);
+      G_Elmt := First_Elmt (Declaration_Guards);
       while Present (Elmt) loop
          Next_E := Next_Elmt (Elmt);
          Next_S := Next_Elmt (S_Elmt);
+         Next_G := Next_Elmt (G_Elmt);
 
          Target := Node (S_Elmt);
 
@@ -2425,15 +2661,32 @@ package body Optional_Objects is
                Result := New_List;
             end if;
 
-            Append_List_To (Result,
+            Unpins :=
               Make_Unpin_Statements
-                (Node (Elmt), Base_Type (Etype (Node (Elmt)))));
+                (Node (Elmt), Base_Type (Etype (Node (Elmt))));
+
+            --  Generate, for a slot that is not elaborated first:
+            --    if Guard then
+            --       <unpin Slot>
+            --    end if;
+
+            if Present (Node (G_Elmt)) then
+               Unpins := New_List (
+                 Make_If_Statement (Sloc (Node (Elmt)),
+                   Condition       =>
+                     New_Occurrence_Of (Node (G_Elmt), Sloc (Node (Elmt))),
+                   Then_Statements => Unpins));
+            end if;
+
+            Append_List_To (Result, Unpins);
             Remove_Elmt (Declaration_Slots, Elmt);
             Remove_Elmt (Declaration_Scopes, S_Elmt);
+            Remove_Elmt (Declaration_Guards, G_Elmt);
          end if;
 
          Elmt   := Next_E;
          S_Elmt := Next_S;
+         G_Elmt := Next_G;
       end loop;
 
       return Result;
@@ -2447,6 +2700,63 @@ package body Optional_Objects is
       function Is_Region_Construct (Nod : Node_Id) return Boolean;
       --  True if Nod is a statement, a declaration or a pragma of a list, or
       --  the condition of an if, elsif, exit or while statement
+
+      function In_Unsupported_Context (Nod : Node_Id) return Boolean;
+      --  True if Nod is in a construct for which no region is supported
+      --  (no transient scope can be established there, or wrapping the
+      --  construct would break it): the constraint of a component, the
+      --  family of an entry, the entry index of an accept statement or of
+      --  an entry body, the triggering statement of an asynchronous select,
+      --  the task name of an abort statement, the entry name of a requeue
+      --  statement. The dereferences there are judged by the verifier (see
+      --  Verify_Pins): accepted if no call that may execute user code can
+      --  use their references, rejected otherwise.
+
+      ----------------------------
+      -- In_Unsupported_Context --
+      ----------------------------
+
+      function In_Unsupported_Context (Nod : Node_Id) return Boolean is
+         P : Node_Id := Nod;
+      begin
+         while Present (P) loop
+            case Nkind (P) is
+               when N_Abort_Statement
+                  | N_Component_Declaration
+                  | N_Entry_Body_Formal_Part
+                  | N_Entry_Declaration
+                  | N_Entry_Index_Specification
+                  | N_Requeue_Statement
+               =>
+                  return True;
+
+               when N_Accept_Statement =>
+                  return Present (Entry_Index (P))
+                    and then Is_Ancestor_Node (Entry_Index (P), Nod);
+
+               when N_Triggering_Alternative =>
+                  return Is_Ancestor_Node (Triggering_Statement (P), Nod);
+
+               when N_Block_Statement
+                  | N_Entry_Body
+                  | N_Handled_Sequence_Of_Statements
+                  | N_Package_Body
+                  | N_Package_Specification
+                  | N_Protected_Body
+                  | N_Subprogram_Body
+                  | N_Task_Body
+               =>
+                  return False;
+
+               when others =>
+                  null;
+            end case;
+
+            P := Parent (P);
+         end loop;
+
+         return False;
+      end In_Unsupported_Context;
 
       -------------------------
       -- Is_Region_Construct --
@@ -2481,11 +2791,35 @@ package body Optional_Objects is
    --  Start of processing for Establish_Pin_Region
 
    begin
-      if not Pins_Enabled
-        or else In_Spec_Expression
+      --  An expression with actions (a declare expression) whose actions or
+      --  expression have dereferences for which no region could be
+      --  established when they were expanded, because the scope of the
+      --  declare expression was open (see below): the region of the
+      --  construct that contains it is established now, after the scope has
+      --  been closed.
+
+      if Nkind (N) = N_Expression_With_Actions then
+         if not Pins_Enabled
+           or else In_Spec_Expression
+           or else Inside_A_Generic
+           or else Unregioned_Count = 0
+           or else not Contains_Unregioned (N)
+         then
+            return;
+         end if;
+
+      elsif In_Spec_Expression
         or else Inside_A_Generic
         or else not Is_Pinnable_Dereference (N)
       then
+         return;
+
+      elsif not Pins_Enabled then
+         if Expander_Active and then Interference_Checks_Suppressed (Empty)
+         then
+            Set_Deref_State (N, Suppressed);
+         end if;
+
          return;
       end if;
 
@@ -2515,6 +2849,50 @@ package body Optional_Objects is
             Ctx := P;
          end if;
       end loop;
+
+      if In_Unsupported_Context (Ctx) then
+         if Nkind (N) = N_Explicit_Dereference then
+            Set_Deref_State (N, Unregioned);
+
+            --  The family of an entry of a protected type: the access check
+            --  made for the dereference would be inserted in a place that
+            --  the expansion of protected types does not support
+
+            declare
+               P : Node_Id := N;
+            begin
+               while Present (P)
+                 and then Nkind (P) not in N_Entry_Body_Formal_Part
+                                         | N_Entry_Declaration
+                                         | N_Entry_Index_Specification
+               loop
+                  P := Parent (P);
+               end loop;
+
+               if Present (P) and then Comes_From_Source (P) then
+                  while Present (P)
+                    and then Nkind (P) not in N_Protected_Body
+                                            | N_Protected_Definition
+                                            | N_Task_Definition
+                                            | N_Task_Body
+                  loop
+                     P := Parent (P);
+                  end loop;
+
+                  if Present (P)
+                    and then Nkind (P) in N_Protected_Body
+                                        | N_Protected_Definition
+                  then
+                     Error_Msg_N
+                       ("optional object in the family of an entry of a "
+                        & "protected type is not yet supported", N);
+                  end if;
+               end if;
+            end;
+         end if;
+
+         return;
+      end if;
 
       --  The transient scope is pushed on the scope stack: this is possible
       --  only if the innermost open scope encloses the construct to wrap, not
@@ -2548,6 +2926,17 @@ package body Optional_Objects is
             then
                S_Nd := P;
                exit;
+
+            --  The scope of the choice parameter of an exception handler
+            --  (see Sem_Ch11.Analyze_Exception_Handlers), which encloses
+            --  the statements of the handler
+
+            elsif Nkind (P) = N_Exception_Handler
+              and then Present (Choice_Parameter (P))
+              and then Scope (Choice_Parameter (P)) = Scop
+            then
+               S_Nd := P;
+               exit;
             end if;
 
             P := Parent (P);
@@ -2557,17 +2946,93 @@ package body Optional_Objects is
          --  declaration (or condition) that contains Ctx. Otherwise a scope
          --  internal to the construct is open (the loop of an iterated
          --  component association or of a quantified expression being
-         --  analyzed): the region is then established when the construct
-         --  is expanded (the dereference is analyzed again in the code
-         --  built for it).
+         --  analyzed, or the scope of a declare expression): the region is
+         --  then established when the construct is expanded (the
+         --  dereference is analyzed again in the code built for it, or see
+         --  Expand_N_Expression_With_Actions and Establish_Deferred_Pin_
+         --  Region). The dereference is marked so that this is done (and,
+         --  if not, so that the verifier judges it).
 
          if No (S_Nd) then
+            if Nkind (N) = N_Explicit_Dereference then
+               Set_Deref_State (N, Unregioned);
+            end if;
+
             return;
          end if;
       end if;
 
       Establish_Transient_Scope (Ctx, Manage_Sec_Stack => False);
+
+      --  No transient scope is open if Exp_Ch7.Find_Transient_Context has
+      --  found no construct to wrap (the range of a loop parameter
+      --  specification, a component or entry family constraint, an index
+      --  of an abort, requeue or accept statement...): the bound or index
+      --  may still be captured in a declaration whose region is established
+      --  when it is expanded (see Establish_Deferred_Pin_Region); otherwise
+      --  the verifier judges the dereference.
+
+      if Nkind (N) = N_Explicit_Dereference
+        and then not Transient_Scope_Open
+      then
+         Set_Deref_State (N, Unregioned);
+      end if;
    end Establish_Pin_Region;
+
+   -----------------------------------
+   -- Establish_Deferred_Pin_Region --
+   -----------------------------------
+
+   procedure Establish_Deferred_Pin_Region (N : Node_Id) is
+   begin
+      --  The constructs for which Exp_Ch7.Find_Transient_Context returns
+      --  the construct itself (so that it is wrapped at the end of its own
+      --  expansion, see Expander.Expand), when they contain dereferences
+      --  for which no region could be established when they were expanded:
+      --  typically the declaration of a constant made to capture a bound or
+      --  an index (by Remove_Side_Effects) before the construct that uses
+      --  it, which is analyzed after the expression it relocates.
+
+      if Unregioned_Count = 0
+        or else Nkind (N) not in N_Assignment_Statement
+                               | N_Object_Declaration
+                               | N_Procedure_Call_Statement
+        or else not Pins_Enabled
+        or else In_Spec_Expression
+        or else Inside_A_Generic
+        or else Transient_Scope_Open
+        or else not Contains_Unregioned (N)
+      then
+         return;
+      end if;
+
+      --  A call that is the alternative of a conditional or timed entry
+      --  call is wrapped with that construct (see Find_Transient_Context):
+      --  its region is established by its dereferences, or judged by the
+      --  verifier.
+
+      if Nkind (N) = N_Procedure_Call_Statement
+        and then Nkind (Parent (N)) = N_Entry_Call_Alternative
+      then
+         return;
+      end if;
+
+      --  Only a statement or declaration of a sequence of statements or of
+      --  a declarative list: not an action of an expression (a declaration
+      --  of a declare expression), whose region is the construct that
+      --  contains the expression (see Establish_Pin_Region).
+
+      if not Is_List_Member (N)
+        or else Nkind (Parent (N)) in N_Case_Expression_Alternative
+                                    | N_Subexpr
+        or else (Nkind (Parent (N)) in N_Elsif_Part | N_Iteration_Scheme
+                  and then List_Containing (N) = Condition_Actions (Parent (N)))
+      then
+         return;
+      end if;
+
+      Establish_Transient_Scope (N, Manage_Sec_Stack => False);
+   end Establish_Deferred_Pin_Region;
 
    ----------------------
    -- Existing_Wrapper --
@@ -3218,6 +3683,48 @@ package body Optional_Objects is
       end case;
    end Has_No_Side_Effects;
 
+   -----------------
+   -- Has_Actions --
+   -----------------
+
+   function Has_Actions (N : Node_Id) return Boolean is
+      Found : Boolean := False;
+
+      function Visit (Nod : Node_Id) return Traverse_Result;
+      --  Look for a non-empty list of actions
+
+      -----------
+      -- Visit --
+      -----------
+
+      function Visit (Nod : Node_Id) return Traverse_Result is
+      begin
+         case Nkind (Nod) is
+            when N_And_Then
+               | N_Case_Expression_Alternative
+               | N_Expression_With_Actions
+               | N_Or_Else
+            =>
+               Found := Is_Non_Empty_List (Actions (Nod));
+
+            when N_If_Expression =>
+               Found := Is_Non_Empty_List (Then_Actions (Nod))
+                 or else Is_Non_Empty_List (Else_Actions (Nod));
+
+            when others =>
+               null;
+         end case;
+
+         return (if Found then Abandon else OK);
+      end Visit;
+
+      procedure Search is new Traverse_Proc (Visit);
+
+   begin
+      Search (N);
+      return Found;
+   end Has_Actions;
+
    ------------------------------
    -- Has_Optional_Dereference --
    ------------------------------
@@ -3368,21 +3875,9 @@ package body Optional_Objects is
             return Abandon;
          end if;
 
+         Found := Is_User_Code_Node (Nod);
+
          case Nkind (Nod) is
-            when N_Entry_Call_Statement
-               | N_Function_Call
-               | N_Procedure_Call_Statement
-            =>
-               Found := Call_May_Run_User_Code (Nod);
-
-            when N_Op =>
-               Found := Present (Entity (Nod))
-                 and then Ekind (Entity (Nod)) /= E_Operator
-                 and then not Is_Intrinsic_Subprogram (Entity (Nod));
-
-            when N_Allocator =>
-               Found := Allocator_May_Run_User_Code (Nod);
-
             when N_And_Then
                | N_Or_Else
             =>
@@ -3651,6 +4146,24 @@ package body Optional_Objects is
       return Empty;
    end Insertion_Point;
 
+   ----------------------
+   -- Is_Ancestor_Node --
+   ----------------------
+
+   function Is_Ancestor_Node (A, N : Node_Id) return Boolean is
+      P : Node_Id := N;
+   begin
+      while Present (P) loop
+         if P = A then
+            return True;
+         end if;
+
+         P := Parent (P);
+      end loop;
+
+      return False;
+   end Is_Ancestor_Node;
+
    ---------------------
    -- Is_Fully_Frozen --
    ---------------------
@@ -3717,16 +4230,18 @@ package body Optional_Objects is
       Loc : constant Source_Ptr := Sloc (N);
       Lhs : constant Node_Id    := Name (N);
 
-      function Checks (Typ : Entity_Id; Ref : Node_Id) return List_Id;
-      --  Return the checks of the blocks owned directly by Ref, a name of
-      --  type Typ (empty if there are none)
+      function Checks (Typ : Entity_Id; Full_Ref : Node_Id) return List_Id;
+      --  Return the checks of the blocks owned directly by Full_Ref, a name
+      --  of type Typ (empty if there are none)
 
       ------------
       -- Checks --
       ------------
 
-      function Checks (Typ : Entity_Id; Ref : Node_Id) return List_Id is
-         Result : constant List_Id := New_List;
+      function Checks (Typ : Entity_Id; Full_Ref : Node_Id) return List_Id is
+         Result : constant List_Id   := New_List;
+         U      : constant Entity_Id := Underlying_Type (Typ);
+         Ref    : Node_Id            := Full_Ref;
 
          procedure Component_List_Checks (CL : Node_Id; Stmts : List_Id);
          --  Append to Stmts the checks of the components of record
@@ -3797,12 +4312,18 @@ package body Optional_Objects is
 
          --  Local variables
 
-         U    : constant Entity_Id := Underlying_Type (Typ);
          Decl : Node_Id;
 
       --  Start of processing for Checks
 
       begin
+         --  The components are selected in the full view of a private type
+         --  (the assignment may be outside its package)
+
+         if Present (U) and then U /= Typ and then Is_Private_Type (Typ) then
+            Ref := Unchecked_Convert_To (U, Ref);
+         end if;
+
          if No (U) then
             null;
 
@@ -4151,6 +4672,137 @@ package body Optional_Objects is
              | "ada.numerics.big_numbers.big_reals%s";
    end Is_Known_Safe_Type;
 
+   -------------------
+   -- Is_Inert_Type --
+   -------------------
+
+   function Is_Inert_Type (T : Entity_Id) return Boolean is
+      Visited : Elist_Id := No_Elist;
+      --  The types being checked (recursive types)
+
+      function Has_User_Attribute (U : Entity_Id) return Boolean;
+      --  True if U has a user-specified Put_Image or stream attribute
+
+      function Inert (Typ : Entity_Id) return Boolean;
+      --  Process one type
+
+      ------------------------
+      -- Has_User_Attribute --
+      ------------------------
+
+      function Has_User_Attribute (U : Entity_Id) return Boolean is
+      begin
+         return Present (Find_Aspect (U, Aspect_Put_Image))
+           or else Present (Find_Aspect (U, Aspect_Read))
+           or else Present (Find_Aspect (U, Aspect_Write))
+           or else Present (Find_Aspect (U, Aspect_Input))
+           or else Present (Find_Aspect (U, Aspect_Output))
+           or else Present (Get_Rep_Item (U, Name_Put_Image))
+           or else Present (Get_Rep_Item (U, Name_Read))
+           or else Present (Get_Rep_Item (U, Name_Write))
+           or else Present (Get_Rep_Item (U, Name_Input))
+           or else Present (Get_Rep_Item (U, Name_Output));
+      end Has_User_Attribute;
+
+      -----------
+      -- Inert --
+      -----------
+
+      function Inert (Typ : Entity_Id) return Boolean is
+         Comp : Entity_Id;
+         Decl : Node_Id;
+         U    : Entity_Id;
+
+      begin
+         if No (Typ) or else Has_Predicates (Typ) then
+            return False;
+         end if;
+
+         U := Underlying_Type (Typ);
+
+         if No (U) then
+            return False;
+
+         elsif Has_Predicates (U)
+           or else Has_Invariants (U)
+           or else Has_DIC (U)
+           or else Has_User_Attribute (U)
+           or else Has_User_Attribute (Base_Type (U))
+         then
+            return False;
+
+         elsif Is_Access_Type (U) then
+            return not Is_Access_Subprogram_Type (U)
+              and then
+                (No (Associated_Storage_Pool (Root_Type (U)))
+                  or else In_Internal_Unit
+                            (Associated_Storage_Pool (Root_Type (U))));
+
+         elsif Is_Elementary_Type (U) then
+            return True;
+
+         elsif Is_Known_Safe_Type (Typ) or else Is_Known_Safe_Type (U) then
+            return True;
+
+         elsif Is_Class_Wide_Type (U)
+           or else Is_Tagged_Type (U)
+           or else Is_Interface (U)
+           or else Is_Concurrent_Type (U)
+           or else Has_Task (U)
+           or else Needs_Finalization (U)
+         then
+            return False;
+
+         elsif Present (Visited) and then Contains (Visited, Base_Type (U))
+         then
+            return True;
+         end if;
+
+         Append_New_Elmt (Base_Type (U), Visited);
+
+         if Is_Record_Type (U)
+           and then Present (Get_User_Defined_Equality (Base_Type (U)))
+         then
+            return False;
+
+         elsif Is_Array_Type (U) then
+            return Inert (Component_Type (U));
+
+         elsif Is_Record_Type (U) then
+            Comp := First_Component_Or_Discriminant (Base_Type (U));
+            while Present (Comp) loop
+               if not Inert (Etype (Comp)) then
+                  return False;
+               end if;
+
+               --  A default expression with a call that may execute user
+               --  code (made by the initialization procedure)
+
+               Decl := Parent (Comp);
+
+               if Nkind (Decl) in N_Component_Declaration
+                                | N_Discriminant_Specification
+                 and then Present (Expression (Decl))
+                 and then Has_User_Code_Call (Expression (Decl))
+               then
+                  return False;
+               end if;
+
+               Next_Component_Or_Discriminant (Comp);
+            end loop;
+
+            return True;
+         end if;
+
+         return False;
+      end Inert;
+
+   --  Start of processing for Is_Inert_Type
+
+   begin
+      return Inert (T);
+   end Is_Inert_Type;
+
    -----------------------
    -- Is_Passed_By_Copy --
    -----------------------
@@ -4390,9 +5042,12 @@ package body Optional_Objects is
 
       --    * a subprogram of an instance made outside the library of a
       --      generic unit of the library, if the generic has a formal
-      --      subprogram or a formal package, or if an actual type would be
-      --      excluded by the rule above (Ada.Containers, GNAT.Heap_Sort_G,
-      --      GNAT.Table with a controlled component...).
+      --      subprogram or a formal package, or if an actual type or the
+      --      type of a formal object is not inert (see Is_Inert_Type):
+      --      Ada.Containers, GNAT.Heap_Sort_G, Enumeration_IO of a type with
+      --      a user-defined Put_Image, GNAT.Table or GNAT.Dynamic_Tables with
+      --      a component that has a controlled or optional part or a default
+      --      expression that calls user code...
 
       --  Intrinsic subprograms (operators, shifts, conversions...) execute
       --  no user code. The objects of System.Soft_Links that the expanded
@@ -4420,11 +5075,41 @@ package body Optional_Objects is
 
       function Instance_Is_Safe (Inst : Entity_Id) return Boolean;
       --  Inst is an instance made outside the library: True if the generic
-      --  has neither formal subprograms nor formal packages and every actual
-      --  type is safe
+      --  has neither formal subprograms nor formal packages, and every
+      --  actual type, and the type of every formal object, is inert (see
+      --  Is_Inert_Type): the code of the instance may then neither execute
+      --  user code nor release the value of an optional object (the
+      --  operations it applies to the values of the actual types, which
+      --  may be those of an object of the program, as in a table that
+      --  holds optional components, would do that otherwise)
 
       function Subprogram_Is_Safe (Subp : Entity_Id) return Boolean;
       --  True if no formal or result of Subp is of an unsafe type
+
+      function Made_By_Program (Inst : Entity_Id) return Boolean;
+      --  Inst is an instance: True if it, or an enclosing instance, is made
+      --  outside the library. (The source location of an entity of an
+      --  instance is in the template, so In_Internal_Unit is True for it:
+      --  the locations of the instantiations are checked instead.)
+
+      ---------------------
+      -- Made_By_Program --
+      ---------------------
+
+      function Made_By_Program (Inst : Entity_Id) return Boolean is
+         Loc : Source_Ptr := Sloc (Inst);
+      begin
+         loop
+            if not In_Internal_Unit (Loc) then
+               return True;
+            end if;
+
+            Loc := Instantiation_Location (Loc);
+            exit when Loc = No_Location;
+         end loop;
+
+         return False;
+      end Made_By_Program;
 
       -------------
       -- Unit_Of --
@@ -4555,8 +5240,19 @@ package body Optional_Objects is
 
          Ent := First_Entity (Holder);
          while Present (Ent) loop
-            if Is_Type (Ent) and then Is_Generic_Actual_Type (Ent) then
-               if not Type_Is_Safe (Ent) then
+            --  The subtype that renames an actual type (Is_Generic_Actual_
+            --  Type is reset when the instance has been analyzed, see Sem_
+            --  Ch12.Restore_Private_Views): conservatively, every subtype of
+            --  the instance whose base type is declared outside it
+
+            if Is_Type (Ent)
+              and then (Is_Generic_Actual_Type (Ent)
+                         or else
+                           (Nkind (Parent (Ent)) = N_Subtype_Declaration
+                             and then not Scope_Within_Or_Same
+                                            (Scope (Base_Type (Ent)), Holder)))
+            then
+               if not Is_Inert_Type (Ent) then
                   return False;
                end if;
 
@@ -4574,8 +5270,16 @@ package body Optional_Objects is
             then
                return False;
 
+            --  The actual of a formal object (the objects declared by the
+            --  generic itself are of its own types, built from the actual
+            --  types checked above)
+
             elsif Ekind (Ent) in E_Constant | E_Variable
-              and then not Type_Is_Safe (Etype (Ent))
+              and then Nkind (Parent (Ent)) in N_Object_Declaration
+                                             | N_Object_Renaming_Declaration
+              and then Present
+                         (Corresponding_Generic_Association (Parent (Ent)))
+              and then not Is_Inert_Type (Etype (Ent))
             then
                return False;
             end if;
@@ -4652,7 +5356,7 @@ package body Optional_Objects is
       while Present (S) and then S /= Standard_Standard loop
          if Ekind (S) in E_Function | E_Package | E_Procedure
            and then Is_Generic_Instance (S)
-           and then not In_Internal_Unit (S)
+           and then Made_By_Program (S)
            and then not Instance_Is_Safe (S)
          then
             return False;
@@ -4806,6 +5510,36 @@ package body Optional_Objects is
                    Scope_Stack.Table (Scope_Stack.Last).Actions_To_Be_Wrapped
                      (Before);
    end Is_Statement_Temporary;
+
+   -----------------------
+   -- Is_User_Code_Node --
+   -----------------------
+
+   function Is_User_Code_Node (Nod : Node_Id) return Boolean is
+   begin
+      case Nkind (Nod) is
+         when N_Entry_Call_Statement
+            | N_Function_Call
+            | N_Procedure_Call_Statement
+         =>
+            return Call_May_Run_User_Code (Nod);
+
+         --  A user-defined operator that has not been rewritten as a call
+
+         when N_Op =>
+            return Present (Entity (Nod))
+              and then Ekind (Entity (Nod)) /= E_Operator
+              and then not Is_Intrinsic_Subprogram (Entity (Nod));
+
+         --  An allocator with a user-defined storage pool
+
+         when N_Allocator =>
+            return Allocator_May_Run_User_Code (Nod);
+
+         when others =>
+            return False;
+      end case;
+   end Is_User_Code_Node;
 
    --------------------------
    -- Legal_Null_Inclusion --
@@ -5007,6 +5741,215 @@ package body Optional_Objects is
         Make_Explicit_Dereference (Sloc (Pref),
           Prefix => Make_Component_Ref (Pref));
    end Make_Designated_Ref;
+
+   ---------------------
+   -- Make_Group_Pins --
+   ---------------------
+
+   function Make_Group_Pins
+     (C_Typ    : Entity_Id;
+      Full_Ref : Node_Id;
+      Loc      : Source_Ptr) return List_Id
+   is
+      U      : constant Entity_Id := Underlying_Type (C_Typ);
+      Result : constant List_Id   := New_List;
+
+      function Ref return Node_Id;
+      --  Full_Ref, converted to the full view of C_Typ if it is a private
+      --  type (whose components are selected)
+
+      procedure Component_List_Pins (CL : Node_Id; Stmts : List_Id);
+      --  Append to Stmts the group pins of the components of record
+      --  component list CL
+
+      ---------
+      -- Ref --
+      ---------
+
+      function Ref return Node_Id is
+      begin
+         if Present (U) and then U /= C_Typ and then Is_Private_Type (C_Typ)
+         then
+            return Unchecked_Convert_To (U, New_Copy_Tree (Full_Ref));
+         else
+            return Full_Ref;
+         end if;
+      end Ref;
+
+      -------------------------
+      -- Component_List_Pins --
+      -------------------------
+
+      procedure Component_List_Pins (CL : Node_Id; Stmts : List_Id) is
+         Alts : List_Id;
+         Item : Node_Id;
+         Var  : Node_Id;
+         Vrt  : Node_Id;
+
+      begin
+         Item := First_Non_Pragma (Component_Items (CL));
+         while Present (Item) loop
+            if Nkind (Item) = N_Component_Declaration then
+               Append_List_To (Stmts,
+                 Make_Group_Pins
+                   (Etype (Defining_Identifier (Item)),
+                    Make_Selected_Component (Loc,
+                      Prefix        => New_Copy_Tree (Ref),
+                      Selector_Name =>
+                        Make_Identifier (Loc,
+                          Chars (Defining_Identifier (Item)))),
+                    Loc));
+            end if;
+
+            Next_Non_Pragma (Item);
+         end loop;
+
+         Vrt := Variant_Part (CL);
+
+         if Present (Vrt) then
+            Alts := New_List;
+            Var  := First_Non_Pragma (Variants (Vrt));
+            while Present (Var) loop
+               declare
+                  Var_Stmts : constant List_Id := New_List;
+               begin
+                  Component_List_Pins (Component_List (Var), Var_Stmts);
+
+                  if Is_Empty_List (Var_Stmts) then
+                     Append_To (Var_Stmts, Make_Null_Statement (Loc));
+                  end if;
+
+                  Append_To (Alts,
+                    Make_Case_Statement_Alternative (Loc,
+                      Discrete_Choices =>
+                        New_Copy_List_Tree (Discrete_Choices (Var)),
+                      Statements       => Var_Stmts));
+               end;
+
+               Next_Non_Pragma (Var);
+            end loop;
+
+            Append_To (Stmts,
+              Make_Case_Statement (Loc,
+                Expression   =>
+                  Make_Selected_Component (Loc,
+                    Prefix        => New_Copy_Tree (Ref),
+                    Selector_Name =>
+                      Make_Identifier (Loc, Chars (Name (Vrt)))),
+                Alternatives => Alts));
+         end if;
+      end Component_List_Pins;
+
+      --  Local variables
+
+      Decl : Node_Id;
+
+   --  Start of processing for Make_Group_Pins
+
+   begin
+      if No (U) then
+         null;
+
+      --  Generate:
+      --    if Ref._p /= null then
+      --       Pin_Group (Ref._p.all'Address);
+      --    end if;
+
+      elsif Is_Optional_Wrapper (U) then
+         Append_To (Result,
+           Make_If_Statement (Loc,
+             Condition       =>
+               Make_Op_Ne (Loc,
+                 Left_Opnd  =>
+                   Make_Selected_Component (Loc,
+                     Prefix        => New_Copy_Tree (Ref),
+                     Selector_Name =>
+                       Make_Identifier (Loc, Wrapper_Component_Name)),
+                 Right_Opnd => Make_Null (Loc)),
+             Then_Statements => New_List (
+               Make_Procedure_Call_Statement (Loc,
+                 Name                   =>
+                   New_Occurrence_Of (RTE (RE_Pin_Group), Loc),
+                 Parameter_Associations => New_List (
+                   Make_Block_Address
+                     (Make_Selected_Component (Loc,
+                        Prefix        => New_Copy_Tree (Ref),
+                        Selector_Name =>
+                          Make_Identifier
+                            (Loc, Wrapper_Component_Name))))))));
+
+      elsif not Has_Optional_Component (Base_Type (U)) then
+         null;
+
+      elsif Is_Record_Type (U) then
+         Decl := Parent (Base_Type (U));
+
+         while Nkind (Decl) = N_Full_Type_Declaration
+           and then Nkind (Type_Definition (Decl)) =
+                      N_Derived_Type_Definition
+           and then No (Record_Extension_Part (Type_Definition (Decl)))
+         loop
+            Decl :=
+              Parent (Base_Type (Etype (Defining_Identifier (Decl))));
+         end loop;
+
+         if Nkind (Decl) = N_Full_Type_Declaration
+           and then Nkind (Type_Definition (Decl)) = N_Record_Definition
+           and then Present (Component_List (Type_Definition (Decl)))
+         then
+            Component_List_Pins
+              (Component_List (Type_Definition (Decl)), Result);
+         end if;
+
+      --  Generate:
+      --    for J1 in Ref'Range (1) loop ...
+      --       <group pins of Ref (J1, ...)>
+      --    end loop;
+
+      elsif Is_Array_Type (U) then
+         declare
+            Dims  : constant Pos := Number_Dimensions (U);
+            Idx   : array (1 .. Dims) of Name_Id;
+            Elm   : constant Node_Id :=
+              Make_Indexed_Component (Loc,
+                Prefix      => New_Copy_Tree (Ref),
+                Expressions => New_List);
+            Stmts : List_Id;
+
+         begin
+            for Dim in 1 .. Dims loop
+               Idx (Dim) := New_Internal_Name ('J');
+               Append_To (Expressions (Elm),
+                 Make_Identifier (Loc, Idx (Dim)));
+            end loop;
+
+            Stmts := Make_Group_Pins (Component_Type (U), Elm, Loc);
+
+            for Dim in reverse 1 .. Dims loop
+               Stmts := New_List (
+                 Make_Loop_Statement (Loc,
+                   Iteration_Scheme =>
+                     Make_Iteration_Scheme (Loc,
+                       Loop_Parameter_Specification =>
+                         Make_Loop_Parameter_Specification (Loc,
+                           Defining_Identifier         =>
+                             Make_Defining_Identifier (Loc, Idx (Dim)),
+                           Discrete_Subtype_Definition =>
+                             Make_Attribute_Reference (Loc,
+                               Prefix         => New_Copy_Tree (Ref),
+                               Attribute_Name => Name_Range,
+                               Expressions    => New_List (
+                                 Make_Integer_Literal (Loc, Dim))))),
+                   Statements       => Stmts,
+                   End_Label        => Empty));
+            end loop;
+
+            Append_List_To (Result, Stmts);
+         end;
+      end if;
+
+      return Result;
+   end Make_Group_Pins;
 
    -------------------------
    -- Make_Null_Inclusion --
@@ -5265,10 +6208,8 @@ package body Optional_Objects is
       --  True if the interference check is generated in the bodies: the
       --  release check of Finalize, and the pins of Adjust and of the
       --  equality function when the designated type reaches user code.
-      --  This follows the state of the check where the wrapper has been
-      --  declared, which has decided whether it has a release procedure
-      --  (see Build_Wrapper), not the state where the bodies are built
-      --  (the freeze point of the type).
+      --  This is always the case (every wrapper has a release procedure,
+      --  whatever the state of the check, see Build_Wrapper).
 
       function Comp_Ref (Nam : Name_Id := Name_V) return Node_Id;
       --  Build a reference to Nam._p, Nam being the name of a formal of the
@@ -5276,11 +6217,11 @@ package body Optional_Objects is
       --  equality function).
 
       procedure Gen_Child_Pins
-        (C_Typ  : Entity_Id;
-         Ref    : Node_Id;
-         Decls  : List_Id;
-         Pins   : List_Id;
-         Unpins : List_Id);
+        (C_Typ    : Entity_Id;
+         Full_Ref : Node_Id;
+         Decls    : List_Id;
+         Pins     : List_Id;
+         Unpins   : List_Id);
       --  Ref is a name of type C_Typ that denotes a part of the value being
       --  copied by Adjust. Append to Pins the statements that pin each block
       --  owned directly by Ref (designated by an optional subcomponent of Ref
@@ -5329,12 +6270,16 @@ package body Optional_Objects is
       --------------------
 
       procedure Gen_Child_Pins
-        (C_Typ  : Entity_Id;
-         Ref    : Node_Id;
-         Decls  : List_Id;
-         Pins   : List_Id;
-         Unpins : List_Id)
+        (C_Typ    : Entity_Id;
+         Full_Ref : Node_Id;
+         Decls    : List_Id;
+         Pins     : List_Id;
+         Unpins   : List_Id)
       is
+         function Ref return Node_Id;
+         --  Full_Ref, converted to the full view of C_Typ if it is a private
+         --  type (whose components are selected)
+
          procedure Gen_Component_List (CL : Node_Id; Pins : List_Id);
          --  Process the components of record component list CL, appending
          --  their pin statements to Pins
@@ -5354,16 +6299,16 @@ package body Optional_Objects is
             while Present (Item) loop
                if Nkind (Item) = N_Component_Declaration then
                   Gen_Child_Pins
-                    (C_Typ  => Etype (Defining_Identifier (Item)),
-                     Ref    =>
+                    (C_Typ    => Etype (Defining_Identifier (Item)),
+                     Full_Ref =>
                        Make_Selected_Component (Loc,
                          Prefix        => New_Copy_Tree (Ref),
                          Selector_Name =>
                            Make_Identifier (Loc,
                              Chars (Defining_Identifier (Item)))),
-                     Decls  => Decls,
-                     Pins   => Pins,
-                     Unpins => Unpins);
+                     Decls    => Decls,
+                     Pins     => Pins,
+                     Unpins   => Unpins);
                end if;
 
                Next_Non_Pragma (Item);
@@ -5411,6 +6356,21 @@ package body Optional_Objects is
             end if;
          end Gen_Component_List;
 
+         ---------
+         -- Ref --
+         ---------
+
+         function Ref return Node_Id is
+            U : constant Entity_Id := Underlying_Type (C_Typ);
+         begin
+            if Present (U) and then U /= C_Typ and then Is_Private_Type (C_Typ)
+            then
+               return Unchecked_Convert_To (U, New_Copy_Tree (Full_Ref));
+            else
+               return Full_Ref;
+            end if;
+         end Ref;
+
          --  Local variables
 
          U    : constant Entity_Id := Underlying_Type (C_Typ);
@@ -5433,9 +6393,6 @@ package body Optional_Objects is
 
          --  The slot is set after the pin, so that the cleanup removes only
          --  the pins that have been taken (Pin may raise Storage_Error).
-
-         --  (Not for a wrapper declared with the check suppressed, whose
-         --  blocks are never detached: see Build_Wrapper.)
 
          elsif Is_Optional_Wrapper (U) then
             if No (Optional_Wrapper_Release (Optional_Access_Type (U))) then
@@ -5699,185 +6656,8 @@ package body Optional_Objects is
       function Gen_Group_Pins (C_Typ : Entity_Id; Ref : Node_Id)
         return List_Id
       is
-         U      : constant Entity_Id := Underlying_Type (C_Typ);
-         Result : constant List_Id   := New_List;
-
-         procedure Component_List_Pins (CL : Node_Id; Stmts : List_Id);
-         --  Append to Stmts the group pins of the components of record
-         --  component list CL
-
-         -------------------------
-         -- Component_List_Pins --
-         -------------------------
-
-         procedure Component_List_Pins (CL : Node_Id; Stmts : List_Id) is
-            Alts : List_Id;
-            Item : Node_Id;
-            Var  : Node_Id;
-            Vrt  : Node_Id;
-
-         begin
-            Item := First_Non_Pragma (Component_Items (CL));
-            while Present (Item) loop
-               if Nkind (Item) = N_Component_Declaration then
-                  Append_List_To (Stmts,
-                    Gen_Group_Pins
-                      (Etype (Defining_Identifier (Item)),
-                       Make_Selected_Component (Loc,
-                         Prefix        => New_Copy_Tree (Ref),
-                         Selector_Name =>
-                           Make_Identifier (Loc,
-                             Chars (Defining_Identifier (Item))))));
-               end if;
-
-               Next_Non_Pragma (Item);
-            end loop;
-
-            Vrt := Variant_Part (CL);
-
-            if Present (Vrt) then
-               Alts := New_List;
-               Var  := First_Non_Pragma (Variants (Vrt));
-               while Present (Var) loop
-                  declare
-                     Var_Stmts : constant List_Id := New_List;
-                  begin
-                     Component_List_Pins (Component_List (Var), Var_Stmts);
-
-                     if Is_Empty_List (Var_Stmts) then
-                        Append_To (Var_Stmts, Make_Null_Statement (Loc));
-                     end if;
-
-                     Append_To (Alts,
-                       Make_Case_Statement_Alternative (Loc,
-                         Discrete_Choices =>
-                           New_Copy_List_Tree (Discrete_Choices (Var)),
-                         Statements       => Var_Stmts));
-                  end;
-
-                  Next_Non_Pragma (Var);
-               end loop;
-
-               Append_To (Stmts,
-                 Make_Case_Statement (Loc,
-                   Expression   =>
-                     Make_Selected_Component (Loc,
-                       Prefix        => New_Copy_Tree (Ref),
-                       Selector_Name =>
-                         Make_Identifier (Loc, Chars (Name (Vrt)))),
-                   Alternatives => Alts));
-            end if;
-         end Component_List_Pins;
-
-         --  Local variables
-
-         Decl : Node_Id;
-
-      --  Start of processing for Gen_Group_Pins
-
       begin
-         if No (U) then
-            null;
-
-         --  Generate:
-         --    if Ref._p /= null then
-         --       Pin_Group (Ref._p.all'Address);
-         --    end if;
-
-         elsif Is_Optional_Wrapper (U) then
-            Append_To (Result,
-              Make_If_Statement (Loc,
-                Condition       =>
-                  Make_Op_Ne (Loc,
-                    Left_Opnd  =>
-                      Make_Selected_Component (Loc,
-                        Prefix        => New_Copy_Tree (Ref),
-                        Selector_Name =>
-                          Make_Identifier (Loc, Wrapper_Component_Name)),
-                    Right_Opnd => Make_Null (Loc)),
-                Then_Statements => New_List (
-                  Make_Procedure_Call_Statement (Loc,
-                    Name                   =>
-                      New_Occurrence_Of (RTE (RE_Pin_Group), Loc),
-                    Parameter_Associations => New_List (
-                      Make_Block_Address
-                        (Make_Selected_Component (Loc,
-                           Prefix        => New_Copy_Tree (Ref),
-                           Selector_Name =>
-                             Make_Identifier
-                               (Loc, Wrapper_Component_Name))))))));
-
-         elsif not Has_Optional_Component (Base_Type (U)) then
-            null;
-
-         elsif Is_Record_Type (U) then
-            Decl := Parent (Base_Type (U));
-
-            while Nkind (Decl) = N_Full_Type_Declaration
-              and then Nkind (Type_Definition (Decl)) =
-                         N_Derived_Type_Definition
-              and then No (Record_Extension_Part (Type_Definition (Decl)))
-            loop
-               Decl :=
-                 Parent (Base_Type (Etype (Defining_Identifier (Decl))));
-            end loop;
-
-            if Nkind (Decl) = N_Full_Type_Declaration
-              and then Nkind (Type_Definition (Decl)) = N_Record_Definition
-              and then Present (Component_List (Type_Definition (Decl)))
-            then
-               Component_List_Pins
-                 (Component_List (Type_Definition (Decl)), Result);
-            end if;
-
-         --  Generate:
-         --    for J1 in Ref'Range (1) loop ...
-         --       <group pins of Ref (J1, ...)>
-         --    end loop;
-
-         elsif Is_Array_Type (U) then
-            declare
-               Dims  : constant Pos := Number_Dimensions (U);
-               Idx   : array (1 .. Dims) of Name_Id;
-               Elm   : constant Node_Id :=
-                 Make_Indexed_Component (Loc,
-                   Prefix      => New_Copy_Tree (Ref),
-                   Expressions => New_List);
-               Stmts : List_Id;
-
-            begin
-               for Dim in 1 .. Dims loop
-                  Idx (Dim) := New_Internal_Name ('J');
-                  Append_To (Expressions (Elm),
-                    Make_Identifier (Loc, Idx (Dim)));
-               end loop;
-
-               Stmts := Gen_Group_Pins (Component_Type (U), Elm);
-
-               for Dim in reverse 1 .. Dims loop
-                  Stmts := New_List (
-                    Make_Loop_Statement (Loc,
-                      Iteration_Scheme =>
-                        Make_Iteration_Scheme (Loc,
-                          Loop_Parameter_Specification =>
-                            Make_Loop_Parameter_Specification (Loc,
-                              Defining_Identifier         =>
-                                Make_Defining_Identifier (Loc, Idx (Dim)),
-                              Discrete_Subtype_Definition =>
-                                Make_Attribute_Reference (Loc,
-                                  Prefix         => New_Copy_Tree (Ref),
-                                  Attribute_Name => Name_Range,
-                                  Expressions    => New_List (
-                                    Make_Integer_Literal (Loc, Dim))))),
-                      Statements       => Stmts,
-                      End_Label        => Empty));
-               end loop;
-
-               Append_List_To (Result, Stmts);
-            end;
-         end if;
-
-         return Result;
+         return Make_Group_Pins (C_Typ, Ref, Loc);
       end Gen_Group_Pins;
 
       ---------------
@@ -6032,13 +6812,13 @@ package body Optional_Objects is
 
          begin
             Gen_Child_Pins
-              (C_Typ  => Typ,
-               Ref    =>
+              (C_Typ    => Typ,
+               Full_Ref =>
                  Make_Explicit_Dereference (Loc,
                    Prefix => New_Occurrence_Of (Src, Loc)),
-               Decls  => Pin_Decls,
-               Pins   => Pins,
-               Unpins => Unpins);
+               Decls    => Pin_Decls,
+               Pins     => Pins,
+               Unpins   => Unpins);
 
             --  Generate:
             --    Mark : constant Natural := Group_Mark;   --  first
@@ -6802,6 +7582,7 @@ package body Optional_Objects is
       --  Generate:
       --    (do
       --        Tmp : constant TNIR := P;
+      --        [constraint_error when Tmp = null "access check failed"]
       --        if Tmp /= Slot then
       --           <unpin Slot>;
       --           Pin (Tmp.all'Address);
@@ -6815,6 +7596,7 @@ package body Optional_Objects is
       --  is null at this point. Generate:
       --    (do
       --        Tmp : constant TNIR := P;
+      --        [constraint_error when Tmp = null "access check failed"]
       --        Pin (Tmp.all'Address);
       --        Slot := Tmp;
       --     in Tmp)
@@ -6827,21 +7609,6 @@ package body Optional_Objects is
         Make_Assignment_Statement (Loc,
           Name       => New_Occurrence_Of (Slot, Loc),
           Expression => New_Occurrence_Of (Tmp, Loc)));
-
-      --  The access check of the dereference is made again here: the check
-      --  made before (in the actions of the region) may have been followed
-      --  by a call that released the value. Generate:
-      --    [constraint_error when Tmp = null "access check failed"]
-
-      if not Access_Checks_Suppressed (Ptr) then
-         Prepend_To (Pin,
-           Make_Raise_Constraint_Error (Loc,
-             Condition =>
-               Make_Op_Eq (Loc,
-                 Left_Opnd  => New_Occurrence_Of (Tmp, Loc),
-                 Right_Opnd => Make_Null (Loc)),
-             Reason    => CE_Access_Check_Failed));
-      end if;
 
       --  Generate, for a shared slot:
       --    if Tmp /= Slot then
@@ -6882,6 +7649,23 @@ package body Optional_Objects is
              Then_Statements => Pin));
       end if;
 
+      --  The access check of the dereference is made again here, whatever
+      --  the slot holds: the check made before (in the actions of the
+      --  region) may have been followed by a call that released the value,
+      --  and a shared or loop slot may be null too (if the first dereference
+      --  of the name was not evaluated, or after an unpin), in which case
+      --  Tmp = Slot must not skip the check.
+
+      if not Access_Checks_Suppressed (Ptr) then
+         Prepend_To (Pin,
+           Make_Raise_Constraint_Error (Loc,
+             Condition =>
+               Make_Op_Eq (Loc,
+                 Left_Opnd  => New_Occurrence_Of (Tmp, Loc),
+                 Right_Opnd => Make_Null (Loc)),
+             Reason    => CE_Access_Check_Failed));
+      end if;
+
       Prepend_To (Pin,
         Make_Object_Declaration (Loc,
           Defining_Identifier => Tmp,
@@ -6895,7 +7679,85 @@ package body Optional_Objects is
           Expression => New_Occurrence_Of (Tmp, Loc)));
 
       Analyze_And_Resolve (P, Ptr, Suppress => All_Checks);
+      Set_Deref_State (D, Pinned, Slot);
    end Pin_Dereference;
+
+   ------------------------
+   -- Pin_Adjusted_Parts --
+   ------------------------
+
+   function Pin_Adjusted_Parts
+     (Typ   : Entity_Id;
+      Stmts : List_Id) return List_Id
+   is
+      Loc  : constant Source_Ptr := Sloc (Typ);
+      U    : constant Entity_Id  := Underlying_Type (Typ);
+      Mark : Entity_Id;
+      Pins : List_Id;
+
+   begin
+      if No (U)
+        or else Is_Optional_Wrapper (Base_Type (U))
+        or else not Has_Optional_Component (Base_Type (U))
+        or else not Type_May_Run_User_Code (U, Copy_Op)
+        or else not RTE_Available (RE_Pin_Group)
+      then
+         return Stmts;
+      end if;
+
+      Pins := Make_Group_Pins (U, Make_Identifier (Loc, Name_V), Loc);
+
+      if Is_Empty_List (Pins) then
+         return Stmts;
+      end if;
+
+      --  Generate:
+      --    declare
+      --       Mark : constant Natural := Group_Mark;
+      --    begin
+      --       begin
+      --          <pin the blocks owned directly by V>
+      --          <Stmts>
+      --       at end
+      --          Unpin_Group (Mark);
+      --       end;
+      --    end;
+
+      Mark := Make_Temporary (Loc, 'M');
+      Append_List_To (Pins, Stmts);
+
+      declare
+         Inner : constant Node_Id :=
+           Make_Block_Statement (Loc,
+             Declarations               => New_List,
+             Handled_Statement_Sequence =>
+               Make_Handled_Sequence_Of_Statements (Loc,
+                 Statements => Pins));
+      begin
+         Set_Cleanup_Actions (Inner, New_List (
+           Make_Procedure_Call_Statement (Loc,
+             Name                   =>
+               New_Occurrence_Of (RTE (RE_Unpin_Group), Loc),
+             Parameter_Associations => New_List (
+               New_Occurrence_Of (Mark, Loc)))));
+
+         return New_List (
+           Make_Block_Statement (Loc,
+             Declarations               => New_List (
+               Make_Object_Declaration (Loc,
+                 Defining_Identifier => Mark,
+                 Constant_Present    => True,
+                 Object_Definition   =>
+                   New_Occurrence_Of (Standard_Natural, Loc),
+                 Expression          =>
+                   Make_Function_Call (Loc,
+                     Name =>
+                       New_Occurrence_Of (RTE (RE_Group_Mark), Loc)))),
+             Handled_Statement_Sequence =>
+               Make_Handled_Sequence_Of_Statements (Loc,
+                 Statements => New_List (Inner))));
+      end;
+   end Pin_Adjusted_Parts;
 
    -----------------------
    -- Pin_Iterator_Name --
@@ -7173,6 +8035,19 @@ package body Optional_Objects is
       --  the call is a dereference of its own, which may rely on the facts
       --  established before the call (indexes).
 
+      function Insert_Slot_Declaration
+        (Slot_Dcl : Node_Id;
+         L        : List_Id) return Entity_Id;
+      --  Insert Slot_Dcl, the declaration of an object of the access type of
+      --  an optional wrapper that holds the pin of a declaration, in L, the
+      --  declarative list of the scope whose cleanup removes the pin if the
+      --  scope is left by an exception (see Pin_All), and analyze it. The
+      --  object is declared first in L, so that it is elaborated whenever
+      --  the cleanup runs, unless the access type is declared or frozen in
+      --  L: it is then declared after that point, and a Boolean variable,
+      --  declared first in L, is set after its elaboration; that variable
+      --  is returned (otherwise Empty), and the cleanup tests it.
+
       procedure Hoist_Pin (D : Node_Id; Slot : Entity_Id);
       --  Evaluate the pointer of dereference D (reached more than once, see
       --  Reached_Twice) and pin the block it designates in the actions
@@ -7182,6 +8057,34 @@ package body Optional_Objects is
       --  Declare the slots of the dereferences of L, rewrite them so that
       --  they pin their blocks, and arrange for the pins to be removed at the
       --  end of the region.
+
+      Call_Unpins : Elist_Id := No_Elist;
+      --  Pairs (function call, slot) of the pins to remove after the call
+      --  (see Unpin_After_Call)
+
+      procedure Unpin_After_Call (D : Node_Id; Slot : Entity_Id);
+      --  D is a pinned dereference whose pin is held in Slot, which no other
+      --  dereference shares. If D is in an actual of a function call (the
+      --  innermost one) whose result is of an elementary type other than an
+      --  access type, record that the pin is to be removed when the call
+      --  returns (FP1: Set_Len (L, Len (L.Next)) then replaces L in Set_Len
+      --  without interference). The value of the call is a copy, which holds
+      --  no reference into the block; the reference passed to the function
+      --  dies when it returns; D is in no other part of the region (it is
+      --  not reached twice, not in a loop of the region, not a fact that
+      --  other dereferences rely upon), and no other dereference shares
+      --  its slot. So no reference derived from D can be used after the
+      --  call: the rest of the region may release the block. (Results of
+      --  composite types are not included: a result built in place or
+      --  returned by reference, or with access parts, may designate a part
+      --  of an actual.)
+
+      function Flows_Into_Object (L : Elist_Id) return Boolean;
+      --  N is a renaming or the declaration of an object of an access type:
+      --  True if the reference of one of the dereferences of L may be held
+      --  by the object (it is not only an actual of a function call whose
+      --  result is a new object, see Result_May_Refer, or the value of an
+      --  allocator)
 
       procedure Note_Call (C : Node_Id);
       --  Record C, a call that may execute user code
@@ -7425,6 +8328,112 @@ package body Optional_Objects is
          return False;
       end In_Loop;
 
+      -----------------------------
+      -- Insert_Slot_Declaration --
+      -----------------------------
+
+      function Insert_Slot_Declaration
+        (Slot_Dcl : Node_Id;
+         L        : List_Id) return Entity_Id
+      is
+         Loc   : constant Source_Ptr := Sloc (Slot_Dcl);
+         Ptr   : constant Entity_Id  :=
+           Entity (Object_Definition (Slot_Dcl));
+         Guard : Entity_Id;
+         Last  : Node_Id := Empty;
+
+         procedure Note_Member (X : Node_Id);
+         --  If X is in a member of L, record that member in Last if it comes
+         --  after the member recorded there
+
+         -----------------
+         -- Note_Member --
+         -----------------
+
+         procedure Note_Member (X : Node_Id) is
+            M   : Node_Id := X;
+            Cur : Node_Id;
+         begin
+            while Present (M)
+              and then not (Is_List_Member (M)
+                             and then List_Containing (M) = L)
+            loop
+               M := Parent (M);
+            end loop;
+
+            if No (M) then
+               return;
+
+            elsif No (Last) then
+               Last := M;
+
+            --  Keep the later of Last and M
+
+            else
+               Cur := Next (Last);
+               while Present (Cur) loop
+                  if Cur = M then
+                     Last := M;
+                     exit;
+                  end if;
+
+                  Next (Cur);
+               end loop;
+            end if;
+         end Note_Member;
+
+      --  Start of processing for Insert_Slot_Declaration
+
+      begin
+         Note_Member (Parent (Ptr));
+
+         if Present (Freeze_Node (Ptr)) then
+            Note_Member (Freeze_Node (Ptr));
+         end if;
+
+         if No (Last) then
+            Prepend_To (L, Slot_Dcl);
+            Analyze (Slot_Dcl, Suppress => All_Checks);
+            return Empty;
+         end if;
+
+         --  Generate:
+         --    Guard : Boolean := False;          --  first in L
+         --    ...
+         --    <Last>
+         --    Slot : TNIR := null;
+         --    Guard := True;
+
+         Guard := Make_Temporary (Loc, 'G');
+
+         declare
+            Guard_Dcl : constant Node_Id :=
+              Make_Object_Declaration (Loc,
+                Defining_Identifier => Guard,
+                Object_Definition   =>
+                  New_Occurrence_Of (Standard_Boolean, Loc),
+                Expression          =>
+                  New_Occurrence_Of (Standard_False, Loc));
+            Set_Guard : constant Node_Id :=
+              Make_Assignment_Statement (Loc,
+                Name       => New_Occurrence_Of (Guard, Loc),
+                Expression => New_Occurrence_Of (Standard_True, Loc));
+         begin
+            Prepend_To (L, Guard_Dcl);
+            Analyze (Guard_Dcl, Suppress => All_Checks);
+            Set_Address_Taken (Guard);
+            Set_Current_Value (Guard, Empty);
+
+            Insert_After (Last, Slot_Dcl);
+            Analyze (Slot_Dcl, Suppress => All_Checks);
+
+            Insert_After (Slot_Dcl, Set_Guard);
+            Analyze (Set_Guard, Suppress => All_Checks);
+         end;
+
+         return Guard;
+      end Insert_Slot_Declaration;
+
       ---------------
       -- Hoist_Pin --
       ---------------
@@ -7460,6 +8469,16 @@ package body Optional_Objects is
                  Name =>
                    New_Occurrence_Of (RTE (RE_Raise_In_Use), Loc)))));
 
+         Stmts := New_List (
+           Make_If_Statement (Loc,
+             Condition       =>
+               Make_Op_Ne (Loc,
+                 Left_Opnd  => New_Occurrence_Of (Tmp, Loc),
+                 Right_Opnd => New_Occurrence_Of (Slot, Loc)),
+             Then_Statements => Stmts));
+
+         --  The access check is unconditional (see Pin_Dereference)
+
          if not Access_Checks_Suppressed (Ptr) then
             Prepend_To (Stmts,
               Make_Raise_Constraint_Error (Loc,
@@ -7469,14 +8488,6 @@ package body Optional_Objects is
                     Right_Opnd => Make_Null (Loc)),
                 Reason    => CE_Access_Check_Failed));
          end if;
-
-         Stmts := New_List (
-           Make_If_Statement (Loc,
-             Condition       =>
-               Make_Op_Ne (Loc,
-                 Left_Opnd  => New_Occurrence_Of (Tmp, Loc),
-                 Right_Opnd => New_Occurrence_Of (Slot, Loc)),
-             Then_Statements => Stmts));
 
          Prepend_To (Stmts,
            Make_Object_Declaration (Loc,
@@ -7492,7 +8503,89 @@ package body Optional_Objects is
          Scope_Suppress := Svg;
 
          Analyze (P, Suppress => All_Checks);
+         Set_Deref_State (D, Pinned, Slot);
       end Hoist_Pin;
+
+      ----------------------
+      -- Unpin_After_Call --
+      ----------------------
+
+      procedure Unpin_After_Call (D : Node_Id; Slot : Entity_Id) is
+         Child : Node_Id := D;
+         Par   : Node_Id;
+
+      begin
+         loop
+            Par := Parent (Child);
+
+            if No (Par) or else Par = N or else Nkind (Par) not in N_Subexpr
+              | N_Parameter_Association
+            then
+               return;
+
+            elsif Nkind (Par) = N_Function_Call and then Child /= Name (Par)
+            then
+               exit;
+            end if;
+
+            Child := Par;
+         end loop;
+
+         if not Is_Entity_Name (Name (Par))
+           or else No (Etype (Par))
+           or else not Is_Elementary_Type (Etype (Par))
+           or else Is_Access_Type (Etype (Par))
+         then
+            return;
+         end if;
+
+         --  Record the pair (call, slot)
+
+         Append_New_Elmt (Par, Call_Unpins);
+         Append_Elmt (Slot, Call_Unpins);
+      end Unpin_After_Call;
+
+      -----------------------
+      -- Flows_Into_Object --
+      -----------------------
+
+      function Flows_Into_Object (L : Elist_Id) return Boolean is
+         Elmt  : Elmt_Id;
+         Child : Node_Id;
+         Par   : Node_Id;
+         Flows : Boolean;
+
+      begin
+         Elmt := First_Elmt (L);
+         while Present (Elmt) loop
+            Child := Node (Elmt);
+            Flows := True;
+
+            while Present (Child) and then Child /= N loop
+               Par := Parent (Child);
+               exit when No (Par);
+
+               if Nkind (Child) = N_Allocator
+                 or else (Nkind (Par) = N_Function_Call
+                           and then Child /= Name (Par)
+                           and then not Result_May_Refer (Par))
+               then
+                  Flows := False;
+                  exit;
+               end if;
+
+               Child := Par;
+            end loop;
+
+            if Flows then
+               return True;
+            end if;
+
+            Next_Elmt (Elmt);
+         end loop;
+
+         return False;
+      end Flows_Into_Object;
 
       -------------
       -- Pin_All --
@@ -7618,18 +8711,22 @@ package body Optional_Objects is
                 Expression          => Make_Null (Loc));
 
             if With_Exc then
-               Insert_Before (First (List_Containing (N)), Slot_Dcl);
                Append_New_Elmt (Slot, Declaration_Slots);
                Append_New_Elmt (Empty, Declaration_Scopes);
+               Append_New_Elmt
+                 (Insert_Slot_Declaration (Slot_Dcl, List_Containing (N)),
+                  Declaration_Guards);
 
             elsif Outer then
                if No (Declarations (Encl)) then
                   Set_Declarations (Encl, New_List);
                end if;
 
-               Prepend_To (Declarations (Encl), Slot_Dcl);
                Append_New_Elmt (Slot, Declaration_Slots);
                Append_New_Elmt (Encl_Id, Declaration_Scopes);
+               Append_New_Elmt
+                 (Insert_Slot_Declaration (Slot_Dcl, Declarations (Encl)),
+                  Declaration_Guards);
 
             elsif Is_Empty_List
                     (Scope_Stack.Table (Scop).Actions_To_Be_Wrapped (Before))
@@ -7729,6 +8826,96 @@ package body Optional_Objects is
                   end loop;
                end;
             end if;
+
+            --  The pins of the dereferences that are only in an actual of a
+            --  function call whose result is a copy are removed when the
+            --  call returns (see Unpin_After_Call)
+
+            Slot_Elmt := First_Elmt (Slots);
+            Elmt      := First_Elmt (L);
+            while Present (Elmt) loop
+               if not (Present (Reached_Twice)
+                        and then Contains (Reached_Twice, Node (Elmt)))
+                 and then not (Present (Shared)
+                                and then Contains (Shared, Node (Slot_Elmt)))
+                 and then not In_Loop (Node (Elmt))
+                 and then not In_Fact_Action (Node (Elmt))
+               then
+                  Unpin_After_Call (Node (Elmt), Node (Slot_Elmt));
+               end if;
+
+               Next_Elmt (Elmt);
+               Next_Elmt (Slot_Elmt);
+            end loop;
+
+            if Present (Call_Unpins) then
+               declare
+                  C_Elmt : Elmt_Id := First_Elmt (Call_Unpins);
+                  Call   : Node_Id;
+                  Done   : constant Elist_Id := New_Elmt_List;
+                  Loc    : Source_Ptr;
+                  Res    : Entity_Id;
+                  Stmts  : List_Id;
+                  Typ    : Entity_Id;
+                  P_Elmt : Elmt_Id;
+               begin
+                  while Present (C_Elmt) loop
+                     Call := Node (C_Elmt);
+
+                     if Contains (Done, Call) then
+                        Next_Elmt (C_Elmt);
+                        Next_Elmt (C_Elmt);
+                        goto Next_Pair;
+                     end if;
+
+                     Append_Elmt (Call, Done);
+                     Stmts := New_List;
+
+                     --  The unpins of all the pairs of the call, in order
+
+                     P_Elmt := C_Elmt;
+                     while Present (P_Elmt) loop
+                        if Node (P_Elmt) = Call then
+                           Append_List_To (Stmts,
+                             Make_Unpin_Statements
+                               (Node (Next_Elmt (P_Elmt)),
+                                Base_Type
+                                  (Etype (Node (Next_Elmt (P_Elmt))))));
+                        end if;
+
+                        Next_Elmt (P_Elmt);
+                        Next_Elmt (P_Elmt);
+                     end loop;
+
+                     Next_Elmt (C_Elmt);
+                     Next_Elmt (C_Elmt);
+
+                     --  Generate:
+                     --    (do
+                     --        Res : constant T := Call;
+                     --        <unpins>
+                     --     in Res)
+
+                     Loc := Sloc (Call);
+                     Typ := Etype (Call);
+                     Res := Make_Temporary (Loc, 'F');
+                     Prepend_To (Stmts,
+                       Make_Object_Declaration (Loc,
+                         Defining_Identifier => Res,
+                         Constant_Present    => True,
+                         Object_Definition   => New_Occurrence_Of (Typ, Loc),
+                         Expression          => Relocate_Node (Call)));
+
+                     Rewrite (Call,
+                       Make_Expression_With_Actions (Loc,
+                         Actions    => Stmts,
+                         Expression => New_Occurrence_Of (Res, Loc)));
+                     Analyze_And_Resolve (Call, Typ, Suppress => All_Checks);
+
+                     <<Next_Pair>>
+                  end loop;
+               end;
+            end if;
          end;
 
          --  For a declaration, the pins are removed after it (and, if it is
@@ -7737,12 +8924,31 @@ package body Optional_Objects is
          --  transient block, before the finalization of its transient
          --  objects. The statements are analyzed with all checks suppressed.
 
+         --  A renaming, or an object of an access type, declared by the
+         --  compiler (for example to capture the source of an assignment,
+         --  see Capture_Assignment_Source), designates the block for the
+         --  rest of its scope: the pins are then removed only by the cleanup
+         --  of that scope, when it is left normally or by an exception.
+
          declare
             Svg : constant Suppress_Record := Scope_Suppress;
          begin
             Scope_Suppress.Suppress := (others => True);
 
-            if Is_Decl then
+            if Is_Decl
+              and then (With_Exc or else Outer)
+              and then
+                (Nkind (N) = N_Object_Renaming_Declaration
+                  or else
+                    (Nkind (N) = N_Object_Declaration
+                      and then Present (Etype (Defining_Identifier (N)))
+                      and then Is_Access_Type
+                                 (Etype (Defining_Identifier (N)))))
+              and then Flows_Into_Object (L)
+            then
+               null;
+
+            elsif Is_Decl then
                Store_After_Actions_In_Scope (Unpins);
             else
                Store_Cleanup_Actions_In_Scope (Unpins);
@@ -7801,33 +9007,33 @@ package body Optional_Objects is
       function Visit (Nod : Node_Id) return Traverse_Result is
       begin
          case Nkind (Nod) is
+            --  (A dereference already pinned for the duration of a loop
+            --  that is in the region, see Pin_Iterator_Name, needs no other
+            --  pin.)
+
             when N_Explicit_Dereference =>
-               if Body_Depth = 0 and then Is_Pinnable_Dereference (Nod) then
+               if Body_Depth = 0
+                 and then Is_Pinnable_Dereference (Nod)
+                 and then Deref_States.Get (Nod).State /= Pinned
+               then
                   Append_New_Elmt (Nod, Derefs);
+
+                  --  The region now decides for the dereference
+
+                  if Deref_States.Get (Nod).State = Unregioned then
+                     Set_Deref_State (Nod, Unrecorded);
+                  end if;
                end if;
 
-            when N_Entry_Call_Statement
+            --  A call that may execute user code (see Is_User_Code_Node)
+
+            when N_Allocator
+               | N_Entry_Call_Statement
                | N_Function_Call
+               | N_Op
                | N_Procedure_Call_Statement
             =>
-               if Call_May_Run_User_Code (Nod) then
-                  Note_Call (Nod);
-               end if;
-
-            --  A user-defined operator that has not been rewritten as a call
-
-            when N_Op =>
-               if Present (Entity (Nod))
-                 and then Ekind (Entity (Nod)) /= E_Operator
-                 and then not Is_Intrinsic_Subprogram (Entity (Nod))
-               then
-                  Note_Call (Nod);
-               end if;
-
-            --  An allocator with a user-defined storage pool
-
-            when N_Allocator =>
-               if Allocator_May_Run_User_Code (Nod) then
+               if Is_User_Code_Node (Nod) then
                   Note_Call (Nod);
                end if;
 
@@ -7925,6 +9131,12 @@ package body Optional_Objects is
       --  E1: no pins in a region without a call that may execute user code
 
       if Is_Empty_Elmt_List (Derefs) or else not Has_Call then
+         Elmt := First_Elmt (Derefs);
+         while Present (Elmt) loop
+            Set_Deref_State (Node (Elmt), Elided_E1);
+            Next_Elmt (Elmt);
+         end loop;
+
          return;
       end if;
 
@@ -7942,6 +9154,7 @@ package body Optional_Objects is
          All_Uses_Elided : Boolean := True;
          D               : Node_Id;
          Next_E          : Elmt_Id;
+         Reason          : Deref_State;
 
       begin
          Elmt := First_Elmt (Derefs);
@@ -7949,13 +9162,22 @@ package body Optional_Objects is
             Next_E := Next_Elmt (Elmt);
             D      := Node (Elmt);
 
-            if (User_Calls = 1
-                 and then (Is_Read_By_Value (D, The_Call)
-                            or else In_Copy_In (D)))
-              or else In_Null_Check (D)
-              or else Is_Fresh_Root (D)
-              or else In_Sequenced_Operand (D)
-            then
+            if User_Calls = 1 and then Is_Read_By_Value (D, The_Call) then
+               Reason := Elided_E2;
+            elsif User_Calls = 1 and then In_Copy_In (D) then
+               Reason := Elided_Copy_In;
+            elsif In_Null_Check (D) then
+               Reason := Elided_Null_Check;
+            elsif Is_Fresh_Root (D) then
+               Reason := Elided_Fresh;
+            elsif In_Sequenced_Operand (D) then
+               Reason := Elided_E5;
+            else
+               Reason := Unrecorded;
+            end if;
+
+            if Reason /= Unrecorded then
+               Set_Deref_State (D, Reason);
                Remove_Elmt (Derefs, Elmt);
 
             elsif not In_Fact_Action (D) then
@@ -7966,6 +9188,12 @@ package body Optional_Objects is
          end loop;
 
          if All_Uses_Elided then
+            Elmt := First_Elmt (Derefs);
+            while Present (Elmt) loop
+               Set_Deref_State (Node (Elmt), Elided_Facts);
+               Next_Elmt (Elmt);
+            end loop;
+
             return;
          end if;
       end;
@@ -8148,6 +9376,95 @@ package body Optional_Objects is
       Establish_Pin_Region (P);
    end Rewrite_Optional_Prefix;
 
+   ----------------------
+   -- Result_May_Refer --
+   ----------------------
+
+   function Result_May_Refer (Call : Node_Id) return Boolean is
+      Visited : Elist_Id := No_Elist;
+
+      function Has_Reference (T : Entity_Id) return Boolean;
+      --  True if a value of type T may hold an access value
+
+      -------------------
+      -- Has_Reference --
+      -------------------
+
+      function Has_Reference (T : Entity_Id) return Boolean is
+         Comp : Entity_Id;
+         U    : Entity_Id;
+
+      begin
+         if No (T) then
+            return True;
+         end if;
+
+         U := Underlying_Type (T);
+
+         if No (U) then
+            return True;
+         elsif Is_Access_Type (U) then
+            return not Is_Optional_Wrapper_Access (Base_Type (U));
+         elsif Is_Elementary_Type (U) then
+            return False;
+         elsif Is_Optional_Wrapper (Base_Type (U)) then
+            return False;
+         elsif Is_Class_Wide_Type (U) or else Is_Concurrent_Type (U) then
+            return True;
+         elsif Present (Visited) and then Contains (Visited, Base_Type (U))
+         then
+            return False;
+         end if;
+
+         Append_New_Elmt (Base_Type (U), Visited);
+
+         if Is_Array_Type (U) then
+            return Has_Reference (Component_Type (U));
+
+         elsif Is_Record_Type (U) then
+            Comp := First_Component_Or_Discriminant (Base_Type (U));
+            while Present (Comp) loop
+               if Has_Reference (Etype (Comp)) then
+                  return True;
+               end if;
+
+               Next_Component_Or_Discriminant (Comp);
+            end loop;
+
+            return False;
+         end if;
+
+         return True;
+      end Has_Reference;
+
+      --  Local variables
+
+      Form : Entity_Id;
+      Subp : Entity_Id;
+
+   --  Start of processing for Result_May_Refer
+
+   begin
+      if not Is_Entity_Name (Name (Call))
+        or else No (Entity (Name (Call)))
+        or else not Is_Overloadable (Entity (Name (Call)))
+      then
+         return True;
+      end if;
+
+      Subp := Entity (Name (Call));
+      Form := First_Formal (Subp);
+      while Present (Form) loop
+         if Is_Aliased (Form) then
+            return True;
+         end if;
+
+         Next_Formal (Form);
+      end loop;
+
+      return Has_Reference (Etype (Call));
+   end Result_May_Refer;
+
    -------------
    -- Root_Of --
    -------------
@@ -8283,6 +9600,84 @@ package body Optional_Objects is
       end case;
    end Same_Name;
 
+   ---------------------
+   -- Set_Deref_State --
+   ---------------------
+
+   procedure Set_Deref_State
+     (D     : Node_Id;
+      State : Deref_State;
+      Slot  : Entity_Id := Empty)
+   is
+      Old : constant Deref_State := Deref_States.Get (D).State;
+   begin
+      if Old = Unregioned then
+         Unregioned_Count := Unregioned_Count - 1;
+      end if;
+
+      if State = Unregioned then
+         Unregioned_Count := Unregioned_Count + 1;
+      end if;
+
+      Deref_States.Set (D, (State, Slot));
+   end Set_Deref_State;
+
+   ---------------------------------
+   -- Rewrite_Optional_Membership --
+   ---------------------------------
+
+   function Rewrite_Optional_Membership (N : Node_Id) return Boolean is
+      L   : constant Node_Id    := Left_Opnd (N);
+      R   : constant Node_Id    := Right_Opnd (N);
+      Loc : constant Source_Ptr := Sloc (N);
+      Des : Entity_Id;
+      Sub : Entity_Id;
+      W   : Entity_Id;
+
+   begin
+      if Is_Overloaded (L)
+        or else No (Etype (L))
+        or else not Is_Optional_Wrapper (Base_Type (Etype (L)))
+      then
+         return False;
+      end if;
+
+      W   := Base_Type (Etype (L));
+      Des := Optional_Designated_Type (W);
+      Sub := Entity (R);
+
+      if Base_Type (Sub) /= Base_Type (Des) then
+         return False;
+
+      elsif Has_Predicates (Sub)
+        or else (Sub /= Des
+                  and then Sub /= Base_Type (Des)
+                  and then Is_Constrained (Sub)
+                  and then not Is_Constrained (Des))
+      then
+         Error_Msg_NE
+           ("membership test of an optional object in subtype& is not yet "
+            & "supported", N, Sub);
+         Set_Etype (N, Standard_Boolean);
+         return True;
+      end if;
+
+      if Nkind (N) = N_In then
+         Rewrite (N,
+           Make_Op_Ne (Loc,
+             Left_Opnd  => Relocate_Node (L),
+             Right_Opnd => Make_Null (Loc)));
+      else
+         Rewrite (N,
+           Make_Op_Eq (Loc,
+             Left_Opnd  => Relocate_Node (L),
+             Right_Opnd => Make_Null (Loc)));
+      end if;
+
+      Analyze (N);
+      return True;
+   end Rewrite_Optional_Membership;
+
    -------------------------
    -- Source_May_Be_Owned --
    -------------------------
@@ -8316,6 +9711,37 @@ package body Optional_Objects is
 
       return No (Tgt.Obj) or else Tgt.Obj = Src.Obj;
    end Source_May_Be_Owned;
+
+   --------------------------
+   -- Transient_Scope_Open --
+   --------------------------
+
+   function Transient_Scope_Open return Boolean is
+   begin
+      for J in reverse Scope_Stack.First .. Scope_Stack.Last loop
+         declare
+            S : Scope_Stack_Entry renames Scope_Stack.Table (J);
+         begin
+            if S.Is_Transient then
+               return True;
+
+            --  As in Exp_Ch7.Establish_Transient_Scope
+
+            elsif S.Entity = Standard_Standard
+              or else Ekind (S.Entity) in E_Entry
+                                        | E_Entry_Family
+                                        | E_Function
+                                        | E_Package
+                                        | E_Procedure
+                                        | E_Subprogram_Body
+            then
+               return False;
+            end if;
+         end;
+      end loop;
+
+      return False;
+   end Transient_Scope_Open;
 
    ----------------------------
    -- Type_May_Run_User_Code --
@@ -8351,7 +9777,9 @@ package body Optional_Objects is
 
          U := Base_Type (U);
 
-         if Is_Elementary_Type (U) then
+         --  No operation of an inert type executes user code
+
+         if Is_Elementary_Type (U) or else Is_Inert_Type (U) then
             return False;
 
          elsif Present (Visited) and then Contains (Visited, U) then
@@ -8451,6 +9879,2474 @@ package body Optional_Objects is
         and then Has_Default_Optional_Part
                    (T, Get_Attribute_Id (Attribute_Name (N)));
    end Unsupported_Optional_Attribute;
+
+   -----------------
+   -- Verify_Pins --
+   -----------------
+
+   procedure Verify_Pins is
+
+      --  The verdicts of the verifier on a dereference (see the spec)
+
+      type Verdict is
+        (V_Pinned,
+         V_E1,
+         V_E2,
+         V_Copy_In,
+         V_E5,
+         V_Null_Check,
+         V_Fresh,
+         V_Facts,
+         V_No_Region_Needed,
+         V_Support,
+         V_Suppressed,
+         V_Not_A_Reference,
+         V_Rejected);
+
+      Counts : array (Verdict) of Nat;
+      --  The number of dereferences of each verdict in the current unit
+
+      Rejected : Elist_Id;
+      --  The dereferences rejected in the current unit (for -gnatd_O)
+
+      type Cache_Header is range 0 .. 1023;
+
+      function Cache_Hash (N : Node_Id) return Cache_Header is
+        (Cache_Header (N mod 1024));
+
+      package Windows is new GNAT.HTable.Simple_HTable
+        (Header_Num => Cache_Header,
+         Element    => Elist_Id,
+         No_Element => No_Elist,
+         Key        => Node_Id,
+         Hash       => Cache_Hash,
+         Equal      => "=");
+      --  The window computed for a start node (see Window). The first
+      --  Base_Counts.Get (Start) elements are the base of the window.
+
+      package Base_Counts is new GNAT.HTable.Simple_HTable
+        (Header_Num => Cache_Header,
+         Element    => Int,
+         No_Element => -1,
+         Key        => Node_Id,
+         Hash       => Cache_Hash,
+         Equal      => "=");
+      --  The number of elements of the base of the window of a start node,
+      --  or 0 if it has no window (the dereference cannot be judged), or -1
+      --  if the window has not been computed yet
+
+      package Call_Counts is new GNAT.HTable.Simple_HTable
+        (Header_Num => Cache_Header,
+         Element    => Int,
+         No_Element => -1,
+         Key        => Node_Id,
+         Hash       => Cache_Hash,
+         Equal      => "=");
+      --  The number of calls that may execute user code in a root of a
+      --  window, at most 2 (-1 if not computed yet)
+
+      package Carrier_Sets is new GNAT.HTable.Simple_HTable
+        (Header_Num => Cache_Header,
+         Element    => Elist_Id,
+         No_Element => No_Elist,
+         Key        => Node_Id,
+         Hash       => Cache_Hash,
+         Equal      => "=");
+      --  The objects that may hold a reference derived from a start node
+      --  (see Window and Declared_Carrier)
+
+      function Calls_In
+        (W      : Elist_Id;
+         From   : Pos := 1;
+         To     : Nat := Nat'Last;
+         Exempt : Elist_Id := No_Elist;
+         No_Rel : Boolean := False) return Nat;
+      --  The number of calls that may execute user code in the roots of
+      --  window W from position From to position To, at most 2. If Exempt
+      --  is not empty, it is the only object that holds a reference (see
+      --  Window), of an optional wrapper type or of a type with optional
+      --  parts, and a call to the Adjust procedure of the wrapper or to the
+      --  deep adjustment procedure of the type on it is not counted: that
+      --  call pins the blocks that the object designates (a bitwise copy)
+      --  before any user code runs (see Make_Wrapper_Bodies and Pin_
+      --  Adjusted_Parts), and copies them, so that the object then owns its
+      --  own copies (this is the bitwise copy and the adjustment that
+      --  initialize a temporary from a name, see Capture_Assignment_Source). If No_Rel
+      --  is True, a call to the release procedure of the access type of an
+      --  optional wrapper is not counted either: it runs only for a block
+      --  that has been detached while pinned (see Make_Unpin_Statements),
+      --  which requires a call that may execute user code before.
+
+      function Exempt_Adjust (Start : Node_Id) return Elist_Id;
+      --  Return the Exempt argument of Calls_In for the window of Start: its
+      --  set of objects if it is a single object of an optional wrapper type
+      --  (or No_Elist)
+
+      procedure Classify (D : Node_Id);
+      --  Give its verdict to dereference D
+
+      function Declared_Carrier (M : Node_Id) return Entity_Id;
+      --  If M declares (or, for an assignment, sets) an object that may hold
+      --  a reference derived from the expression of M (a renaming, an object
+      --  of an access type, or any object made by the compiler: a pointer, an
+      --  address, or a bound or a discriminant used later to access the
+      --  block), return that object, otherwise Empty. A source object of a
+      --  type that is not an access type holds a copy of the value.
+
+      function Contains_Block_Access (M : Node_Id) return Boolean;
+      --  True if M contains a dereference of a value of the access type of
+      --  an optional wrapper (other than for the address of a block)
+
+      function Is_Fact_Value (B : Node_Id) return Boolean;
+      --  B declares or sets an object of an elementary type (not an access
+      --  type) made by the compiler. True if its value is a bound, a length
+      --  or a discriminant (a property of a block that the checks of the
+      --  accesses to it rely upon); otherwise it is a copy of data.
+
+      function Has_Fact_Use (E : Entity_Id; L : Elist_Id) return Boolean;
+      --  E is an object of an elementary type (not an access type) made by
+      --  the compiler. True if one of the statements or declarations of L
+      --  uses E as a fact that an access to a block may rely upon: in a
+      --  check (a raise statement with a condition), in a constraint, a
+      --  range or a subtype (other than the range of a loop parameter
+      --  specification, whose values are only copied: the indexed
+      --  components in the loop are checked against the bounds of the
+      --  array where they are evaluated, as Fact tests show), or as an
+      --  index or slice range. Otherwise E holds a value only (the old value
+      --  of the target of an assignment, an operand), which no access
+      --  relies upon.
+
+      function In_Support_Body (D : Node_Id) return Boolean;
+      --  True if D is in the body of one of the subprograms of an optional
+      --  wrapper (Adjust, Finalize, equality) or in the release procedure of
+      --  its access type: these take their pins explicitly (see Make_
+      --  Wrapper_Bodies).
+
+      function Is_Boundary (N : Node_Id) return Boolean;
+      --  N is a member of a list. True if N is a statement or declaration
+      --  (or pragma) of a sequence of statements or of a declarative list,
+      --  not an action of an expression or a component of an expression.
+
+      function Judge (D : Node_Id; Max : Nat) return Boolean;
+      --  True if dereference D needs no region: at most Max calls that may
+      --  execute user code are in its window
+
+      function Pinned_Before_Calls (D : Node_Id; W : Elist_Id) return Boolean;
+      --  D is a dereference (whose prefix reads the pointer from an optional
+      --  object), whose window W has calls that may execute user code. True
+      --  if the block that D designates is pinned, in W, before any such
+      --  call (by a dereference whose pointer is read from the same name),
+      --  and the pin is not removed in the rest of W
+
+      function Pinned_Slot (D : Node_Id) return Entity_Id;
+      --  If dereference D has the shape of a pinned dereference (see Pin_
+      --  Dereference) or has been recorded as pinned before its prefix was
+      --  evaluated (see Process_Pin_Region.Hoist_Pin), return the object
+      --  that holds its pin, otherwise Empty
+
+      function Pin_Of_Fresh_Pointer (D : Node_Id) return Boolean;
+      --  D is a pinned dereference. True if the pointer pinned is read from
+      --  the optional object (the component of a wrapper) where the pin is
+      --  taken, not from an object that captured it before (which a call
+      --  may have released in between).
+
+      function Pointer_Origin (D : Node_Id) return Node_Id;
+      --  Return the node from which the window of dereference D starts: D
+      --  itself if its prefix reads the pointer from an optional object (the
+      --  component of a wrapper), the declaration of the object if its prefix
+      --  is an object of the compiler that holds the pointer, or Empty if
+      --  the origin of the pointer is unknown
+
+      function References_Any (M : Node_Id; Set : Elist_Id) return Boolean;
+      --  True if M contains a reference to one of the entities of Set
+
+
+      function References_Any_List
+        (L   : List_Id;
+         Set : Elist_Id) return Boolean;
+      --  True if a node of L contains a reference to one of the entities of
+      --  Set
+
+      function Suppressed_At (D : Node_Id) return Boolean;
+      --  True if the interference check is suppressed at D: the innermost
+      --  pragma Suppress or Unsuppress of Interference_Check or All_Checks
+      --  that applies to D (in an enclosing declarative part, before D, or
+      --  in the configuration pragmas of the unit), or else the switches
+      --  and the configuration pragmas of the compilation
+
+      function Unpins_In_Base_OK
+        (W    : Elist_Id;
+         Base : Nat;
+         Slot : Entity_Id;
+         D    : Node_Id) return Boolean;
+      --  D is a pinned dereference whose pin is held in Slot. True unless
+      --  the base of its window W (its first Base roots) removes the pin
+      --  (outside a subprogram body), other than right after a function
+      --  call whose result is of an elementary type other than an access
+      --  type and that contains D in an actual (see Process_Pin_Region.
+      --  Unpin_After_Call): its result is a copy, and the reference passed
+      --  dies when the call returns.
+
+      function Unpinned_In (W : Elist_Id; From : Nat; Slot : Entity_Id)
+        return Nat;
+      --  Return the position of the first root of window W from position
+      --  From that removes the pin recorded in Slot (see Make_Unpin_
+      --  Statements), or 0 if there is none
+
+      procedure Verify_Tree (Root : Node_Id);
+      --  Give their verdicts to the dereferences of Root, skipping the parts
+      --  that are not code (generic units, default expressions, aspect
+      --  specifications, pragmas)
+
+      function Window (Start : Node_Id) return Elist_Id;
+      --  Return the window of Start (a dereference or the declaration of an
+      --  object that holds a pointer): the roots of the trees whose code runs
+      --  while the references derived from Start (the pointer, an address,
+      --  bounds, discriminants and the facts established from them) can
+      --  still be used, or No_Elist if no such bound is known. Going up from
+      --  Start:
+
+      --    * A condition of an if, elsif, exit or while statement, the
+      --      selector of a case statement, or the range of a loop parameter
+      --      specification: their values are elementary copies (RM 5.3(5),
+      --      5.4(11), 5.5(9), 5.7(4)); the window is the expression and its
+      --      condition actions.
+
+      --    * Otherwise the innermost statement or declaration B (see Is_
+      --      Boundary) that contains Start. If B declares or sets an object
+      --      that may hold a reference (see Declared_Carrier), the window
+      --      extends to the last statement or declaration that follows B
+      --      (in its list, then in the statements of its block or body, ...)
+      --      and refers to that object or to another such object declared
+      --      from it, each included whole.
+
+      --  The base of the window (B, or the expression and its actions) is
+      --  evaluated before the rest of the window (the extension).
+
+      --------------
+      -- Calls_In --
+      --------------
+
+      function Calls_In
+        (W      : Elist_Id;
+         From   : Pos := 1;
+         To     : Nat := Nat'Last;
+         Exempt : Elist_Id := No_Elist;
+         No_Rel : Boolean := False) return Nat
+      is
+         Count : Nat;
+         Root  : Node_Id;
+
+         procedure Scan_List (L : List_Id);
+         --  Scan the nodes of L
+
+         function Visit (Nod : Node_Id) return Traverse_Result;
+         --  Process one node
+
+         procedure Scan is new Traverse_Proc (Visit);
+
+         ---------------
+         -- Scan_List --
+         ---------------
+
+         procedure Scan_List (L : List_Id) is
+            Nod : Node_Id;
+         begin
+            if Present (L) then
+               Nod := First (L);
+               while Present (Nod) and then Count < 2 loop
+                  Scan (Nod);
+                  Next (Nod);
+               end loop;
+            end if;
+         end Scan_List;
+
+         -----------
+         -- Visit --
+         -----------
+
+         function Visit (Nod : Node_Id) return Traverse_Result is
+         begin
+            if Count >= 2 then
+               return Abandon;
+            end if;
+
+            if Is_User_Code_Node (Nod) then
+               declare
+                  Subp : Entity_Id := Empty;
+                  Typ  : Entity_Id;
+               begin
+                  if Nkind (Nod) = N_Procedure_Call_Statement
+                    and then Is_Entity_Name (Name (Nod))
+                  then
+                     Subp := Entity (Name (Nod));
+                  end if;
+
+                  if Present (Subp)
+                    and then Is_Subprogram (Subp)
+                    and then Present (First_Formal (Subp))
+                  then
+                     Typ := Base_Type (Etype (First_Formal (Subp)));
+
+                     if Present (Exempt)
+                       and then ((Is_Optional_Wrapper (Typ)
+                                   and then
+                                     Subp = Optional_Wrapper_Adjust (Typ))
+                                  or else Is_TSS (Subp, TSS_Deep_Adjust))
+                       and then Is_Entity_Name (First_Actual (Nod))
+                       and then Contains (Exempt, Entity (First_Actual (Nod)))
+                     then
+                        null;
+
+                     elsif No_Rel
+                       and then Is_Access_Type (Typ)
+                       and then Is_Optional_Wrapper_Access (Typ)
+                       and then Subp = Optional_Wrapper_Release (Typ)
+                     then
+                        null;
+
+                     else
+                        Count := Count + 1;
+                     end if;
+                  else
+                     Count := Count + 1;
+                  end if;
+               end;
+            end if;
+
+            case Nkind (Nod) is
+
+               --  Actions held in semantic fields, which are not traversed
+
+               when N_If_Expression =>
+                  Scan_List (Then_Actions (Nod));
+                  Scan_List (Else_Actions (Nod));
+
+               when N_Elsif_Part
+                  | N_Iteration_Scheme
+               =>
+                  Scan_List (Condition_Actions (Nod));
+
+               --  Not executed where it is
+
+               when N_Generic_Package_Declaration
+                  | N_Generic_Subprogram_Declaration
+                  | N_Protected_Body
+                  | N_Task_Body
+               =>
+                  return Skip;
+
+               --  The finalizer of a block or body is executed at its end:
+               --  inside the window if the block is inside the root,
+               --  otherwise after the window (the finalizer of the block
+               --  that contains the window may be put at the end of its
+               --  statements).
+
+               when N_Subprogram_Body =>
+                  if Is_Finalizer (Unique_Defining_Entity (Nod)) then
+                     declare
+                        P : Node_Id := Parent (Nod);
+                     begin
+                        while Present (P)
+                          and then Nkind (P) not in N_Block_Statement
+                                                  | N_Entry_Body
+                                                  | N_Package_Body
+                                                  | N_Subprogram_Body
+                                                  | N_Task_Body
+                        loop
+                           P := Parent (P);
+                        end loop;
+
+                        --  P is the block or body finalized: is it in the
+                        --  root?
+
+                        while Present (P) and then P /= Root loop
+                           P := Parent (P);
+                        end loop;
+
+                        if No (P) then
+                           return Skip;
+                        end if;
+                     end;
+                  end if;
+
+               when others =>
+                  null;
+            end case;
+
+            if Count >= 2 then
+               return Abandon;
+            else
+               return OK;
+            end if;
+         end Visit;
+
+         --  Local variables
+
+         Cached : Int;
+         Elmt   : Elmt_Id;
+         Pos    : Nat := 0;
+         R      : Node_Id;
+         Total  : Nat := 0;
+
+      --  Start of processing for Calls_In
+
+      begin
+         Elmt := First_Elmt (W);
+         while Present (Elmt) and then Total < 2 loop
+            R   := Node (Elmt);
+            Pos := Pos + 1;
+
+            if Pos < From then
+               goto Continue;
+            end if;
+
+            exit when Pos > To;
+
+            --  After the adjustment of the only object that holds a
+            --  reference (a statement of the window), the object owns its
+            --  own copies: what follows uses no reference derived from the
+            --  start of the window
+
+            exit when Present (Exempt)
+              and then Nkind (R) = N_Procedure_Call_Statement
+              and then Is_Entity_Name (Name (R))
+              and then Present (First_Actual (R))
+              and then Is_Entity_Name (First_Actual (R))
+              and then Contains (Exempt, Entity (First_Actual (R)))
+              and then (Is_TSS (Entity (Name (R)), TSS_Deep_Adjust)
+                         or else
+                           (Present (First_Formal (Entity (Name (R))))
+                             and then Is_Optional_Wrapper
+                                        (Base_Type
+                                          (Etype
+                                            (First_Formal
+                                              (Entity (Name (R))))))
+                             and then Entity (Name (R)) =
+                                        Optional_Wrapper_Adjust
+                                          (Base_Type
+                                            (Etype
+                                              (First_Formal
+                                                (Entity (Name (R))))))));
+
+            --  A body that is a root of the window is not executed where it
+            --  is declared (the calls of a subprogram declared there are
+            --  counted where they are made). This includes the finalizer of
+            --  the block or body that contains the window, which runs after
+            --  the window (the other finalizers, of the blocks inside the
+            --  roots, are counted).
+
+            if Nkind (R) not in N_Generic_Package_Declaration
+                              | N_Generic_Subprogram_Declaration
+                              | N_Protected_Body
+                              | N_Subprogram_Body
+                              | N_Task_Body
+            then
+               Cached := (if Present (Exempt) or else No_Rel then -1
+                          else Call_Counts.Get (R));
+
+               if Cached >= 0 then
+                  Count := Cached;
+               else
+                  Count := 0;
+                  Root  := R;
+                  Scan (R);
+
+                  if No (Exempt) and then not No_Rel then
+                     Call_Counts.Set (R, Count);
+                  end if;
+               end if;
+
+               Total := Total + Count;
+            end if;
+
+            <<Continue>>
+            Next_Elmt (Elmt);
+         end loop;
+
+         return Nat'Min (Total, 2);
+      end Calls_In;
+
+      -------------------
+      -- Exempt_Adjust --
+      -------------------
+
+      function Exempt_Adjust (Start : Node_Id) return Elist_Id is
+         Set : constant Elist_Id := Carrier_Sets.Get (Start);
+      begin
+         if Present (Set)
+           and then List_Length (Set) = 1
+           and then Present (Etype (Node (First_Elmt (Set))))
+           and then (Is_Optional_Wrapper
+                       (Base_Type (Etype (Node (First_Elmt (Set)))))
+                      or else Has_Optional_Component
+                                (Base_Type (Etype (Node (First_Elmt (Set))))))
+         then
+            return Set;
+         else
+            return No_Elist;
+         end if;
+      end Exempt_Adjust;
+
+      --------------
+      -- Classify --
+      --------------
+
+      procedure Classify (D : Node_Id) is
+         Info      : constant Deref_Info := Deref_States.Get (D);
+         P         : constant Node_Id    := Prefix (D);
+         Slot      : Entity_Id;
+         Unpin_Pos : Nat;
+         V         : Verdict;
+         W         : Elist_Id;
+
+      begin
+         --  The address of a block computed for the pin table, or the block
+         --  being initialized by an implicit allocation (P := new T; P.all
+         --  := V;), owned by no object yet: not a reference into the value
+         --  of an optional object.
+
+         if (Nkind (Parent (D)) = N_Attribute_Reference
+              and then Attribute_Name (Parent (D)) = Name_Address
+              and then Prefix (Parent (D)) = D)
+           or else
+             (Is_Entity_Name (P)
+               and then Ekind (Entity (P)) in E_Constant | E_Variable
+               and then not Comes_From_Source (Entity (P))
+               and then Nkind (Parent (Entity (P))) = N_Object_Declaration
+               and then Present (Expression (Parent (Entity (P))))
+               and then Nkind (Expression (Parent (Entity (P)))) =
+                          N_Allocator)
+         then
+            V := V_Not_A_Reference;
+
+         elsif In_Support_Body (D) then
+            V := V_Support;
+
+         else
+            Slot := Pinned_Slot (D);
+
+            --  A pinned dereference: its pin must be taken on the pointer
+            --  read where it is taken, and must not be removed before the
+            --  end of its window (the extension of its window is the code
+            --  that runs after the construct that contains it).
+
+            if Present (Slot) then
+               W := Window (D);
+
+               if No (W)
+                 or else not Pin_Of_Fresh_Pointer (D)
+                 or else not Unpins_In_Base_OK (W, Base_Counts.Get (D), Slot, D)
+               then
+                  V := V_Rejected;
+
+               --  If the pin is removed in the extension of the window, no
+               --  call that may execute user code may follow in the window
+
+               else
+                  Unpin_Pos := Unpinned_In (W, Base_Counts.Get (D) + 1, Slot);
+
+                  --  The unpin itself releases the block if it was detached
+                  --  while pinned (see Make_Unpin_Statements), which requires
+                  --  a call that may execute user code before it
+
+                  if Unpin_Pos = 0
+                    or else
+                      Calls_In
+                        (W, Unpin_Pos,
+                         Exempt => Exempt_Adjust (D),
+                         No_Rel =>
+                           Calls_In (W, To => Unpin_Pos - 1, No_Rel => True)
+                             = 0) = 0
+                  then
+                     V := V_Pinned;
+                  else
+                     V := V_Rejected;
+                  end if;
+               end if;
+
+            else
+               case Info.State is
+                  when Elided_E2 =>
+                     V := (if Judge (D, 1) then V_E2 else V_Rejected);
+
+                  when Elided_Copy_In =>
+                     V := V_Copy_In;
+
+                  when Elided_E5 =>
+                     V := V_E5;
+
+                  when Elided_Null_Check =>
+                     V := V_Null_Check;
+
+                  when Elided_Fresh =>
+                     V := V_Fresh;
+
+                  when Elided_Facts =>
+                     V := V_Facts;
+
+                  when Suppressed =>
+                     V := V_Suppressed;
+
+                  when Elided_E1
+                     | Pinned
+                     | Unrecorded
+                     | Unregioned
+                  =>
+                     if Judge (D, 0) then
+                        V := (if Info.State = Elided_E1 then V_E1
+                              else V_No_Region_Needed);
+                     else
+                        V := V_Rejected;
+                     end if;
+               end case;
+            end if;
+
+            if V = V_Rejected and then Suppressed_At (D) then
+               V := V_Suppressed;
+            end if;
+         end if;
+
+         Counts (V) := Counts (V) + 1;
+
+         if V = V_Rejected then
+            Append_New_Elmt (D, Rejected);
+            Error_Msg
+              ("optional object used in a construct where interference "
+               & "cannot be checked (not yet supported)", Sloc (D));
+         end if;
+      end Classify;
+
+      ----------------------
+      -- Declared_Carrier --
+      ----------------------
+
+      function Declared_Carrier (M : Node_Id) return Entity_Id is
+         E : Entity_Id;
+
+         function May_Carry (Obj : Entity_Id) return Boolean;
+         --  True if object Obj may hold a reference: of an access type, or,
+         --  if made by the compiler, of an elementary type (a fact, see
+         --  Is_Fact_Value) or of a composite type with an optional part
+         --  (its bitwise copy designates the blocks of the source until it
+         --  is adjusted) or with a part of an access type. Otherwise its
+         --  value is a copy of data.
+
+         ---------------
+         -- May_Carry --
+         ---------------
+
+         function May_Carry (Obj : Entity_Id) return Boolean is
+            T : constant Entity_Id := Etype (Obj);
+         begin
+            if No (T) then
+               return True;
+            elsif Is_Access_Type (T) then
+               return True;
+            elsif Comes_From_Source (Obj) then
+               return False;
+            elsif Is_Elementary_Type (T) then
+               return True;
+            elsif Is_Optional_Wrapper (Base_Type (T))
+              or else Has_Optional_Component (Base_Type (T))
+            then
+               return True;
+            else
+               return Has_Access_Values (T);
+            end if;
+         end May_Carry;
+
+      begin
+         case Nkind (M) is
+            when N_Object_Renaming_Declaration =>
+               return Defining_Identifier (M);
+
+            when N_Object_Declaration =>
+               E := Defining_Identifier (M);
+
+               if May_Carry (E) then
+                  return E;
+               end if;
+
+            when N_Assignment_Statement =>
+               if Is_Entity_Name (Name (M))
+                 and then Present (Entity (Name (M)))
+                 and then Ekind (Entity (Name (M))) in E_Constant
+                                                     | E_Variable
+                 and then May_Carry (Entity (Name (M)))
+               then
+                  return Entity (Name (M));
+               end if;
+
+            when others =>
+               null;
+         end case;
+
+         return Empty;
+      end Declared_Carrier;
+
+      ---------------------------
+      -- Contains_Block_Access --
+      ---------------------------
+
+      function Contains_Block_Access (M : Node_Id) return Boolean is
+         Found : Boolean := False;
+
+         procedure Scan_List (L : List_Id);
+         --  Process the nodes of L
+
+         function Visit (Nod : Node_Id) return Traverse_Result;
+         --  Look for a dereference
+
+         procedure Search is new Traverse_Proc (Visit);
+
+         ---------------
+         -- Scan_List --
+         ---------------
+
+         procedure Scan_List (L : List_Id) is
+            Nod : Node_Id;
+         begin
+            if Present (L) then
+               Nod := First (L);
+               while Present (Nod) and then not Found loop
+                  Search (Nod);
+                  Next (Nod);
+               end loop;
+            end if;
+         end Scan_List;
+
+         -----------
+         -- Visit --
+         -----------
+
+         function Visit (Nod : Node_Id) return Traverse_Result is
+         begin
+            if Nkind (Nod) = N_Explicit_Dereference
+              and then Present (Etype (Prefix (Nod)))
+              and then Is_Access_Type (Etype (Prefix (Nod)))
+              and then Is_Optional_Wrapper_Access
+                         (Base_Type (Etype (Prefix (Nod))))
+              and then not (Nkind (Parent (Nod)) = N_Attribute_Reference
+                             and then Attribute_Name (Parent (Nod)) =
+                                        Name_Address)
+            then
+               Found := True;
+               return Abandon;
+            end if;
+
+            case Nkind (Nod) is
+               when N_If_Expression =>
+                  Scan_List (Then_Actions (Nod));
+                  Scan_List (Else_Actions (Nod));
+
+               when N_Elsif_Part
+                  | N_Iteration_Scheme
+               =>
+                  Scan_List (Condition_Actions (Nod));
+
+               when others =>
+                  null;
+            end case;
+
+            return (if Found then Abandon else OK);
+         end Visit;
+
+      begin
+         Search (M);
+         return Found;
+      end Contains_Block_Access;
+
+      -------------------
+      -- Is_Fact_Value --
+      -------------------
+
+      function Is_Fact_Value (B : Node_Id) return Boolean is
+         Found : Boolean := False;
+
+         function Visit (Nod : Node_Id) return Traverse_Result;
+         --  Look for a bound, a length or a discriminant
+
+         -----------
+         -- Visit --
+         -----------
+
+         function Visit (Nod : Node_Id) return Traverse_Result is
+         begin
+            if (Nkind (Nod) = N_Attribute_Reference
+                 and then Get_Attribute_Id (Attribute_Name (Nod)) in
+                            Attribute_First
+                          | Attribute_Last
+                          | Attribute_Length
+                          | Attribute_Range_Length)
+              or else (Nkind (Nod) = N_Selected_Component
+                        and then Present (Entity (Selector_Name (Nod)))
+                        and then Ekind (Entity (Selector_Name (Nod))) =
+                                   E_Discriminant)
+            then
+               Found := True;
+               return Abandon;
+            end if;
+
+            return OK;
+         end Visit;
+
+         procedure Search is new Traverse_Proc (Visit);
+
+      begin
+         if Nkind (B) in N_Assignment_Statement | N_Object_Declaration then
+            if Present (Expression (B)) then
+               Search (Expression (B));
+            end if;
+
+            return Found;
+         end if;
+
+         return True;
+      end Is_Fact_Value;
+
+      ------------------
+      -- Has_Fact_Use --
+      ------------------
+
+      function Has_Fact_Use (E : Entity_Id; L : Elist_Id) return Boolean is
+         Found : Boolean := False;
+         Root  : Node_Id;
+
+         function Is_Fact_Reference (Ref : Node_Id) return Boolean;
+         --  True if reference Ref to E (in Root) is a use as a fact
+
+         function Visit (Nod : Node_Id) return Traverse_Result;
+         --  Process one node
+
+         procedure Scan_List (L : List_Id);
+         --  Process the nodes of list L
+
+         procedure Scan is new Traverse_Proc (Visit);
+
+         -----------------------
+         -- Is_Fact_Reference --
+         -----------------------
+
+         function Is_Fact_Reference (Ref : Node_Id) return Boolean is
+            Child : Node_Id := Ref;
+            Par   : Node_Id;
+         begin
+            while Child /= Root loop
+               Par := Parent (Child);
+               exit when No (Par);
+
+               case Nkind (Par) is
+                  when N_Loop_Parameter_Specification =>
+                     if Child = Discrete_Subtype_Definition (Par) then
+                        return False;
+                     end if;
+
+                  when N_Raise_xxx_Error =>
+                     return Child = Condition (Par);
+
+                  when N_Full_Type_Declaration
+                     | N_Index_Or_Discriminant_Constraint
+                     | N_Range_Constraint
+                     | N_Slice
+                     | N_Subtype_Declaration
+                     | N_Subtype_Indication
+                  =>
+                     return True;
+
+                  when N_Indexed_Component =>
+                     if Child /= Prefix (Par) then
+                        return True;
+                     end if;
+
+                  when N_Range =>
+                     if Nkind (Parent (Par)) /= N_Loop_Parameter_Specification
+                     then
+                        return True;
+                     end if;
+
+                  when others =>
+                     null;
+               end case;
+
+               Child := Par;
+            end loop;
+
+            return False;
+         end Is_Fact_Reference;
+
+         ---------------
+         -- Scan_List --
+         ---------------
+
+         procedure Scan_List (L : List_Id) is
+            Nod : Node_Id;
+         begin
+            if Present (L) then
+               Nod := First (L);
+               while Present (Nod) and then not Found loop
+                  Scan (Nod);
+                  Next (Nod);
+               end loop;
+            end if;
+         end Scan_List;
+
+         -----------
+         -- Visit --
+         -----------
+
+         function Visit (Nod : Node_Id) return Traverse_Result is
+         begin
+            if Found then
+               return Abandon;
+
+            elsif Is_Entity_Name (Nod)
+              and then Entity (Nod) = E
+              and then Is_Fact_Reference (Nod)
+            then
+               Found := True;
+               return Abandon;
+            end if;
+
+            case Nkind (Nod) is
+               when N_If_Expression =>
+                  Scan_List (Then_Actions (Nod));
+                  Scan_List (Else_Actions (Nod));
+
+               when N_Elsif_Part
+                  | N_Iteration_Scheme
+               =>
+                  Scan_List (Condition_Actions (Nod));
+
+               when others =>
+                  null;
+            end case;
+
+            return OK;
+         end Visit;
+
+         Elmt : Elmt_Id;
+
+      --  Start of processing for Has_Fact_Use
+
+      begin
+         Elmt := First_Elmt (L);
+         while Present (Elmt) and then not Found loop
+            Root := Node (Elmt);
+            Scan (Root);
+            Next_Elmt (Elmt);
+         end loop;
+
+         return Found;
+      end Has_Fact_Use;
+
+      ---------------------
+      -- In_Support_Body --
+      ---------------------
+
+      function In_Support_Body (D : Node_Id) return Boolean is
+         P    : Node_Id := Parent (D);
+         Subp : Entity_Id;
+         Typ  : Entity_Id;
+
+      begin
+         while Present (P) loop
+            if Nkind (P) = N_Subprogram_Body then
+               Subp := Unique_Defining_Entity (P);
+
+               if Is_Subprogram (Subp) and then Present (First_Formal (Subp))
+               then
+                  Typ := Base_Type (Etype (First_Formal (Subp)));
+
+                  if Is_Optional_Wrapper (Typ)
+                    and then Subp in Optional_Wrapper_Adjust (Typ)
+                                   | Optional_Wrapper_Equality (Typ)
+                                   | Optional_Wrapper_Finalize (Typ)
+                  then
+                     return True;
+
+                  elsif Is_Access_Type (Typ)
+                    and then Is_Optional_Wrapper_Access (Typ)
+                    and then Subp = Optional_Wrapper_Release (Typ)
+                  then
+                     return True;
+                  end if;
+               end if;
+            end if;
+
+            P := Parent (P);
+         end loop;
+
+         return False;
+      end In_Support_Body;
+
+      -----------------
+      -- Is_Boundary --
+      -----------------
+
+      function Is_Boundary (N : Node_Id) return Boolean is
+         Par : constant Node_Id := Parent (N);
+      begin
+         if (Nkind (N) in N_Subexpr
+              and then Nkind (N) not in N_Raise_xxx_Error)
+           or else Nkind (N) in N_Case_Expression_Alternative
+                              | N_Component_Association
+                              | N_Discriminant_Association
+                              | N_Iterated_Component_Association
+                              | N_Iterated_Element_Association
+                              | N_Parameter_Association
+                              | N_Pragma_Argument_Association
+                              | N_Subtype_Indication
+           or else No (Par)
+           or else Nkind (Par) in N_Subexpr | N_Case_Expression_Alternative
+         then
+            return False;
+
+         elsif Nkind (Par) in N_Elsif_Part | N_Iteration_Scheme
+           and then List_Containing (N) = Condition_Actions (Par)
+         then
+            return False;
+         end if;
+
+         return True;
+      end Is_Boundary;
+
+      -----------
+      -- Judge --
+      -----------
+
+      function Judge (D : Node_Id; Max : Nat) return Boolean is
+         Start : constant Node_Id := Pointer_Origin (D);
+         Elmt  : Elmt_Id;
+         Found : Boolean := False;
+         W     : Elist_Id;
+
+      begin
+         if No (Start) then
+            return False;
+         end if;
+
+         W := Window (Start);
+
+         if No (W) then
+            return False;
+         end if;
+
+         --  The window of the object that holds the pointer must contain D
+
+         if Start /= D then
+            Elmt := First_Elmt (W);
+            while Present (Elmt) loop
+               declare
+                  P : Node_Id := D;
+               begin
+                  while Present (P) and then P /= Node (Elmt) loop
+                     P := Parent (P);
+                  end loop;
+
+                  Found := Present (P);
+               end;
+
+               exit when Found;
+
+               Next_Elmt (Elmt);
+            end loop;
+
+            if not Found then
+               return False;
+            end if;
+         end if;
+
+         if Calls_In (W, Exempt => Exempt_Adjust (Start)) <= Max then
+            return True;
+         end if;
+
+         --  A fact of a block (a bound) computed before the block is pinned
+         --  for the rest of the window, before any call that may execute
+         --  user code: the block can then be neither released nor replaced
+         --  while the fact is relied upon (a loop over an optional object,
+         --  whose bounds are computed before the renaming that pins it, see
+         --  Pin_Iterator_Name).
+
+         return Max = 0 and then Start = D and then Pinned_Before_Calls (D, W);
+      end Judge;
+
+      -------------------------
+      -- Pinned_Before_Calls --
+      -------------------------
+
+      function Pinned_Before_Calls (D : Node_Id; W : Elist_Id) return Boolean
+      is
+         Ptr  : constant Node_Id := Prefix (D);
+         Mems : constant Elist_Id := New_Elmt_List;
+         Slot : Entity_Id := Empty;
+
+         procedure Flatten (R : Node_Id);
+         --  Append R to Mems, or the members of the lists of R if R is a
+         --  block statement, in the order of execution
+
+         function Pin_Of_Same_Block (R : Node_Id) return Entity_Id;
+         --  If R contains a pinned dereference whose pointer is read from
+         --  the same name as Ptr, return its slot, otherwise Empty
+
+         -------------
+         -- Flatten --
+         -------------
+
+         procedure Flatten (R : Node_Id) is
+            M : Node_Id;
+            H : Node_Id;
+         begin
+            if Nkind (R) = N_Block_Statement then
+               if Present (Declarations (R)) then
+                  M := First (Declarations (R));
+                  while Present (M) loop
+                     Flatten (M);
+                     Next (M);
+                  end loop;
+               end if;
+
+               M := First (Statements (Handled_Statement_Sequence (R)));
+               while Present (M) loop
+                  Flatten (M);
+                  Next (M);
+               end loop;
+
+               if Present
+                    (Exception_Handlers (Handled_Statement_Sequence (R)))
+               then
+                  H :=
+                    First
+                      (Exception_Handlers (Handled_Statement_Sequence (R)));
+                  while Present (H) loop
+                     Append_Elmt (H, Mems);
+                     Next (H);
+                  end loop;
+               end if;
+            else
+               Append_Elmt (R, Mems);
+            end if;
+         end Flatten;
+
+         -----------------------
+         -- Pin_Of_Same_Block --
+         -----------------------
+
+         function Pin_Of_Same_Block (R : Node_Id) return Entity_Id is
+            Result : Entity_Id := Empty;
+
+            function Visit (Nod : Node_Id) return Traverse_Result;
+            --  Look for a pinned dereference
+
+            -----------
+            -- Visit --
+            -----------
+
+            function Visit (Nod : Node_Id) return Traverse_Result is
+               P    : Node_Id;
+               Decl : Node_Id;
+            begin
+               if Nkind (Nod) = N_Explicit_Dereference
+                 and then Nkind (Prefix (Nod)) = N_Expression_With_Actions
+                 and then Present (Pinned_Slot (Nod))
+               then
+                  P := Expression (Prefix (Nod));
+
+                  if Is_Entity_Name (P) then
+                     Decl := Parent (Entity (P));
+
+                     if Nkind (Decl) = N_Object_Declaration
+                       and then Present (Expression (Decl))
+                       and then Same_Name (Expression (Decl), Ptr)
+                     then
+                        Result := Pinned_Slot (Nod);
+                        return Abandon;
+                     end if;
+                  end if;
+               end if;
+
+               return OK;
+            end Visit;
+
+            procedure Search is new Traverse_Proc (Visit);
+
+         begin
+            Search (R);
+            return Result;
+         end Pin_Of_Same_Block;
+
+         --  Local variables
+
+         Elmt : Elmt_Id;
+         Pos  : Nat := 0;
+
+      --  Start of processing for Pinned_Before_Calls
+
+      begin
+         if Nkind (Ptr) /= N_Selected_Component
+           or else Chars (Selector_Name (Ptr)) /= Wrapper_Component_Name
+         then
+            return False;
+         end if;
+
+         Elmt := First_Elmt (W);
+         while Present (Elmt) loop
+            Flatten (Node (Elmt));
+            Next_Elmt (Elmt);
+         end loop;
+
+         Elmt := First_Elmt (Mems);
+         while Present (Elmt) loop
+            Pos  := Pos + 1;
+            Slot := Pin_Of_Same_Block (Node (Elmt));
+
+            if Present (Slot) then
+               return Calls_In (Mems, To => Pos) = 0
+                 and then Unpinned_In (Mems, Pos + 1, Slot) = 0;
+            end if;
+
+            Next_Elmt (Elmt);
+         end loop;
+
+         return False;
+      end Pinned_Before_Calls;
+
+      -----------------
+      -- Pinned_Slot --
+      -----------------
+
+      function Pinned_Slot (D : Node_Id) return Entity_Id is
+         P        : constant Node_Id := Prefix (D);
+         Found_Pin : Boolean := False;
+         Slot     : Entity_Id := Empty;
+         Tmp      : Entity_Id;
+
+         function Visit (Nod : Node_Id) return Traverse_Result;
+         --  Look for the call to Pin and the assignment Slot := Tmp
+
+         -----------
+         -- Visit --
+         -----------
+
+         function Visit (Nod : Node_Id) return Traverse_Result is
+         begin
+            if Nkind (Nod) = N_Procedure_Call_Statement
+              and then Is_Entity_Name (Name (Nod))
+              and then Is_RTE (Entity (Name (Nod)), RE_Pin)
+            then
+               Found_Pin := True;
+
+            elsif Nkind (Nod) = N_Assignment_Statement
+              and then Is_Entity_Name (Expression (Nod))
+              and then Entity (Expression (Nod)) = Tmp
+              and then Is_Entity_Name (Name (Nod))
+            then
+               Slot := Entity (Name (Nod));
+            end if;
+
+            return OK;
+         end Visit;
+
+         procedure Search is new Traverse_Proc (Visit);
+
+         Act : Node_Id;
+
+      --  Start of processing for Pinned_Slot
+
+      begin
+         if Nkind (P) = N_Expression_With_Actions
+           and then Is_Entity_Name (Expression (P))
+         then
+            Tmp := Entity (Expression (P));
+            Act := First (Actions (P));
+            while Present (Act) loop
+               Search (Act);
+               Next (Act);
+            end loop;
+
+            if Found_Pin then
+               return Slot;
+            end if;
+
+         --  A dereference whose pointer has been evaluated and pinned before
+         --  the construct (see Process_Pin_Region.Hoist_Pin)
+
+         elsif Is_Entity_Name (P)
+           and then Deref_States.Get (D).State = Pinned
+         then
+            return Deref_States.Get (D).Slot;
+         end if;
+
+         return Empty;
+      end Pinned_Slot;
+
+      --------------------------
+      -- Pin_Of_Fresh_Pointer --
+      --------------------------
+
+      function Pin_Of_Fresh_Pointer (D : Node_Id) return Boolean is
+         P    : constant Node_Id := Prefix (D);
+         Decl : Node_Id;
+         Tmp  : Entity_Id;
+         Expr : Node_Id;
+
+         function Strip (E : Node_Id) return Node_Id;
+         --  E without qualifications and conversions
+
+         function Is_Fresh_Pointer (E : Node_Id) return Boolean;
+         --  True if E reads the pointer from an optional object, possibly
+         --  through the pin of another region (see Pin_Dereference)
+
+         ----------------------
+         -- Is_Fresh_Pointer --
+         ----------------------
+
+         function Is_Fresh_Pointer (E : Node_Id) return Boolean is
+            T : Entity_Id;
+         begin
+            if Nkind (E) = N_Selected_Component then
+               return Chars (Selector_Name (E)) = Wrapper_Component_Name;
+
+            elsif Nkind (E) = N_Expression_With_Actions
+              and then Is_Entity_Name (Expression (E))
+            then
+               T := Entity (Expression (E));
+
+               return Nkind (Parent (T)) = N_Object_Declaration
+                 and then Is_List_Member (Parent (T))
+                 and then List_Containing (Parent (T)) = Actions (E)
+                 and then Present (Expression (Parent (T)))
+                 and then Is_Fresh_Pointer
+                            (Strip (Expression (Parent (T))));
+            end if;
+
+            return False;
+         end Is_Fresh_Pointer;
+
+         -----------
+         -- Strip --
+         -----------
+
+         function Strip (E : Node_Id) return Node_Id is
+            R : Node_Id := E;
+         begin
+            while Nkind (R) in N_Qualified_Expression
+                             | N_Type_Conversion
+                             | N_Unchecked_Type_Conversion
+            loop
+               R := Expression (R);
+            end loop;
+
+            return R;
+         end Strip;
+
+      begin
+         if Nkind (P) = N_Expression_With_Actions then
+            Tmp := Entity (Expression (P));
+         elsif Is_Entity_Name (P) then
+            Tmp := Entity (P);
+         else
+            return False;
+         end if;
+
+         Decl := Parent (Tmp);
+
+         if Nkind (Decl) /= N_Object_Declaration
+           or else No (Expression (Decl))
+         then
+            return False;
+         end if;
+
+         Expr := Strip (Expression (Decl));
+
+         if Is_Fresh_Pointer (Expr) then
+            return True;
+
+         --  The pointer captured in a constant (by the removal of side
+         --  effects): the pin of its block in Slot must be taken before any
+         --  call that may execute user code after the capture (the shared
+         --  slot keeps that block pinned for the dereferences that follow).
+
+         elsif Is_Entity_Name (Expr)
+           and then Present (Entity (Expr))
+           and then Ekind (Entity (Expr)) = E_Constant
+           and then not Comes_From_Source (Entity (Expr))
+           and then Nkind (Parent (Entity (Expr))) = N_Object_Declaration
+           and then Is_List_Member (Parent (Entity (Expr)))
+           and then Present (Expression (Parent (Entity (Expr))))
+           and then Is_Fresh_Pointer
+                      (Strip (Expression (Parent (Entity (Expr)))))
+         then
+            declare
+               Cap  : constant Node_Id := Parent (Entity (Expr));
+               W    : constant Elist_Id := Window (Cap);
+               Elmt : Elmt_Id;
+               Pos  : Nat := 0;
+               Slot : constant Entity_Id := Pinned_Slot (D);
+
+               function Pins_Slot (R : Node_Id) return Boolean;
+               --  True if R contains the assignment of a value to Slot
+
+               ---------------
+               -- Pins_Slot --
+               ---------------
+
+               function Pins_Slot (R : Node_Id) return Boolean is
+                  Found : Boolean := False;
+
+                  function Visit (Nod : Node_Id) return Traverse_Result;
+                  --  Look for Slot := <not null>
+
+                  -----------
+                  -- Visit --
+                  -----------
+
+                  function Visit (Nod : Node_Id) return Traverse_Result is
+                  begin
+                     if Nkind (Nod) = N_Assignment_Statement
+                       and then Is_Entity_Name (Name (Nod))
+                       and then Entity (Name (Nod)) = Slot
+                       and then Nkind (Expression (Nod)) /= N_Null
+                     then
+                        Found := True;
+                        return Abandon;
+                     end if;
+
+                     return OK;
+                  end Visit;
+
+                  procedure Search is new Traverse_Proc (Visit);
+
+               begin
+                  Search (R);
+                  return Found;
+               end Pins_Slot;
+
+            begin
+               if No (Slot) then
+                  return False;
+               end if;
+
+               --  The pin in the list of the capture (both are actions of
+               --  the same expression or construct): the members of the list
+               --  from the capture to the pin are evaluated in order
+
+               declare
+                  M    : Node_Id := Cap;
+                  Mems : constant Elist_Id := New_Elmt_List;
+               begin
+                  while Present (M) loop
+                     Append_Elmt (M, Mems);
+
+                     if Pins_Slot (M) then
+                        return Calls_In (Mems) = 0;
+                     end if;
+
+                     Next (M);
+                  end loop;
+               end;
+
+               if No (W) then
+                  return False;
+               end if;
+
+               Elmt := First_Elmt (W);
+               while Present (Elmt) loop
+                  Pos := Pos + 1;
+
+                  if Pins_Slot (Node (Elmt)) then
+                     return Calls_In (W, To => Pos) = 0;
+                  end if;
+
+                  Next_Elmt (Elmt);
+               end loop;
+
+               return False;
+            end;
+         end if;
+
+         return False;
+      end Pin_Of_Fresh_Pointer;
+
+      --------------------
+      -- Pointer_Origin --
+      --------------------
+
+      function Pointer_Origin (D : Node_Id) return Node_Id is
+         P    : Node_Id := Prefix (D);
+         Decl : Node_Id;
+
+      begin
+         while Nkind (P) in N_Qualified_Expression
+                          | N_Type_Conversion
+                          | N_Unchecked_Type_Conversion
+         loop
+            P := Expression (P);
+         end loop;
+
+         if Nkind (P) = N_Selected_Component
+           and then Chars (Selector_Name (P)) = Wrapper_Component_Name
+         then
+            return D;
+
+         elsif Is_Entity_Name (P)
+           and then Present (Entity (P))
+           and then Ekind (Entity (P)) in E_Constant | E_Variable
+           and then not Comes_From_Source (Entity (P))
+         then
+            Decl := Parent (Entity (P));
+
+            if Nkind (Decl) = N_Object_Declaration
+              and then Is_List_Member (Decl)
+            then
+               return Decl;
+            end if;
+         end if;
+
+         return Empty;
+      end Pointer_Origin;
+
+      --------------------
+      -- References_Any --
+      --------------------
+
+      function References_Any (M : Node_Id; Set : Elist_Id) return Boolean is
+         Found : Boolean := False;
+
+         procedure Scan_List (L : List_Id);
+         --  Scan the nodes of L
+
+         function Visit (Nod : Node_Id) return Traverse_Result;
+         --  Process one node
+
+         procedure Scan is new Traverse_Proc (Visit);
+
+         ---------------
+         -- Scan_List --
+         ---------------
+
+         procedure Scan_List (L : List_Id) is
+            Nod : Node_Id;
+         begin
+            if Present (L) then
+               Nod := First (L);
+               while Present (Nod) and then not Found loop
+                  Scan (Nod);
+                  Next (Nod);
+               end loop;
+            end if;
+         end Scan_List;
+
+         -----------
+         -- Visit --
+         -----------
+
+         function Visit (Nod : Node_Id) return Traverse_Result is
+         begin
+            if Found then
+               return Abandon;
+
+            elsif Is_Entity_Name (Nod)
+              and then Present (Entity (Nod))
+              and then Contains (Set, Entity (Nod))
+            then
+               Found := True;
+               return Abandon;
+            end if;
+
+            case Nkind (Nod) is
+               when N_If_Expression =>
+                  Scan_List (Then_Actions (Nod));
+                  Scan_List (Else_Actions (Nod));
+
+               when N_Elsif_Part
+                  | N_Iteration_Scheme
+               =>
+                  Scan_List (Condition_Actions (Nod));
+
+               when others =>
+                  null;
+            end case;
+
+            return (if Found then Abandon else OK);
+         end Visit;
+
+      --  Start of processing for References_Any
+
+      begin
+         Scan (M);
+         return Found;
+      end References_Any;
+
+
+      -------------------------
+      -- References_Any_List --
+      -------------------------
+
+      function References_Any_List
+        (L   : List_Id;
+         Set : Elist_Id) return Boolean
+      is
+         Nod : Node_Id;
+      begin
+         if Present (L) then
+            Nod := First (L);
+            while Present (Nod) loop
+               if References_Any (Nod, Set) then
+                  return True;
+               end if;
+
+               Next (Nod);
+            end loop;
+         end if;
+
+         return False;
+      end References_Any_List;
+
+      -------------------
+      -- Suppressed_At --
+      -------------------
+
+      function Suppressed_At (D : Node_Id) return Boolean is
+
+         function Last_In (L : List_Id; Upto : Node_Id) return Int;
+         --  Return the state set by the last pragma Suppress (1) or
+         --  Unsuppress (0) of Interference_Check or All_Checks of list L
+         --  before Upto (in the whole list if Upto is Empty or not in L), or
+         --  -1 if there is none
+
+         -------------
+         -- Last_In --
+         -------------
+
+         function Last_In (L : List_Id; Upto : Node_Id) return Int is
+            Arg    : Node_Id;
+            Id     : Node_Id;
+            Nod    : Node_Id;
+            Result : Int := -1;
+
+         begin
+            if No (L) then
+               return -1;
+            end if;
+
+            Nod := First (L);
+            while Present (Nod) and then Nod /= Upto loop
+               if Nkind (Nod) = N_Pragma
+                 and then Pragma_Name (Nod) in Name_Suppress
+                                             | Name_Unsuppress
+                 and then Present (Pragma_Argument_Associations (Nod))
+               then
+                  Arg := First (Pragma_Argument_Associations (Nod));
+
+                  if No (Next (Arg)) then
+                     Id := Get_Pragma_Arg (Arg);
+
+                     if Nkind (Id) = N_Identifier
+                       and then Chars (Id) in Name_Interference_Check
+                                            | Name_All_Checks
+                     then
+                        Result :=
+                          (if Pragma_Name (Nod) = Name_Suppress then 1
+                           else 0);
+                     end if;
+                  end if;
+               end if;
+
+               Next (Nod);
+            end loop;
+
+            return Result;
+         end Last_In;
+
+         --  Local variables
+
+         N    : Node_Id := D;
+         Par  : Node_Id;
+         Spec : Node_Id;
+         St   : Int;
+
+      --  Start of processing for Suppressed_At
+
+      begin
+         loop
+            Par := Parent (N);
+            exit when No (Par);
+            St := -1;
+
+            case Nkind (Par) is
+               when N_Block_Statement
+                  | N_Entry_Body
+                  | N_Package_Body
+                  | N_Subprogram_Body
+                  | N_Task_Body
+               =>
+                  St := Last_In (Declarations (Par), N);
+
+                  --  A pragma of the specification of a package applies to
+                  --  its body
+
+                  if St < 0
+                    and then Nkind (Par) = N_Package_Body
+                    and then Present (Corresponding_Spec (Par))
+                  then
+                     Spec := Parent (Corresponding_Spec (Par));
+
+                     if Nkind (Spec) = N_Package_Specification then
+                        St := Last_In (Private_Declarations (Spec), Empty);
+
+                        if St < 0 then
+                           St := Last_In (Visible_Declarations (Spec), Empty);
+                        end if;
+                     end if;
+                  end if;
+
+               when N_Package_Specification =>
+                  if Is_List_Member (N)
+                    and then List_Containing (N) = Private_Declarations (Par)
+                  then
+                     St := Last_In (Private_Declarations (Par), N);
+
+                     if St < 0 then
+                        St := Last_In (Visible_Declarations (Par), Empty);
+                     end if;
+                  else
+                     St := Last_In (Visible_Declarations (Par), N);
+                  end if;
+
+               when N_Compilation_Unit =>
+                  St := Last_In (Context_Items (Par), Empty);
+
+                  if St < 0 then
+                     St :=
+                       Last_In (Config_Pragmas (Aux_Decls_Node (Par)), Empty);
+                  end if;
+
+               when others =>
+                  null;
+            end case;
+
+            if St >= 0 then
+               return St = 1;
+            end if;
+
+            N := Par;
+         end loop;
+
+         return Suppress_Options.Suppress (Interference_Check);
+      end Suppressed_At;
+
+      -----------------------
+      -- Unpins_In_Base_OK --
+      -----------------------
+
+      function Unpins_In_Base_OK
+        (W    : Elist_Id;
+         Base : Nat;
+         Slot : Entity_Id;
+         D    : Node_Id) return Boolean
+      is
+         All_OK : Boolean := True;
+
+         function Visit (Nod : Node_Id) return Traverse_Result;
+         --  Check each Slot := null
+
+         -----------
+         -- Visit --
+         -----------
+
+         function Visit (Nod : Node_Id) return Traverse_Result is
+            P    : Node_Id;
+            Decl : Node_Id;
+            Call : Node_Id;
+         begin
+            if Nkind (Nod) = N_Subprogram_Body then
+               return Skip;
+
+            elsif Nkind (Nod) = N_Assignment_Statement
+              and then Is_Entity_Name (Name (Nod))
+              and then Entity (Name (Nod)) = Slot
+              and then Nkind (Expression (Nod)) = N_Null
+            then
+               P := Parent (Nod);
+               while Present (P)
+                 and then Nkind (P) /= N_Expression_With_Actions
+               loop
+                  P := Parent (P);
+               end loop;
+
+               All_OK := False;
+
+               if Present (P) then
+                  Decl := First (Actions (P));
+
+                  if Nkind (Decl) = N_Object_Declaration
+                    and then Present (Expression (Decl))
+                  then
+                     Call := Expression (Decl);
+
+                     All_OK := Nkind (Call) = N_Function_Call
+                       and then Present (Etype (Call))
+                       and then Is_Elementary_Type (Etype (Call))
+                       and then not Is_Access_Type (Etype (Call))
+                       and then Is_Ancestor_Node (Call, D);
+                  end if;
+               end if;
+
+               if not All_OK then
+                  return Abandon;
+               end if;
+            end if;
+
+            return OK;
+         end Visit;
+
+         procedure Search is new Traverse_Proc (Visit);
+
+         Elmt : Elmt_Id;
+         Pos  : Nat := 0;
+
+      begin
+         Elmt := First_Elmt (W);
+         while Present (Elmt) and then Pos < Base and then All_OK loop
+            Pos := Pos + 1;
+            Search (Node (Elmt));
+            Next_Elmt (Elmt);
+         end loop;
+
+         return All_OK;
+      end Unpins_In_Base_OK;
+
+      -----------------
+      -- Unpinned_In --
+      -----------------
+
+      function Unpinned_In (W : Elist_Id; From : Nat; Slot : Entity_Id)
+        return Nat
+      is
+         Found : Boolean := False;
+
+         function Visit (Nod : Node_Id) return Traverse_Result;
+         --  Look for Slot := null
+
+         -----------
+         -- Visit --
+         -----------
+
+         function Visit (Nod : Node_Id) return Traverse_Result is
+         begin
+            if Nkind (Nod) = N_Assignment_Statement
+              and then Is_Entity_Name (Name (Nod))
+              and then Entity (Name (Nod)) = Slot
+              and then Nkind (Expression (Nod)) = N_Null
+            then
+               Found := True;
+               return Abandon;
+
+            --  A subprogram body runs when it is called: the pins of a
+            --  region are removed by the code of the region (after a
+            --  declaration) or by the finalizer of the block or body that
+            --  contains the region, which runs at its end.
+
+            elsif Nkind (Nod) = N_Subprogram_Body then
+               return Skip;
+            end if;
+
+            return OK;
+         end Visit;
+
+         procedure Search is new Traverse_Proc (Visit);
+
+         Elmt : Elmt_Id;
+         Pos  : Nat := 0;
+
+      --  Start of processing for Unpinned_In
+
+      begin
+         Elmt := First_Elmt (W);
+         while Present (Elmt) and then not Found loop
+            Pos := Pos + 1;
+
+            --  The finalizer of the enclosing block runs after the window
+
+            if Pos >= From and then Nkind (Node (Elmt)) /= N_Subprogram_Body
+            then
+               Search (Node (Elmt));
+            end if;
+
+            Next_Elmt (Elmt);
+         end loop;
+
+         return (if Found then Pos else 0);
+      end Unpinned_In;
+
+      -----------------
+      -- Verify_Tree --
+      -----------------
+
+      procedure Verify_Tree (Root : Node_Id) is
+
+         procedure Scan_List (L : List_Id);
+         --  Process the nodes of L
+
+         function Visit (Nod : Node_Id) return Traverse_Result;
+         --  Process one node
+
+         procedure Scan is new Traverse_Proc (Visit);
+
+         ---------------
+         -- Scan_List --
+         ---------------
+
+         procedure Scan_List (L : List_Id) is
+            Nod : Node_Id;
+         begin
+            if Present (L) then
+               Nod := First (L);
+               while Present (Nod) loop
+                  Scan (Nod);
+                  Next (Nod);
+               end loop;
+            end if;
+         end Scan_List;
+
+         -----------
+         -- Visit --
+         -----------
+
+         function Visit (Nod : Node_Id) return Traverse_Result is
+            Ent : Entity_Id;
+
+         begin
+            case Nkind (Nod) is
+               when N_Explicit_Dereference =>
+                  if Present (Etype (Prefix (Nod)))
+                    and then Is_Access_Type (Etype (Prefix (Nod)))
+                    and then Is_Optional_Wrapper_Access
+                               (Base_Type (Etype (Prefix (Nod))))
+                  then
+                     Classify (Nod);
+                  end if;
+
+               --  Not code: generic units, default expressions (copied
+               --  where they are evaluated), aspect specifications (and
+               --  the pragmas that remain in the tree: those that generate
+               --  code are rewritten)
+
+               when N_Aspect_Specification
+                  | N_Discriminant_Specification
+                  | N_Formal_Object_Declaration
+                  | N_Generic_Package_Declaration
+                  | N_Generic_Subprogram_Declaration
+                  | N_Parameter_Specification
+                  | N_Pragma
+               =>
+                  return Skip;
+
+               when N_Package_Body
+                  | N_Subprogram_Body
+               =>
+                  Ent := Unique_Defining_Entity (Nod);
+
+                  if Present (Ent) and then Is_Generic_Unit (Ent) then
+                     return Skip;
+                  end if;
+
+               --  The default expression of a component is not code
+
+               when N_Component_Declaration =>
+                  Scan (Component_Definition (Nod));
+                  return Skip;
+
+               --  Actions held in semantic fields, which are not traversed
+
+               when N_If_Expression =>
+                  Scan_List (Then_Actions (Nod));
+                  Scan_List (Else_Actions (Nod));
+
+               when N_Elsif_Part
+                  | N_Iteration_Scheme
+               =>
+                  Scan_List (Condition_Actions (Nod));
+
+               when others =>
+                  null;
+            end case;
+
+            return OK;
+         end Visit;
+
+      --  Start of processing for Verify_Tree
+
+      begin
+         Scan (Root);
+      end Verify_Tree;
+
+      ------------
+      -- Window --
+      ------------
+
+      function Window (Start : Node_Id) return Elist_Id is
+         B         : Node_Id := Empty;
+         Base      : Nat;
+         Carr      : Entity_Id;
+         Copied    : Boolean := False;
+         Last_Part : Node_Id := Empty;
+         Elmt   : Elmt_Id;
+         Follow : Elist_Id;
+         Last   : Nat;
+         N      : Node_Id := Start;
+         Par    : Node_Id;
+         Pos    : Nat;
+         Res    : Elist_Id;
+         Set    : Elist_Id;
+
+         function First_Part (M : Node_Id; Set : Elist_Id) return Node_Id;
+         --  M is a statement or declaration that refers to an object of Set.
+         --  If all these references are in the part of M that is evaluated
+         --  before anything else in M and whose value is an elementary copy
+         --  (the condition of an if statement, the selector of a case
+         --  statement, the range of a for loop), return that part, otherwise
+         --  Empty.
+
+         function Following (B : Node_Id) return Elist_Id;
+         --  Return the statements and declarations that follow B and may
+         --  refer to an object declared by B, in the order of execution
+
+         ---------------
+         -- Following --
+         ---------------
+
+         function Following (B : Node_Id) return Elist_Id is
+            Cur    : Node_Id := B;
+            L      : List_Id;
+            Nxt    : Node_Id;
+            P      : Node_Id;
+            Result : constant Elist_Id := New_Elmt_List;
+
+         begin
+            loop
+               Nxt := Next (Cur);
+
+               if Present (Nxt) then
+                  Append_Elmt (Nxt, Result);
+                  Cur := Nxt;
+
+               else
+                  L := List_Containing (Cur);
+                  P := Parent (Cur);
+
+                  if Nkind (P) in N_Accept_Statement
+                                | N_Block_Statement
+                                | N_Entry_Body
+                                | N_Package_Body
+                                | N_Subprogram_Body
+                                | N_Task_Body
+                    and then L = Declarations (P)
+                  then
+                     if Present (Handled_Statement_Sequence (P)) then
+                        Append_Elmt (Handled_Statement_Sequence (P), Result);
+                     end if;
+
+                     exit;
+
+                  elsif Nkind (P) = N_Extended_Return_Statement
+                    and then L = Return_Object_Declarations (P)
+                  then
+                     if Present (Handled_Statement_Sequence (P)) then
+                        Append_Elmt (Handled_Statement_Sequence (P), Result);
+                     end if;
+
+                     exit;
+
+                  elsif Nkind (P) = N_Package_Specification
+                    and then L = Visible_Declarations (P)
+                    and then not Is_Empty_List (Private_Declarations (P))
+                  then
+                     Cur := First (Private_Declarations (P));
+                     Append_Elmt (Cur, Result);
+
+                  elsif Nkind (P) in N_Compound_Statement | N_Freeze_Entity
+                    and then Is_List_Member (P)
+                  then
+                     Cur := P;
+
+                  else
+                     exit;
+                  end if;
+               end if;
+            end loop;
+
+            return Result;
+         end Following;
+
+         ----------------
+         -- First_Part --
+         ----------------
+
+         function First_Part (M : Node_Id; Set : Elist_Id) return Node_Id is
+            Part : Node_Id := Empty;
+            Rest : Boolean := False;
+
+            function Visit (Nod : Node_Id) return Traverse_Result;
+            --  Note references to Set outside Part
+
+            -----------
+            -- Visit --
+            -----------
+
+            function Visit (Nod : Node_Id) return Traverse_Result is
+            begin
+               if Nod = Part then
+                  return Skip;
+
+               elsif Is_Entity_Name (Nod)
+                 and then Present (Entity (Nod))
+                 and then Contains (Set, Entity (Nod))
+               then
+                  Rest := True;
+                  return Abandon;
+
+               --  Actions held in semantic fields
+
+               elsif Nkind (Nod) = N_If_Expression
+                 and then (References_Any_List (Then_Actions (Nod), Set)
+                            or else
+                           References_Any_List (Else_Actions (Nod), Set))
+               then
+                  Rest := True;
+                  return Abandon;
+
+               elsif Nkind (Nod) in N_Elsif_Part | N_Iteration_Scheme
+                 and then References_Any_List (Condition_Actions (Nod), Set)
+               then
+                  Rest := True;
+                  return Abandon;
+               end if;
+
+               return OK;
+            end Visit;
+
+            procedure Search is new Traverse_Proc (Visit);
+
+         --  Start of processing for First_Part
+
+         begin
+            case Nkind (M) is
+               when N_If_Statement =>
+                  Part := Condition (M);
+
+               when N_Case_Statement =>
+                  Part := Expression (M);
+
+               when N_Loop_Statement =>
+                  if Present (Iteration_Scheme (M))
+                    and then Present
+                               (Loop_Parameter_Specification
+                                  (Iteration_Scheme (M)))
+                  then
+                     Part :=
+                       Discrete_Subtype_Definition
+                         (Loop_Parameter_Specification
+                            (Iteration_Scheme (M)));
+                  end if;
+
+               when others =>
+                  null;
+            end case;
+
+            if No (Part) then
+               return Empty;
+            end if;
+
+            Search (M);
+
+            return (if Rest then Empty else Part);
+         end First_Part;
+
+      --  Start of processing for Window
+
+      begin
+         if Base_Counts.Get (Start) >= 0 then
+            return Windows.Get (Start);
+         end if;
+
+         loop
+            if Is_List_Member (N) and then Is_Boundary (N) then
+               B := N;
+               exit;
+
+            --  The value of an allocator designates a new block, into which
+            --  the value of its expression is copied: it holds no reference
+            --  derived from Start.
+
+            elsif Nkind (N) = N_Allocator then
+               Copied := True;
+            end if;
+
+            Par := Parent (N);
+
+            --  Likewise the result of a function call, a new object, unless
+            --  it may designate a part of an actual (see Result_May_Refer)
+
+            if Nkind (Par) = N_Function_Call
+              and then N /= Name (Par)
+              and then not Result_May_Refer (Par)
+            then
+               Copied := True;
+            end if;
+
+            if No (Par) then
+               Base_Counts.Set (Start, 0);
+               Windows.Set (Start, No_Elist);
+               return No_Elist;
+
+            elsif (Nkind (Par) in N_Elsif_Part
+                                | N_Exit_Statement
+                                | N_If_Statement
+                                | N_Iteration_Scheme
+                    and then N = Condition (Par))
+              or else (Nkind (Par) = N_Case_Statement
+                        and then N = Expression (Par))
+              or else (Nkind (Par) = N_Loop_Parameter_Specification
+                        and then N = Discrete_Subtype_Definition (Par))
+
+              --  The condition of the access check of a value of the access
+              --  type of an optional wrapper: the value read from the block
+              --  is only compared with null (the dereferences of that value
+              --  that rely on the check either have no call that may execute
+              --  user code in their window, or check again when they pin
+              --  their block, see Pin_Dereference)
+
+              or else (Nkind (Par) = N_Raise_Constraint_Error
+                        and then N = Condition (Par)
+                        and then Nkind (N) = N_Op_Eq
+                        and then Nkind (Right_Opnd (N)) = N_Null
+                        and then Present (Etype (Left_Opnd (N)))
+                        and then Is_Access_Type (Etype (Left_Opnd (N)))
+                        and then Is_Optional_Wrapper_Access
+                                   (Base_Type (Etype (Left_Opnd (N)))))
+            then
+               Res := New_Elmt_List;
+               Append_Elmt (N, Res);
+
+               if Nkind (Par) in N_Elsif_Part | N_Iteration_Scheme
+                 and then Present (Condition_Actions (Par))
+               then
+                  declare
+                     Act : Node_Id := First (Condition_Actions (Par));
+                  begin
+                     while Present (Act) loop
+                        Append_Elmt (Act, Res);
+                        Next (Act);
+                     end loop;
+                  end;
+               end if;
+
+               Base_Counts.Set (Start, List_Length (Res));
+               Windows.Set (Start, Res);
+               return Res;
+            end if;
+
+            N := Par;
+         end loop;
+
+         Res := New_Elmt_List;
+         Append_Elmt (B, Res);
+         Base := 1;
+
+         Carr := (if Copied then Empty else Declared_Carrier (B));
+
+         if Present (Carr) then
+
+            --  A source object of a package specification that may hold a
+            --  reference can be used anywhere
+
+            if Nkind (Parent (B)) = N_Package_Specification
+              and then Comes_From_Source (Carr)
+            then
+               Base_Counts.Set (Start, 0);
+               Windows.Set (Start, No_Elist);
+               return No_Elist;
+            end if;
+
+            Follow := Following (B);
+
+            --  An object of an elementary type made by the compiler holds a
+            --  reference only as a fact (see Is_Fact_Value and Has_Fact_Use),
+            --  which an access to a block may rely upon: the window extends
+            --  to the last statement or declaration that refers to the fact
+            --  (or to a subtype or another fact declared from it) and that
+            --  accesses a block (contains a dereference of a value of the
+            --  access type of an optional wrapper), and includes everything
+            --  in between.
+
+            if Present (Etype (Carr))
+              and then Is_Elementary_Type (Etype (Carr))
+              and then not Is_Access_Type (Etype (Carr))
+            then
+               if Is_Fact_Value (B) and then Has_Fact_Use (Carr, Follow) then
+                  Set := New_Elmt_List;
+                  Append_Elmt (Carr, Set);
+                  Last := 0;
+                  Pos  := 0;
+
+                  Elmt := First_Elmt (Follow);
+                  while Present (Elmt) loop
+                     Pos := Pos + 1;
+
+                     if References_Any (Node (Elmt), Set) then
+                        if Nkind (Node (Elmt)) in N_Full_Type_Declaration
+                                                | N_Object_Declaration
+                                                | N_Subtype_Declaration
+                        then
+                           Append_Elmt
+                             (Defining_Identifier (Node (Elmt)), Set);
+                        end if;
+
+                        if Contains_Block_Access (Node (Elmt)) then
+                           Last := Pos;
+                        end if;
+                     end if;
+
+                     Next_Elmt (Elmt);
+                  end loop;
+
+                  Pos  := 0;
+                  Elmt := First_Elmt (Follow);
+                  while Present (Elmt) and then Pos < Last loop
+                     Pos := Pos + 1;
+                     Append_Elmt (Node (Elmt), Res);
+                     Next_Elmt (Elmt);
+                  end loop;
+               end if;
+
+               Base_Counts.Set (Start, Base);
+               Windows.Set (Start, Res);
+               return Res;
+            end if;
+
+            Set := New_Elmt_List;
+            Append_Elmt (Carr, Set);
+            Last := 0;
+            Pos  := 0;
+
+            Elmt := First_Elmt (Follow);
+            while Present (Elmt) loop
+               Pos := Pos + 1;
+
+               if References_Any (Node (Elmt), Set) then
+                  Last := Pos;
+                  Last_Part := First_Part (Node (Elmt), Set);
+                  Carr := Declared_Carrier (Node (Elmt));
+
+                  if Present (Carr) and then not Contains (Set, Carr) then
+                     Append_Elmt (Carr, Set);
+                  end if;
+               end if;
+
+               Next_Elmt (Elmt);
+            end loop;
+
+            --  The statements and declarations up to the last one that refers
+            --  to an object of Set are included whole, except the last one,
+            --  if the references are only in the part that it evaluates first
+
+            Pos  := 0;
+            Elmt := First_Elmt (Follow);
+            while Present (Elmt) and then Pos < Last loop
+               Pos := Pos + 1;
+
+               if Pos = Last and then Present (Last_Part) then
+                  Append_Elmt (Last_Part, Res);
+               else
+                  Append_Elmt (Node (Elmt), Res);
+               end if;
+
+               Next_Elmt (Elmt);
+            end loop;
+
+            Carrier_Sets.Set (Start, Set);
+         end if;
+
+         Base_Counts.Set (Start, Base);
+         Windows.Set (Start, Res);
+         return Res;
+      end Window;
+
+      --  Local variables
+
+      Unit_Total : Nat;
+
+   --  Start of processing for Verify_Pins
+
+   begin
+      if not Null_Inclusions_Used
+        or else Operating_Mode /= Generate_Code
+        or else Serious_Errors_Detected > 0
+      then
+         return;
+      end if;
+
+      for U in Main_Unit .. Last_Unit loop
+         if Present (Cunit (U))
+           and then In_Extended_Main_Source_Unit (Cunit (U))
+         then
+            Counts   := (others => 0);
+            Rejected := No_Elist;
+            Verify_Tree (Cunit (U));
+
+            if Debug_Flag_Underscore_OO then
+               Unit_Total := 0;
+
+               for V in Verdict loop
+                  Unit_Total := Unit_Total + Counts (V);
+               end loop;
+
+               Write_Str ("optional dereferences of ");
+               Write_Unit_Name (Unit_Name (U));
+               Write_Str (":");
+               Write_Int (Unit_Total);
+               Write_Eol;
+
+               for V in Verdict loop
+                  Write_Str ("  ");
+                  Write_Str
+                    (case V is
+                        when V_Pinned           => "pinned",
+                        when V_E1               => "elided E1 (no call)",
+                        when V_E2               => "elided E2 (by-copy actual)",
+                        when V_Copy_In          => "elided copy-in",
+                        when V_E5               => "elided E5 (sequenced)",
+                        when V_Null_Check       => "elided null check",
+                        when V_Fresh            => "elided fresh temporary",
+                        when V_Facts            => "elided facts",
+                        when V_No_Region_Needed => "no region needed",
+                        when V_Support          => "type support",
+                        when V_Suppressed       => "suppressed",
+                        when V_Not_A_Reference  => "not a reference",
+                        when V_Rejected         => "rejected");
+                  Write_Str (": ");
+                  Write_Int (Counts (V));
+                  Write_Eol;
+               end loop;
+
+               if Present (Rejected) then
+                  declare
+                     Elmt : Elmt_Id := First_Elmt (Rejected);
+                  begin
+                     while Present (Elmt) loop
+                        Write_Str ("  rejected at ");
+                        Write_Location (Sloc (Node (Elmt)));
+                        Write_Eol;
+                        Next_Elmt (Elmt);
+                     end loop;
+                  end;
+               end if;
+            end if;
+         end if;
+      end loop;
+   end Verify_Pins;
 
    ----------------------
    -- Wrap_Pinned_Loop --

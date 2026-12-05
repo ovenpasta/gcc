@@ -251,6 +251,14 @@ package Optional_Objects is
    --  its cleanup when the scope is left by an exception, or No_List if
    --  there are none.
 
+   procedure Establish_Deferred_Pin_Region (N : Node_Id);
+   --  Called at the start of the expansion of construct N. If N is a
+   --  declaration, an assignment or a procedure call statement that contains
+   --  dereferences for which no region could be established when they were
+   --  expanded (see Establish_Pin_Region), and no transient scope is open,
+   --  establish a transient scope for N (it is then processed by Process_
+   --  Pin_Region at the end of the expansion of N).
+
    procedure Establish_Pin_Region (N : Node_Id);
    --  Called when N, the dereference P._p.all of the value of an optional
    --  object (or of another value of the access type of an optional
@@ -258,6 +266,11 @@ package Optional_Objects is
    --  suppressed, establish a transient scope for the construct that
    --  contains N (its region, see Process_Pin_Region): the statement, the
    --  declaration or the condition, looking through declare expressions.
+   --  If this is not possible, N is marked so that the region is
+   --  established later, for the construct that contains N, or judged by
+   --  the verifier (see Verify_Pins). Also called when N is an expression
+   --  with actions, after its analysis, for the dereferences of its actions
+   --  and expression that could not get a region while its scope was open.
 
    procedure Expand_Optional_Assignment (N : Node_Id);
    --  Expand assignment statement N, whose target is of an optional wrapper
@@ -302,6 +315,12 @@ package Optional_Objects is
    procedure Expand_Optional_Equality (N : Node_Id);
    --  Expand node N, an equality operator whose operands are of an optional
    --  wrapper type, possibly with one null operand.
+
+   function Has_Actions (N : Node_Id) return Boolean;
+   --  True if expression N contains actions (of a short-circuit control
+   --  form, an if or case expression or an expression with actions), where
+   --  the expansion (for example the regions of the interference check) may
+   --  have moved calls
 
    function Has_Optional_Dereference (N : Node_Id) return Boolean;
    --  True if N is a name that denotes a part of the value of an optional
@@ -496,6 +515,20 @@ package Optional_Objects is
    --  Legal_Null_Inclusion): unless already done, check its legality and on
    --  success rewrite it as a reference to the optional wrapper of its type.
 
+   function Pin_Adjusted_Parts
+     (Typ   : Entity_Id;
+      Stmts : List_Id) return List_Id;
+   --  Stmts are the statements of the deep adjustment procedure of type Typ
+   --  (see Exp_Ch7.Make_Deep_Proc), whose formal V is a copy made bitwise of
+   --  a value. If Typ (not an optional wrapper) has optional parts and its
+   --  adjustment may execute user code, return Stmts preceded by the pins
+   --  (on the group stack) of the blocks that V owns directly, which are
+   --  still those of the source of the copy, and followed by their removal
+   --  (also if Stmts propagate an exception); otherwise return Stmts. A user
+   --  Adjust of a part could otherwise release a block of the source (the
+   --  copy would then be made from freed memory), as the generated Adjust of
+   --  an optional wrapper prevents for the blocks of its source.
+
    procedure Pin_Iterator_Name (Decl : Node_Id);
    --  Called by Sem_Ch5.Analyze_Iterator_Specification after the insertion
    --  and analysis of Decl, the renaming of the name of an iterator
@@ -581,6 +614,16 @@ package Optional_Objects is
    --  enclosing construct applies to the designated value (with an access
    --  check when P is null).
 
+   function Rewrite_Optional_Membership (N : Node_Id) return Boolean;
+   --  N is a membership test whose left operand has been analyzed and whose
+   --  right operand is a subtype mark. If the left operand is of an optional
+   --  wrapper type and the subtype mark denotes the designated type (or a
+   --  subtype of it without constraint or predicate), rewrite N as L /= null
+   --  (L = null for not in), analyze it and return True: the subtype
+   --  excludes null and every value of the designated type satisfies it (AI22-
+   --  0152-1, 4.5.2(28)). For another subtype of the designated type, report
+   --  that it is not yet supported and return True. Otherwise return False.
+
    function Source_May_Be_Owned (N : Node_Id) return Boolean;
    --  N is an assignment statement whose target is of a type with optional
    --  subcomponents. Return True if its source may lie in storage owned by
@@ -596,6 +639,47 @@ package Optional_Objects is
    --  image or stream attributes of a type with optional parts that are not
    --  supported (see Check_Optional_Attribute). In an instance, it is then
    --  expanded as raising Program_Error.
+
+   procedure Verify_Pins;
+   --  The verifier of the interference check, called after the expansion of
+   --  the main unit (with its spec and subunits), if it uses null
+   --  inclusions and code is generated. Every dereference of a value of the
+   --  access type of an optional wrapper in the final tree must be in one of
+   --  these states (the decisions of the regions are recorded in a table
+   --  keyed by the node of the dereference, see Optional_Objects body):
+
+   --    * pinned: it has the shape built by Pin_Dereference (or was pinned
+   --      before the construct), the pointer pinned is read from the
+   --      optional object where the pin is taken, and the pin is not removed
+   --      before the end of the window of the dereference (see below);
+
+   --    * elided, with a recorded reason whose argument is local to the
+   --      dereference (an actual passed by copy for the only call of its
+   --      window, checked again; the copy in of such an actual; a sequenced
+   --      operand; a null check; a block owned by a temporary; a fact of a
+   --      region whose other dereferences are elided);
+
+   --    * no region needed, judged by the verifier itself: the window of the
+   --      dereference (the code that runs while the references derived from
+   --      it can be used: the enclosing statement or declaration, extended to
+   --      the later uses of the objects made from it, or the condition, case
+   --      selector or loop range whose value is an elementary copy) contains
+   --      no call that may execute user code (the same classification as
+   --      the regions: Call_May_Run_User_Code). This is also checked again
+   --      for the dereferences of regions without such calls;
+
+   --    * type support: in the subprograms of an optional wrapper (or the
+   --      release procedure of its access type), which pin explicitly;
+
+   --    * not a reference: the address of a block computed for the pin
+   --      table, or a block being initialized by its allocation;
+
+   --    * suppressed: the interference check is suppressed there.
+
+   --  Any other dereference is an error: "optional object used in a
+   --  construct where interference cannot be checked (not yet supported)".
+   --  With -gnatd_O, the number of dereferences in each state is listed for
+   --  each unit, with the location of the rejected ones.
 
    function Wrapper_Component_Name return Name_Id;
    --  Return the name of the component of optional wrappers ("_p"), which

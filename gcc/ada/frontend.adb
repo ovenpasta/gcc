@@ -42,6 +42,7 @@ with Live;           use Live;
 with Namet;          use Namet;
 with Nlists;         use Nlists;
 with Opt;            use Opt;
+with Optional_Objects; use Optional_Objects;
 with Osint;
 with Par;
 with Prep;
@@ -489,6 +490,13 @@ begin
 
             if Operating_Mode = Generate_Code and not CodePeer_Mode then
                Remove_Ignored_Ghost_Code;
+            end if;
+
+            --  GNAT extension (AI22-0152-1): verify that the dereferences of
+            --  optional objects are protected by the interference check
+
+            if Operating_Mode = Generate_Code then
+               Verify_Pins;
             end if;
 
             --  At this stage we can unnest subprogram bodies if required

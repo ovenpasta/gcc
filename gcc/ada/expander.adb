@@ -178,6 +178,13 @@ package body Expander is
          begin
             Debug_A_Entry ("expanding  ", N);
 
+            --  GNAT extension (AI22-0152-1): region of the interference check
+            --  for dereferences analyzed before the construct
+
+            if Optional_Objects_Used then
+               Establish_Deferred_Pin_Region (N);
+            end if;
+
             --  Processing depends on node kind. For full details on the
             --  expansion activity required in each case, see bodies of
             --  corresponding expand routines.

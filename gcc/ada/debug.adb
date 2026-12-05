@@ -179,7 +179,7 @@ package body Debug is
    --  d_L  Output trace information on elaboration checking
    --  d_M  Ignore Source_File_Name and Source_File_Name_Project pragmas
    --  d_N
-   --  d_O
+   --  d_O  List the states of the dereferences of optional objects
    --  d_P  Disable runtime check for null prefix of prefixed subprogram call
    --  d_Q
    --  d_R  For LLVM, dump the representation of records
@@ -1050,6 +1050,14 @@ package body Debug is
    --       causes output to be generated showing each call or instantiation as
    --       it is checked, and the progress of the recursive trace through
    --       elaboration calls at compile time.
+
+   --  d_O  GNAT extension (AI22-0152-1): list, for each unit of the main
+   --       extended source unit, the number of dereferences of values of the
+   --       access types of optional wrappers in each state of the verifier of
+   --       the interference check (pinned, elided with the reason, no region
+   --       needed, type support, suppressed, not a reference, rejected), and
+   --       the location of the rejected ones (see Optional_Objects.Verify_
+   --       Pins).
 
    --  d_P  For prefixed subprogram calls with an access-type prefix, disable
    --       the generation of a null-excluding runtime check on the prefix,

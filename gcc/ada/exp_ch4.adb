@@ -5715,6 +5715,15 @@ package body Exp_Ch4 is
    --  Start of processing for Expand_N_Expression_With_Actions
 
    begin
+      --  GNAT extension (AI22-0152-1): the dereferences of optional objects
+      --  in a declare expression get the region of the enclosing construct,
+      --  which can be established only now that the scope of the declare
+      --  expression is closed.
+
+      if Optional_Objects_Used then
+         Establish_Pin_Region (N);
+      end if;
+
       --  Do not evaluate the expression when it denotes an entity because the
       --  expression_with_actions node will be replaced by the reference.
 
