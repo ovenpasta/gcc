@@ -4877,6 +4877,7 @@ package body Sem_Ch5 is
               and then No (Elsif_Parts (P))
               and then No (Else_Statements (P))
               and then Is_OK_Static_Expression (Condition (P))
+              and then Compile_Time_Known_Value (Condition (P))
               and then Is_True (Expr_Value (Condition (P)))
               and then not Is_Simple_Case (Condition (P))
             then

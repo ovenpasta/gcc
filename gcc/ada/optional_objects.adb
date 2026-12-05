@@ -36,6 +36,7 @@ with Exp_Ch4;        use Exp_Ch4;
 with Exp_Ch7;        use Exp_Ch7;
 with Exp_Tss;        use Exp_Tss;
 with Exp_Util;       use Exp_Util;
+with Freeze;         use Freeze;
 with GNAT.HTable;
 with Ghost;          use Ghost;
 with Lib;            use Lib;
@@ -625,6 +626,44 @@ package body Optional_Objects is
         and then not In_Ignored_Ghost_Scope (W)
       then
          Append_Freeze_Actions (Typ, Make_Wrapper_Bodies (W));
+      end if;
+
+      --  Typ is an optional wrapper whose bodies are not built yet (they
+      --  are built when the designated type is frozen, which may be much
+      --  later): its subprograms are frozen with it, so that they can be
+      --  called from code placed between the two (for example the body of
+      --  an instance inlined with -gnatN, whose predefined equality calls
+      --  the equality of the wrapper).
+
+      if Is_Optional_Wrapper (Typ)
+        and then not Bodies_Built (Typ)
+        and then not In_Ignored_Ghost_Scope (Typ)
+      then
+         declare
+            type Subps is array (1 .. 4) of Entity_Id;
+
+            Ptr : constant Entity_Id := Optional_Access_Type (Typ);
+            L   : List_Id;
+         begin
+            for S of Subps'(Optional_Wrapper_Adjust (Typ),
+                            Optional_Wrapper_Finalize (Typ),
+                            Optional_Wrapper_Equality (Typ),
+                            (if Present (Ptr)
+                             then Optional_Wrapper_Release (Ptr)
+                             else Empty))
+            loop
+               if Present (S)
+                 and then Has_Delayed_Freeze (S)
+                 and then not Is_Frozen (S)
+               then
+                  L := Freeze_Entity (S, Parent (Typ));
+
+                  if Present (L) and then not Is_Empty_List (L) then
+                     Append_Freeze_Actions (Typ, L);
+                  end if;
+               end if;
+            end loop;
+         end;
       end if;
    end Build_Pending_Wrapper_Bodies;
 
@@ -6312,6 +6351,36 @@ package body Optional_Objects is
       if No (W) then
          Decl := Insertion_Point (Context);
          Scop := Wrapper_Scope (Decl);
+
+         --  In the body of a task or protected type (whose scope is the
+         --  type, see Wrapper_Scope), the wrapper of a type declared outside
+         --  the body is declared before the body, in the declarative region
+         --  of the type: it may be used there after the body, and the body
+         --  of a task becomes a procedure.
+
+         declare
+            P : Node_Id := Decl;
+         begin
+            while Present (P)
+              and then Nkind (P) not in N_Entry_Body
+                                      | N_Package_Body
+                                      | N_Package_Specification
+                                      | N_Protected_Body
+                                      | N_Subprogram_Body
+                                      | N_Task_Body
+            loop
+               P := Parent (P);
+            end loop;
+
+            if Present (P)
+              and then Nkind (P) in N_Protected_Body | N_Task_Body
+              and then Is_List_Member (P)
+              and then Present (Parent (Typ))
+              and then not Is_Ancestor_Node (P, Parent (Typ))
+            then
+               Decl := P;
+            end if;
+         end;
 
          --  The declarations are analyzed in the scope of the declarative
          --  region that contains Decl.
