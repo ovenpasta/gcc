@@ -877,6 +877,12 @@ package body System.Optional_Pins is
    --  table, the mode is first switched to the shared mode (see Switch_To_
    --  Shared). Raise Storage_Error if the switch cannot allocate memory.
 
+   pragma Inline (Enter_Sequential);
+
+   function Enter_Sequential_Slow return Boolean;
+   --  The part of Enter_Sequential that is not inlined: the first operation
+   --  of the program, a switch in progress, another owner
+
    procedure Leave_Sequential;
    pragma Inline (Leave_Sequential);
    --  Clear Seq_Busy
@@ -1014,6 +1020,32 @@ package body System.Optional_Pins is
    ----------------------
 
    function Enter_Sequential return Boolean is
+      Ignore : Unsigned_8;
+   begin
+      --  The common case, inlined in the operations: the mode is sequential
+      --  and the current thread owns the sequential table (as below)
+
+      if Load_8 (Mode'Address, Acquire) = Mode_Sequential
+        and then Load_Address (Seq_Owner'Address, Acquire) =
+                   To_Integer (Pin_Count'Address)
+      then
+         Ignore := Exchange_8 (Seq_Busy'Address, 1, Seq_Cst);
+
+         if Load_8 (Mode'Address, Seq_Cst) = Mode_Sequential then
+            return True;
+         end if;
+
+         Store_8 (Seq_Busy'Address, 0, Release);
+      end if;
+
+      return Enter_Sequential_Slow;
+   end Enter_Sequential;
+
+   ---------------------------
+   -- Enter_Sequential_Slow --
+   ---------------------------
+
+   function Enter_Sequential_Slow return Boolean is
       Me       : constant Integer_Address := To_Integer (Pin_Count'Address);
       Expected : aliased Integer_Address;
       M        : Unsigned_8;
@@ -1067,7 +1099,7 @@ package body System.Optional_Pins is
                Store_8 (Seq_Busy'Address, 0, Release);
          end case;
       end loop;
-   end Enter_Sequential;
+   end Enter_Sequential_Slow;
 
    ----------------------
    -- Leave_Sequential --
