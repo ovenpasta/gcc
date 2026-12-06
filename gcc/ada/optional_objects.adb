@@ -11221,6 +11221,42 @@ package body Optional_Objects is
                      end loop;
                   end if;
 
+                  --  (or in the actions to be inserted after it: the
+                  --  statements of an aggregate built in place in a
+                  --  transient scope, Exp_Aggr.Convert_Aggr_In_Object_Decl,
+                  --  which Store_After_Actions_In_Scope would put the
+                  --  unpins before, review 10 fuzz seed 1001866)
+
+                  declare
+                     Acts : constant List_Id :=
+                       Scope_Stack.Table (Scop).Actions_To_Be_Wrapped (After);
+                     X     : Node_Id;
+                     E     : Elmt_Id := First_Elmt (L);
+                  begin
+                     if No (Last)
+                       and then Present (Acts)
+                       and then not Is_Empty_List (Acts)
+                     then
+                        while Present (E) loop
+                           X := Node (E);
+                           while Present (X)
+                             and then not (Is_List_Member (X)
+                                            and then List_Containing (X) =
+                                                       Acts)
+                           loop
+                              X := Parent (X);
+                           end loop;
+
+                           if Present (X) then
+                              Last := Nlists.Last (Acts);
+                              exit;
+                           end if;
+
+                           Next_Elmt (E);
+                        end loop;
+                     end if;
+                  end;
+
                   if Present (Last) then
                      Insert_List_After_And_Analyze (Last, Unpins);
                   else
