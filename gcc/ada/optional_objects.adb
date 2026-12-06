@@ -215,6 +215,57 @@ package body Optional_Objects is
    --  taken as such expressions, so that the dereferences of a name are all
    --  pinned or none is.
 
+   function Is_Inline_Discriminant_Check (N : Node_Id) return Boolean;
+   --  True if N is the expression with actions built by Inline_Discriminant_
+   --  Check (or a copy of it): (do [constraint_error when ...
+   --  "discriminant check failed"] in P'Reference)
+
+   function Is_Reevaluable (E : Node_Id) return Boolean;
+   --  True if name E can be evaluated again, with the same result unless a
+   --  discriminant on which it depends has changed: an object, or a
+   --  component of such a name (possibly through the inline check of a
+   --  discriminant-dependent component, see Inline_Discriminant_Check),
+   --  indexed by static values only
+
+   function Make_Variant_Check (Sel : Node_Id) return Node_Id;
+   --  Sel is a selected component that needs a discriminant check and whose
+   --  prefix can be evaluated again (Is_Reevaluable). Return the check
+   --  [constraint_error when Check (Prefix (Sel)) "discriminant check
+   --  failed"], built on a copy of the prefix as by Checks.Generate_
+   --  Discriminant_Check.
+
+   function Make_Variant_Rechecks (Ptr : Node_Id) return List_Id;
+   --  Ptr is the name of the pointer of an optional object (P._p). Return
+   --  the discriminant checks of the components of the name, from its root
+   --  or from its innermost dereference, that depend on a discriminant that
+   --  may change (see Needs_Variant_Recheck), outermost first; No_List if
+   --  one of them cannot be built (its prefix cannot be evaluated again).
+
+   function Needs_Variant_Recheck (Sel : Node_Id) return Boolean;
+   --  True if Sel is a selected component of a component that depends on a
+   --  discriminant (with a discriminant checking function) whose prefix
+   --  has a subtype that is not constrained: the discriminant may change
+   --  between the check of the component and its use (RM 3.7.2(4)).
+
+   procedure Undo_Inline_Check (Sel : Node_Id);
+   --  If Sel is a selected component C of an optional wrapper type made with
+   --  an inline discriminant check (see Inline_Discriminant_Check) that is
+   --  dereferenced (Sel._p.all), move the check back into the actions of the
+   --  enclosing construct: the pointer is read where it is pinned, and the
+   --  pin checks the discriminant again (see Pin_Dereference). The access
+   --  check of the dereference would otherwise capture the pointer by
+   --  renaming its component before the call.
+
+   function Contains_Inline_Check (N : Node_Id) return Boolean;
+   --  True if name N goes through the inline check of a discriminant-
+   --  dependent component (see Inline_Discriminant_Check)
+
+   function Has_Pin_Shape (D : Node_Id) return Boolean;
+   --  True if the prefix of dereference D has the shape built by Pin_
+   --  Dereference: (do Tmp : constant TNIR := P; ... Pin (Tmp.all'Address);
+   --  ... in Tmp) (also a copy of a dereference pinned for a loop of an
+   --  expression, see Pin_Iterator_Name, made after the pin)
+
    function Is_Known_Safe_Type (T : Entity_Id) return Boolean;
    --  True if T is one of the language-defined types with controlled parts
    --  whose operations (copy, finalization, equality, the subprograms of
@@ -2639,6 +2690,34 @@ package body Optional_Objects is
       Ignore := Check_Wrapped_Type (Full_T, Sloc (W));
    end Complete_Optional_Wrapper;
 
+   ---------------------------
+   -- Contains_Inline_Check --
+   ---------------------------
+
+   function Contains_Inline_Check (N : Node_Id) return Boolean is
+      X : Node_Id := N;
+   begin
+      loop
+         case Nkind (X) is
+            when N_Explicit_Dereference =>
+               if Is_Inline_Discriminant_Check (Prefix (X)) then
+                  return True;
+               end if;
+
+               X := Prefix (X);
+
+            when N_Indexed_Component
+               | N_Selected_Component
+               | N_Slice
+            =>
+               X := Prefix (X);
+
+            when others =>
+               return False;
+         end case;
+      end loop;
+   end Contains_Inline_Check;
+
    -------------------------
    -- Contains_Unregioned --
    -------------------------
@@ -3949,7 +4028,12 @@ package body Optional_Objects is
                       Make_Null (Loc)));
          else
             if Pins_Enabled then
-               Remove_Side_Effects (Lhs);
+               if not (Contains_Inline_Check (Lhs)
+                        and then Is_Reevaluable (Lhs))
+               then
+                  Remove_Side_Effects (Lhs);
+               end if;
+
                Insert_Action (N,
                  Make_Release_Check
                    (Make_Component_Ref (New_Copy_Tree (Lhs))),
@@ -3969,9 +4053,15 @@ package body Optional_Objects is
          return;
       end if;
 
-      --  The target is evaluated twice below
+      --  The target is evaluated twice below (a name that goes through the
+      --  inline check of a discriminant-dependent component is evaluated
+      --  again, with the check: the copy of the source may execute user
+      --  code that changes the discriminant, see Inline_Discriminant_Check)
 
-      Remove_Side_Effects (Lhs);
+      if not (Contains_Inline_Check (Lhs) and then Is_Reevaluable (Lhs))
+      then
+         Remove_Side_Effects (Lhs);
+      end if;
 
       Old_Id := Make_Temporary (Loc, 'P');
 
@@ -4017,7 +4107,10 @@ package body Optional_Objects is
       --  useless copy for a self assignment.
 
       else
-         Remove_Side_Effects (Rhs);
+         if not (Contains_Inline_Check (Rhs) and then Is_Reevaluable (Rhs))
+         then
+            Remove_Side_Effects (Rhs);
+         end if;
 
          New_Id := Make_Temporary (Loc, 'N');
 
@@ -4516,6 +4609,48 @@ package body Optional_Objects is
       end loop;
    end Has_Optional_Dereference;
 
+   -------------------
+   -- Has_Pin_Shape --
+   -------------------
+
+   function Has_Pin_Shape (D : Node_Id) return Boolean is
+      P   : constant Node_Id := Prefix (D);
+      Act : Node_Id;
+      Tmp : Entity_Id;
+   begin
+      if Nkind (P) /= N_Expression_With_Actions
+        or else not Is_Entity_Name (Expression (P))
+        or else No (Entity (Expression (P)))
+      then
+         return False;
+      end if;
+
+      Tmp := Entity (Expression (P));
+      Act := First (Actions (P));
+      while Present (Act) loop
+         if Nkind (Act) = N_Procedure_Call_Statement
+           and then Is_Entity_Name (Name (Act))
+           and then Is_RTE (Entity (Name (Act)), RE_Pin)
+           and then Present (Parameter_Associations (Act))
+           and then Nkind (First (Parameter_Associations (Act))) =
+                      N_Attribute_Reference
+           and then Nkind (Prefix (First (Parameter_Associations (Act)))) =
+                      N_Explicit_Dereference
+           and then Is_Entity_Name
+                      (Prefix (Prefix (First (Parameter_Associations (Act)))))
+           and then Entity
+                      (Prefix (Prefix (First (Parameter_Associations (Act)))))
+                    = Tmp
+         then
+            return True;
+         end if;
+
+         Next (Act);
+      end loop;
+
+      return False;
+   end Has_Pin_Shape;
+
    -----------------------
    -- Has_Pinnable_Part --
    -----------------------
@@ -4984,6 +5119,101 @@ package body Optional_Objects is
    begin
       return Frozen (Typ) and then Frozen (Base_Type (Typ));
    end Is_Fully_Frozen;
+
+   -------------------------------
+   -- Inline_Discriminant_Check --
+   -------------------------------
+
+   function Inline_Discriminant_Check (N : Node_Id) return Boolean is
+      Loc      : constant Source_Ptr := Sloc (N);
+      Comp_Typ : constant Entity_Id  := Etype (N);
+      EWA      : Node_Id;
+      New_Pref : Node_Id;
+      Pref     : Node_Id;
+      Ref_Type : Entity_Id;
+      U        : Entity_Id;
+
+   begin
+      if not Pins_Enabled
+        or else No (Comp_Typ)
+        or else not Needs_Variant_Recheck (N)
+      then
+         return False;
+      end if;
+
+      U := Underlying_Type (Base_Type (Comp_Typ));
+
+      if No (U)
+        or else not (Is_Optional_Wrapper (U)
+                      or else Has_Optional_Component (U))
+      then
+         return False;
+
+      --  The pointer of an optional component (N._p): the check is made in
+      --  the actions as usual, and again where the pointer is read if it is
+      --  pinned (see Pin_Dereference). If the dereference is not pinned, no
+      --  call that may execute user code comes between the check and the
+      --  use of the pointer (see Verify_Pins).
+
+      elsif Nkind (Parent (N)) = N_Selected_Component
+        and then Prefix (Parent (N)) = N
+        and then Chars (Selector_Name (Parent (N))) = Wrapper_Component_Name
+      then
+         return False;
+      end if;
+
+      --  A name that may have side effects is evaluated first (as by
+      --  Generate_Discriminant_Check); the storage it denotes cannot be
+      --  released while it is in use (its dereferences of optional objects
+      --  are pinned), and it does not depend on a discriminant unless the
+      --  name goes through the inline check of an enclosing component, in
+      --  which case it is copied instead (see Is_Reevaluable): the verifier
+      --  rejects the renaming of such a name before a call.
+
+      --  The designated object of an optional object (X._p.all) is
+      --  dereferenced again too (both dereferences are pinned if a call
+      --  that may execute user code comes after them): the removal of the
+      --  side effects of the dereference would capture the pointer before
+      --  that call.
+
+      Pref := Prefix (N);
+
+      if Is_Reevaluable (Pref) then
+         null;
+      else
+         Force_Evaluation (Pref, Name_Req => True);
+         Pref := Prefix (N);
+      end if;
+
+      --  Generate:
+      --    type Ann is access all Typ;
+      --    ... (do
+      --            [constraint_error when Check (Pref)
+      --             "discriminant check failed"]
+      --         in Pref'Reference).all.C
+
+      Ref_Type := Make_Temporary (Loc, 'A');
+      Insert_Action (N,
+        Make_Full_Type_Declaration (Loc,
+          Defining_Identifier => Ref_Type,
+          Type_Definition     =>
+            Make_Access_To_Object_Definition (Loc,
+              All_Present        => True,
+              Subtype_Indication =>
+                New_Occurrence_Of (Etype (Pref), Loc))));
+
+      EWA :=
+        Make_Expression_With_Actions (Loc,
+          Actions    => New_List (Make_Variant_Check (N)),
+          Expression => Make_Null (Loc));
+      New_Pref := Relocate_Node (Pref);
+      Set_Expression (EWA, Make_Reference (Loc, New_Pref));
+
+      Rewrite (Pref, Make_Explicit_Dereference (Loc, Prefix => EWA));
+      Analyze_And_Resolve (EWA, Ref_Type, Suppress => All_Checks);
+      Analyze_And_Resolve (Pref, Etype (New_Pref), Suppress => All_Checks);
+      return True;
+   end Inline_Discriminant_Check;
 
    ------------------------
    -- Inlining_Prevented --
@@ -5472,6 +5702,27 @@ package body Optional_Objects is
         and then Is_Optional_Wrapper (Entity (N));
    end Is_Optional_Wrapper_Reference;
 
+   ----------------------------------
+   -- Is_Inline_Discriminant_Check --
+   ----------------------------------
+
+   function Is_Inline_Discriminant_Check (N : Node_Id) return Boolean is
+      A : Node_Id;
+   begin
+      if Nkind (N) /= N_Expression_With_Actions
+        or else Nkind (Expression (N)) /= N_Reference
+        or else List_Length (Actions (N)) /= 1
+      then
+         return False;
+      end if;
+
+      A := First (Actions (N));
+      return Nkind (A) = N_Raise_Constraint_Error
+        and then Reason (A) =
+                   UI_From_Int (RT_Exception_Code'Pos
+                                  (CE_Discriminant_Check_Failed));
+   end Is_Inline_Discriminant_Check;
+
    ------------------------
    -- Is_Known_Safe_Type --
    ------------------------
@@ -5817,6 +6068,57 @@ package body Optional_Objects is
 
       return False;
    end Is_Read_By_Value;
+
+   --------------------
+   -- Is_Reevaluable --
+   --------------------
+
+   function Is_Reevaluable (E : Node_Id) return Boolean is
+      X : Node_Id;
+   begin
+      case Nkind (E) is
+         when N_Expanded_Name
+            | N_Identifier
+         =>
+            return Present (Entity (E))
+              and then Is_Object (Entity (E))
+              and then not Treat_As_Volatile (Entity (E));
+
+         when N_Selected_Component =>
+            return Present (Etype (E))
+              and then not Treat_As_Volatile (Etype (E))
+              and then Is_Reevaluable (Prefix (E));
+
+         when N_Indexed_Component =>
+            X := First (Expressions (E));
+            while Present (X) loop
+               if not Compile_Time_Known_Value (X) then
+                  return False;
+               end if;
+
+               Next (X);
+            end loop;
+
+            return Is_Reevaluable (Prefix (E));
+
+         --  The inline check of a discriminant-dependent component, the
+         --  designated object of an optional object or of a constant made
+         --  by the compiler to hold a pointer (whose block is pinned if a
+         --  call that may execute user code follows, see Verify_Pins)
+
+         when N_Explicit_Dereference =>
+            return Is_Inline_Discriminant_Check (Prefix (E))
+              or else (Is_Optional_Dereference (E)
+                        and then Is_Reevaluable (Prefix (Prefix (E))))
+              or else (Is_Entity_Name (Prefix (E))
+                        and then Present (Entity (Prefix (E)))
+                        and then Ekind (Entity (Prefix (E))) = E_Constant
+                        and then not Comes_From_Source (Entity (Prefix (E))));
+
+         when others =>
+            return False;
+      end case;
+   end Is_Reevaluable;
 
    ---------------------
    -- Is_Risky_Actual --
@@ -7054,6 +7356,111 @@ package body Optional_Objects is
               Expression => Make_Null (Loc)))));
    end Make_Unpin_Statements;
 
+   ------------------------
+   -- Make_Variant_Check --
+   ------------------------
+
+   function Make_Variant_Check (Sel : Node_Id) return Node_Id is
+      Loc       : constant Source_Ptr := Sloc (Sel);
+      Pref      : constant Node_Id    := Prefix (Sel);
+      Orig_Comp : constant Entity_Id  :=
+        Original_Record_Component (Entity (Selector_Name (Sel)));
+      Discr_Fct : constant Entity_Id  :=
+        Discriminant_Checking_Func (Orig_Comp);
+      Args       : constant List_Id := New_List;
+      Discr      : Entity_Id;
+      Formal     : Entity_Id;
+      Pref_Type  : Entity_Id := Etype (Pref);
+      Real_Discr : Entity_Id;
+      Scomp      : Node_Id;
+
+   begin
+      --  As in Checks.Generate_Discriminant_Check
+
+      if Is_Tagged_Type (Scope (Orig_Comp)) then
+         Pref_Type := Scope (Orig_Comp);
+
+      elsif Is_Derived_Type (Pref_Type)
+        and then Number_Discriminants (Pref_Type) /=
+                 Number_Discriminants (Etype (Base_Type (Pref_Type)))
+      then
+         Pref_Type := Etype (Base_Type (Pref_Type));
+      end if;
+
+      Formal := First_Formal (Discr_Fct);
+      Discr  := First_Discriminant (Pref_Type);
+      while Present (Discr) loop
+         if Present (Corresponding_Discriminant (Discr))
+           and then Ekind (Pref_Type) = E_Record_Type
+           and then Present (Parent_Subtype (Pref_Type))
+         then
+            Real_Discr := Corresponding_Discriminant (Discr);
+         else
+            Real_Discr := Discr;
+         end if;
+
+         Scomp :=
+           Make_Selected_Component (Loc,
+             Prefix        =>
+               Unchecked_Convert_To (Pref_Type, New_Copy_Tree (Pref)),
+             Selector_Name => New_Occurrence_Of (Real_Discr, Loc));
+         Set_Etype (Scomp, Etype (Real_Discr));
+         Set_Analyzed (Scomp, True);
+         Append_To (Args, Convert_To (Etype (Formal), Scomp));
+
+         Next_Formal_With_Extras (Formal);
+         Next_Discriminant (Discr);
+      end loop;
+
+      return
+        Make_Raise_Constraint_Error (Loc,
+          Condition =>
+            Make_Function_Call (Loc,
+              Name                   => New_Occurrence_Of (Discr_Fct, Loc),
+              Parameter_Associations => Args),
+          Reason    => CE_Discriminant_Check_Failed);
+   end Make_Variant_Check;
+
+   ---------------------------
+   -- Make_Variant_Rechecks --
+   ---------------------------
+
+   function Make_Variant_Rechecks (Ptr : Node_Id) return List_Id is
+      Result : constant List_Id := New_List;
+      Q      : Node_Id := Ptr;
+   begin
+      loop
+         case Nkind (Q) is
+            when N_Selected_Component =>
+               if Needs_Variant_Recheck (Q) then
+                  if not Is_Reevaluable (Prefix (Q)) then
+                     return No_List;
+                  end if;
+
+                  Prepend_To (Result, Make_Variant_Check (Q));
+               end if;
+
+               Q := Prefix (Q);
+
+            when N_Indexed_Component
+               | N_Slice
+            =>
+               Q := Prefix (Q);
+
+            when N_Qualified_Expression
+               | N_Type_Conversion
+               | N_Unchecked_Type_Conversion
+            =>
+               Q := Expression (Q);
+
+            when others =>
+               exit;
+         end case;
+      end loop;
+
+      return Result;
+   end Make_Variant_Rechecks;
+
    -------------------------
    -- Make_Wrapper_Bodies --
    -------------------------
@@ -8072,6 +8479,30 @@ package body Optional_Objects is
       return False;
    end Needs_Optional_Conversion;
 
+   ---------------------------
+   -- Needs_Variant_Recheck --
+   ---------------------------
+
+   function Needs_Variant_Recheck (Sel : Node_Id) return Boolean is
+      Comp : Entity_Id;
+   begin
+      if Nkind (Sel) /= N_Selected_Component
+        or else not Is_Entity_Name (Selector_Name (Sel))
+        or else No (Entity (Selector_Name (Sel)))
+        or else Ekind (Entity (Selector_Name (Sel))) /= E_Component
+        or else No (Etype (Prefix (Sel)))
+        or else Is_Constrained (Etype (Prefix (Sel)))
+      then
+         return False;
+      end if;
+
+      Comp := Original_Record_Component (Entity (Selector_Name (Sel)));
+      return Present (Comp)
+        and then Present (Discriminant_Checking_Func (Comp))
+        and then not Is_Unchecked_Union
+                       (Implementation_Base_Type (Etype (Prefix (Sel))));
+   end Needs_Variant_Recheck;
+
    --------------------------
    -- Optional_Access_Type --
    --------------------------
@@ -8439,7 +8870,8 @@ package body Optional_Objects is
       Loc : constant Source_Ptr := Sloc (D);
       Ptr : constant Entity_Id  := Base_Type (Etype (P));
       Tmp : constant Entity_Id  := Make_Temporary (Loc, 'P');
-      Pin : List_Id;
+      Pin      : List_Id;
+      Rechecks : List_Id;
 
    begin
       --  Generate:
@@ -8517,17 +8949,30 @@ package body Optional_Objects is
       --  region) may have been followed by a call that released the value,
       --  and a shared or loop slot may be null too (if the first dereference
       --  of the name was not evaluated, or after an unpin), in which case
-      --  Tmp = Slot must not skip the check.
+      --  Tmp = Slot must not skip the check. It is made even if access
+      --  checks are suppressed at this point: the expander suppresses all
+      --  the checks (other than this one) in the code it makes for some
+      --  constructs (the component assignments of an aggregate, for
+      --  example), whose checks were made before, possibly before a call
+      --  that releases the value (the verifier relies on this check).
 
-      if not Access_Checks_Suppressed (Ptr) then
-         Prepend_To (Pin,
-           Make_Raise_Constraint_Error (Loc,
-             Condition =>
-               Make_Op_Eq (Loc,
-                 Left_Opnd  => New_Occurrence_Of (Tmp, Loc),
-                 Right_Opnd => Make_Null (Loc)),
-             Reason    => CE_Access_Check_Failed));
-      end if;
+      Prepend_To (Pin,
+        Make_Raise_Constraint_Error (Loc,
+          Condition =>
+            Make_Op_Eq (Loc,
+              Left_Opnd  => New_Occurrence_Of (Tmp, Loc),
+              Right_Opnd => Make_Null (Loc)),
+          Reason    => CE_Access_Check_Failed));
+
+      --  The discriminant checks of the components of the name of the
+      --  pointer that depend on a discriminant that may change are made
+      --  again too, for the same reason: a call that comes between the
+      --  checks made in the actions of the region and the pin could have
+      --  changed the discriminant, and the pointer would be read in the
+      --  storage of another variant (RM 3.7.2(4)). The verifier relies on
+      --  these checks as well.
+
+      Rechecks := Make_Variant_Rechecks (P);
 
       Prepend_To (Pin,
         Make_Object_Declaration (Loc,
@@ -8535,6 +8980,10 @@ package body Optional_Objects is
           Constant_Present    => True,
           Object_Definition   => New_Occurrence_Of (Ptr, Loc),
           Expression          => Relocate_Node (P)));
+
+      if Present (Rechecks) then
+         Prepend_List_To (Pin, Rechecks);
+      end if;
 
       Rewrite (P,
         Make_Expression_With_Actions (Loc,
@@ -9934,15 +10383,15 @@ package body Optional_Objects is
                     Name       => New_Occurrence_Of (Slot, Loc),
                     Expression => New_Occurrence_Of (R, Loc)))));
          begin
-            if not Access_Checks_Suppressed (Etype (R)) then
-               Prepend_To (Stmts,
-                 Make_Raise_Constraint_Error (Loc,
-                   Condition =>
-                     Make_Op_Eq (Loc,
-                       Left_Opnd  => New_Occurrence_Of (R, Loc),
-                       Right_Opnd => Make_Null (Loc)),
-                   Reason    => CE_Access_Check_Failed));
-            end if;
+            --  (unconditional, see Pin_Dereference)
+
+            Prepend_To (Stmts,
+              Make_Raise_Constraint_Error (Loc,
+                Condition =>
+                  Make_Op_Eq (Loc,
+                    Left_Opnd  => New_Occurrence_Of (R, Loc),
+                    Right_Opnd => Make_Null (Loc)),
+                Reason    => CE_Access_Check_Failed));
 
             Scope_Suppress.Suppress := (others => True);
             Insert_List_After_And_Analyze (Decl, Stmts);
@@ -9999,15 +10448,13 @@ package body Optional_Objects is
 
          --  The access check is unconditional (see Pin_Dereference)
 
-         if not Access_Checks_Suppressed (Ptr) then
-            Prepend_To (Stmts,
-              Make_Raise_Constraint_Error (Loc,
-                Condition =>
-                  Make_Op_Eq (Loc,
-                    Left_Opnd  => New_Occurrence_Of (Tmp, Loc),
-                    Right_Opnd => Make_Null (Loc)),
-                Reason    => CE_Access_Check_Failed));
-         end if;
+         Prepend_To (Stmts,
+           Make_Raise_Constraint_Error (Loc,
+             Condition =>
+               Make_Op_Eq (Loc,
+                 Left_Opnd  => New_Occurrence_Of (Tmp, Loc),
+                 Right_Opnd => Make_Null (Loc)),
+             Reason    => CE_Access_Check_Failed));
 
          Prepend_To (Stmts,
            Make_Object_Declaration (Loc,
@@ -10285,6 +10732,22 @@ package body Optional_Objects is
                             | N_Subprogram_Body
                             | N_Task_Body
                 and then List_Containing (N) = Declarations (Encl);
+
+            --  A declaration in a list that is not attached to a construct
+            --  yet: the declarations made for the contract of a subprogram
+            --  body (for example the capture of the value of the expression
+            --  of a Subprogram_Variant aspect), which become declarations of
+            --  that body (see Contracts.Expand_Subprogram_Contract), whose
+            --  scope is the enclosing scope of the region
+
+            if not With_Exc
+              and then No (Encl)
+              and then Scop > Scope_Stack.First
+              and then Ekind (Scope_Stack.Table (Scop - 1).Entity) in
+                         E_Entry | E_Function | E_Procedure
+            then
+               With_Exc := True;
+            end if;
 
             if not With_Exc then
                while Present (Encl)
@@ -10859,6 +11322,7 @@ package body Optional_Objects is
                if Body_Depth = 0
                  and then Is_Pinnable_Dereference (Nod)
                  and then Deref_States.Get (Nod).State /= Pinned
+                 and then not Has_Pin_Shape (Nod)
                then
                   Append_New_Elmt (Nod, Derefs);
 
@@ -11185,6 +11649,7 @@ package body Optional_Objects is
       if Nkind (N) = N_Delta_Aggregate
         and then Is_Optional_Wrapper (Etype (Expression (N)))
       then
+         Undo_Inline_Check (Expression (N));
          Rewrite (Expression (N),
            Make_Designated_Ref (Relocate_Node (Expression (N))));
          Analyze (Expression (N));
@@ -11217,6 +11682,7 @@ package body Optional_Objects is
 
       else
          Rewrite (N, Make_Designated_Ref (Expr));
+         Undo_Inline_Check (Prefix (Prefix (N)));
       end if;
 
       Analyze_And_Resolve (N, Typ);
@@ -11267,6 +11733,7 @@ package body Optional_Objects is
 
    procedure Rewrite_Optional_Prefix (P : Node_Id) is
    begin
+      Undo_Inline_Check (P);
       Rewrite (P, Make_Designated_Ref (Relocate_Node (P)));
       Analyze (P);
       Establish_Pin_Region (P);
@@ -11856,6 +12323,27 @@ package body Optional_Objects is
       return Check (Typ);
    end Type_May_Run_User_Code;
 
+   -----------------------
+   -- Undo_Inline_Check --
+   -----------------------
+
+   procedure Undo_Inline_Check (Sel : Node_Id) is
+      Chk : Node_Id;
+      EWA : Node_Id;
+      Pfx : Node_Id;
+   begin
+      if Nkind (Sel) = N_Selected_Component
+        and then Nkind (Prefix (Sel)) = N_Explicit_Dereference
+        and then Is_Inline_Discriminant_Check (Prefix (Prefix (Sel)))
+      then
+         EWA := Prefix (Prefix (Sel));
+         Chk := Remove_Head (Actions (EWA));
+         Pfx := Relocate_Node (Prefix (Expression (EWA)));
+         Set_Prefix (Sel, Pfx);
+         Insert_Action (Sel, Chk);
+      end if;
+   end Undo_Inline_Check;
+
    ------------------------------------
    -- Unsupported_Optional_Attribute --
    ------------------------------------
@@ -11917,6 +12405,10 @@ package body Optional_Objects is
 
       Counts : array (Verdict) of Nat;
       --  The number of dereferences of each verdict in the current unit
+
+      Inline_Check_Rejections : Nat := 0;
+      --  The number of names through an inline discriminant check rejected
+      --  in the current unit (see Judge_Inline_Check)
 
       Rejected     : Elist_Id;
       Reasons      : Elist_Id;
@@ -12065,6 +12557,13 @@ package body Optional_Objects is
       --  index or slice range. Otherwise E holds a value only (the old value
       --  of the target of an assignment, an operand), which no access
       --  relies upon.
+
+      procedure Judge_Inline_Check (D : Node_Id);
+      --  D is the dereference of the reference made by an inline discriminant
+      --  check (see Inline_Discriminant_Check). Reject the name of which D is
+      --  a prefix if it is captured by reference (renamed) and a call that
+      --  may execute user code comes between the capture and the last use of
+      --  the reference: the call could change the discriminant.
 
       function In_Support_Body (D : Node_Id) return Boolean;
       --  True if D is in the body of one of the subprograms of an optional
@@ -13187,6 +13686,292 @@ package body Optional_Objects is
          return Found;
       end Has_Fact_Use;
 
+      ------------------------
+      -- Judge_Inline_Check --
+      ------------------------
+
+      procedure Judge_Inline_Check (D : Node_Id) is
+         Carriers : constant Elist_Id := New_Elmt_List;
+         Call     : Node_Id := Empty;
+         First_C  : Node_Id := Empty;
+         Decl     : Node_Id := Empty;
+         T        : Node_Id := D;
+
+         procedure Scan_List (L : List_Id);
+         --  Scan the members of L in order
+
+         function Visit (Nod : Node_Id) return Traverse_Result;
+         --  Record the first call that may execute user code; reject a use
+         --  of a carrier after such a call; add to Carriers the objects
+         --  declared from a carrier
+
+         procedure Scan is new Traverse_Proc (Visit);
+
+         ---------------
+         -- Scan_List --
+         ---------------
+
+         procedure Scan_List (L : List_Id) is
+            M : Node_Id;
+         begin
+            if Present (L) then
+               M := First (L);
+               while Present (M) and then No (Call) loop
+                  Scan (M);
+                  Next (M);
+               end loop;
+            end if;
+         end Scan_List;
+
+         -----------
+         -- Visit --
+         -----------
+
+         function Visit (Nod : Node_Id) return Traverse_Result is
+         begin
+            if Present (Call) then
+               return Abandon;
+
+            --  (the bodies of the finalizers and other subprograms made by
+            --  the compiler: not executed here)
+
+            elsif Nkind (Nod) in N_Package_Body
+                               | N_Package_Declaration
+                               | N_Protected_Body
+                               | N_Subprogram_Body
+                               | N_Subprogram_Declaration
+                               | N_Task_Body
+            then
+               return Skip;
+
+            elsif Is_Entity_Name (Nod)
+              and then Present (Entity (Nod))
+              and then Contains (Carriers, Entity (Nod))
+            then
+               if Present (First_C) then
+                  Call := First_C;
+                  return Abandon;
+               end if;
+
+            --  (a renaming, or an access value, made from a part of a
+            --  carrier: the copy of a value, or the result of a function
+            --  call, holds no reference to it)
+
+            elsif Nod /= Decl
+              and then
+                (Nkind (Nod) = N_Object_Renaming_Declaration
+                  or else
+                    (Nkind (Nod) = N_Object_Declaration
+                      and then Present (Expression (Nod))
+                      and then Present (Etype (Defining_Identifier (Nod)))
+                      and then Is_Access_Type
+                                 (Etype (Defining_Identifier (Nod)))
+                      and then not Is_Optional_Wrapper_Access
+                                     (Base_Type
+                                        (Etype (Defining_Identifier (Nod))))))
+            then
+               declare
+                  X : Node_Id :=
+                    (if Nkind (Nod) = N_Object_Renaming_Declaration
+                     then Name (Nod) else Expression (Nod));
+               begin
+                  loop
+                     case Nkind (X) is
+                        when N_Reference
+                           | N_Explicit_Dereference
+                           | N_Indexed_Component
+                           | N_Selected_Component
+                           | N_Slice
+                           | N_Attribute_Reference
+                        =>
+                           X := Prefix (X);
+
+                        when N_Qualified_Expression
+                           | N_Type_Conversion
+                           | N_Unchecked_Type_Conversion
+                        =>
+                           X := Expression (X);
+
+                        when others =>
+                           exit;
+                     end case;
+                  end loop;
+
+                  if Is_Entity_Name (X)
+                    and then Present (Entity (X))
+                    and then Contains (Carriers, Entity (X))
+                  then
+                     Append_Unique_Elmt (Defining_Identifier (Nod), Carriers);
+                  end if;
+               end;
+
+            --  A call: its actuals are evaluated before its code runs
+
+            elsif No (First_C) and then Is_User_Code_Node (Nod) then
+               if Nkind (Nod) in N_Entry_Call_Statement
+                               | N_Function_Call
+                               | N_Procedure_Call_Statement
+               then
+                  Scan_List (Parameter_Associations (Nod));
+
+                  if Present (Call) then
+                     return Abandon;
+                  end if;
+
+                  First_C := Nod;
+                  return Skip;
+               end if;
+
+               First_C := Nod;
+            end if;
+
+            case Nkind (Nod) is
+               when N_And_Then
+                  | N_Or_Else
+               =>
+                  Scan_List (Actions (Nod));
+
+               when N_If_Expression =>
+                  Scan_List (Then_Actions (Nod));
+                  Scan_List (Else_Actions (Nod));
+
+               when N_Case_Expression_Alternative =>
+                  Scan_List (Actions (Nod));
+
+               when N_Elsif_Part
+                  | N_Iteration_Scheme
+               =>
+                  Scan_List (Condition_Actions (Nod));
+
+               when others =>
+                  null;
+            end case;
+
+            return (if Present (Call) then Abandon else OK);
+         end Visit;
+
+         M   : Node_Id;
+         Par : Node_Id;
+
+      begin
+         --  The name of which D is a prefix (not through a dereference of an
+         --  optional object, whose pointer is read where the check is made)
+
+         loop
+            Par := Parent (T);
+            exit when No (Par);
+
+            if (Nkind (Par) in N_Indexed_Component | N_Slice
+                 and then Prefix (Par) = T)
+              or else
+                (Nkind (Par) = N_Selected_Component
+                  and then Prefix (Par) = T
+                  and then Chars (Selector_Name (Par)) /=
+                             Wrapper_Component_Name)
+              or else
+                (Nkind (Par) in N_Qualified_Expression
+                              | N_Type_Conversion
+                              | N_Unchecked_Type_Conversion
+                  and then Expression (Par) = T)
+            then
+               T := Par;
+            else
+               exit;
+            end if;
+         end loop;
+
+         Par := Parent (T);
+
+         if No (Par) then
+            return;
+
+         elsif Nkind (Par) = N_Object_Renaming_Declaration
+           and then Name (Par) = T
+         then
+            Decl := Par;
+
+         elsif Nkind (Par) = N_Reference
+           and then Is_Inline_Discriminant_Check (Parent (Par))
+         then
+            --  (the prefix of the inline check of an enclosing component,
+            --  judged with it)
+
+            return;
+
+         elsif (Nkind (Par) = N_Reference
+                 or else (Nkind (Par) = N_Attribute_Reference
+                           and then Attribute_Name (Par) in
+                                      Name_Access
+                                    | Name_Unchecked_Access
+                                    | Name_Unrestricted_Access))
+           and then Prefix (Par) = T
+         then
+            if Nkind (Parent (Par)) = N_Object_Declaration
+              and then Expression (Parent (Par)) = Par
+            then
+               Decl := Parent (Par);
+            else
+               Call := D;
+            end if;
+
+         else
+            return;
+         end if;
+
+         --  The uses of the reference (and of the objects declared from it)
+         --  after a call that may execute user code, in the order of the
+         --  code that follows the capture: the members of its list, then
+         --  the statements of a block whose declarations hold it, or the
+         --  expression of an expression with actions whose actions hold it
+
+         if Present (Decl) and then No (Call) then
+            if not Is_List_Member (Decl) then
+               Call := D;
+            else
+               Append_Elmt (Defining_Identifier (Decl), Carriers);
+               M := Next (Decl);
+               while Present (M) and then No (Call) loop
+                  Scan (M);
+                  Next (M);
+               end loop;
+
+               Par := Parent (Decl);
+
+               if No (Call)
+                 and then Nkind (Par) in N_Block_Statement
+                                       | N_Entry_Body
+                                       | N_Subprogram_Body
+                                       | N_Task_Body
+                 and then List_Containing (Decl) = Declarations (Par)
+                 and then Present (Handled_Statement_Sequence (Par))
+               then
+                  Scan_List
+                    (Statements (Handled_Statement_Sequence (Par)));
+
+               elsif No (Call)
+                 and then Nkind (Par) = N_Expression_With_Actions
+               then
+                  Scan (Expression (Par));
+               end if;
+            end if;
+         end if;
+
+         if Present (Call) then
+            Inline_Check_Rejections := Inline_Check_Rejections + 1;
+            Error_Msg
+              ("component depending on a discriminant of a mutable object, "
+               & "with optional parts, used where interference cannot be "
+               & "checked (not yet supported)", Sloc (D));
+            Error_Msg_Sloc := Sloc (Call);
+            Error_Msg
+              ("\code called # could change the discriminant while the "
+               & "reference to the component is in use", Sloc (D));
+            Error_Msg
+              ("\possible fix: copy the component into a constant declared "
+               & "before the statement", Sloc (D));
+         end if;
+      end Judge_Inline_Check;
+
       ---------------------
       -- In_Support_Body --
       ---------------------
@@ -14048,7 +14833,12 @@ package body Optional_Objects is
 
             case Nkind (Nod) is
                when N_Explicit_Dereference =>
-                  if Present (Etype (Prefix (Nod)))
+                  if not Counting
+                    and then Is_Inline_Discriminant_Check (Prefix (Nod))
+                  then
+                     Judge_Inline_Check (Nod);
+
+                  elsif Present (Etype (Prefix (Nod)))
                     and then Is_Access_Type (Etype (Prefix (Nod)))
                     and then Is_Optional_Wrapper_Access
                                (Base_Type (Etype (Prefix (Nod))))
@@ -16363,8 +17153,16 @@ package body Optional_Objects is
                      return;
                   end if;
 
-               when N_Explicit_Dereference
-                  | N_Expression_With_Actions
+               --  The dereference of an access value made from the reference
+               --  (the inline check of a discriminant-dependent component,
+               --  (do ... in X'Reference).all, see Inline_Discriminant_
+               --  Check) denotes the referenced object again
+
+               when N_Explicit_Dereference =>
+                  Addr := False;
+                  E    := P;
+
+               when N_Expression_With_Actions
                   | N_Qualified_Expression
                   | N_Type_Conversion
                   | N_Unchecked_Type_Conversion
@@ -16794,11 +17592,13 @@ package body Optional_Objects is
       -------------------
 
       function Verified_Slot (D : Node_Id) return Entity_Id is
-         P    : constant Node_Id := Prefix (D);
-         Pins : Boolean := False;
-         Slot : Entity_Id := Empty;
-         Tmp  : Entity_Id;
-         Decl : Node_Id;
+         P        : constant Node_Id := Prefix (D);
+         Checked  : Boolean := False;
+         Rechecks : Nat := 0;
+         Pins    : Boolean := False;
+         Slot    : Entity_Id := Empty;
+         Tmp     : Entity_Id;
+         Decl    : Node_Id;
 
          function Visit (Nod : Node_Id) return Traverse_Result;
          --  Look for Pin (Tmp.all'Address) and Slot := Tmp
@@ -16810,7 +17610,16 @@ package body Optional_Objects is
          function Visit (Nod : Node_Id) return Traverse_Result is
             A : Node_Id;
          begin
-            if Nkind (Nod) = N_Procedure_Call_Statement
+            if Nkind (Nod) = N_Raise_Constraint_Error
+              and then Present (Condition (Nod))
+              and then Nkind (Condition (Nod)) = N_Op_Eq
+              and then Is_Entity_Name (Left_Opnd (Condition (Nod)))
+              and then Entity (Left_Opnd (Condition (Nod))) = Tmp
+              and then Nkind (Right_Opnd (Condition (Nod))) = N_Null
+            then
+               Checked := True;
+
+            elsif Nkind (Nod) = N_Procedure_Call_Statement
               and then Is_Entity_Name (Name (Nod))
               and then Is_RTE (Entity (Name (Nod)), RE_Pin)
               and then Present (Parameter_Associations (Nod))
@@ -16853,12 +17662,63 @@ package body Optional_Objects is
          Tmp  := Entity (Expression (P));
          Decl := First (Actions (P));
 
-         if Nkind (Decl) /= N_Object_Declaration
+         --  The discriminant checks made again before the pointer is read
+         --  (see Pin_Dereference)
+
+         while Present (Decl)
+           and then Nkind (Decl) = N_Raise_Constraint_Error
+           and then Reason (Decl) =
+                      UI_From_Int (RT_Exception_Code'Pos
+                                     (CE_Discriminant_Check_Failed))
+         loop
+            Rechecks := Rechecks + 1;
+            Next (Decl);
+         end loop;
+
+         if No (Decl)
+           or else Nkind (Decl) /= N_Object_Declaration
            or else Defining_Identifier (Decl) /= Tmp
            or else No (Expression (Decl))
          then
             return Empty;
          end if;
+
+         --  One for each component of the name of the pointer that depends
+         --  on a discriminant that may change
+
+         declare
+            Q      : Node_Id := Expression (Decl);
+            Needed : Nat := 0;
+         begin
+            loop
+               case Nkind (Q) is
+                  when N_Selected_Component =>
+                     if Needs_Variant_Recheck (Q) then
+                        Needed := Needed + 1;
+                     end if;
+
+                     Q := Prefix (Q);
+
+                  when N_Indexed_Component
+                     | N_Slice
+                  =>
+                     Q := Prefix (Q);
+
+                  when N_Qualified_Expression
+                     | N_Type_Conversion
+                     | N_Unchecked_Type_Conversion
+                  =>
+                     Q := Expression (Q);
+
+                  when others =>
+                     exit;
+               end case;
+            end loop;
+
+            if Rechecks < Needed then
+               return Empty;
+            end if;
+         end;
 
          Act := Next (Decl);
          while Present (Act) loop
@@ -16866,7 +17726,11 @@ package body Optional_Objects is
             Next (Act);
          end loop;
 
-         return (if Pins then Slot else Empty);
+         --  The access check must be made again where the pointer is read
+         --  (the access checks made before are not facts of a pinned
+         --  dereference, see Earliest_Fact)
+
+         return (if Pins and then Checked then Slot else Empty);
       end Verified_Slot;
 
       --  Local variables
@@ -16888,6 +17752,7 @@ package body Optional_Objects is
            and then In_Extended_Main_Source_Unit (Cunit (U))
          then
             Counts   := (others => 0);
+            Inline_Check_Rejections := 0;
             Rejected     := No_Elist;
             Reasons      := No_Elist;
             Reject_Calls := No_Elist;

@@ -11176,7 +11176,12 @@ package body Exp_Ch4 is
             --  Now reset the flag and generate the call
 
             Set_Do_Discriminant_Check (N, False);
-            Generate_Discriminant_Check (N);
+
+            if not Optional_Objects_Used
+              or else not Inline_Discriminant_Check (N)
+            then
+               Generate_Discriminant_Check (N);
+            end if;
 
          --  In the case of Unchecked_Union, no discriminant checking is
          --  actually performed.

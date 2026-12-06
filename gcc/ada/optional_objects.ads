@@ -373,6 +373,26 @@ package Optional_Objects is
    --       ...
    --    end if;
 
+   function Inline_Discriminant_Check (N : Node_Id) return Boolean;
+   --  Called by Exp_Ch4.Expand_N_Selected_Component for N, a selected
+   --  component that needs a discriminant check, instead of Checks.Generate_
+   --  Discriminant_Check. Interference check: unless it is suppressed, if
+   --  the component has optional parts and the discriminants of the prefix
+   --  P may change (its subtype is not constrained), the check is made where
+   --  the component is used rather than in the actions of the enclosing
+   --  construct, and True is returned: P is rewritten as
+   --     (do [constraint_error when Check (P)] in P'Reference).all
+   --  where the copy of P in the check is a copy of the same name (a name
+   --  that may have side effects is first evaluated by a renaming, as
+   --  Generate_Discriminant_Check does). A call of the construct evaluated
+   --  between the check made in its actions and the use of the component
+   --  could otherwise change the discriminant (an erroneous execution by RM
+   --  3.7.2(4), which the interference check is meant to prevent): the
+   --  component would be read, copied or released in the storage of another
+   --  variant, as pointers to blocks that do not exist. Uses of the name
+   --  that are captured by reference (renamed) before such a call are
+   --  rejected by the verifier (see Verify_Pins). Otherwise return False.
+
    function Inlining_Prevented (N : Node_Id) return Boolean;
    --  Called by Exp_Ch6.Expand_Call before the front-end inlining of call N
    --  (-gnatN, or a function returning an unconstrained type). Interference
