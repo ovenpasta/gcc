@@ -3722,6 +3722,29 @@ package body Optional_Objects is
             return;
          end if;
 
+         --  N in a list of expressions (an actual of a call, for example):
+         --  the finalization inserted after its master context, N itself
+         --  (Exp_Ch4.Process_Transients_In_Expression), is a statement in
+         --  that list, which is not code (a crash in gigi, fuzz seed 530281,
+         --  N being an actual of the source of an assignment whose target
+         --  is an optional object, captured by a renaming). The constant is
+         --  finalized at the end of the actions of N (below), and by the
+         --  finalizer of its master if N is not evaluated.
+
+         if Is_List_Member (N)
+           and then Nkind (N) in N_Subexpr
+           and then Present (Next (N))
+           and then Nkind (Next (N)) = N_Procedure_Call_Statement
+           and then Is_Entity_Name (Name (Next (N)))
+           and then Is_RTE (Entity (Name (Next (N))), RE_Finalize_Object)
+           and then Present (Parameter_Associations (Next (N)))
+           and then Is_Entity_Name (First (Parameter_Associations (Next (N))))
+           and then Entity (First (Parameter_Associations (Next (N)))) = M
+         then
+            Remove (Next (N));
+            return;
+         end if;
+
          for J in reverse 0 .. Scope_Stack.Last loop
             if Scope_Stack.Table (J).Is_Transient
               and then Present (Scope_Stack.Table (J).Node_To_Be_Wrapped)
