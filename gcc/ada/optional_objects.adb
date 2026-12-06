@@ -11101,6 +11101,22 @@ package body Optional_Objects is
                         then
                            Insert_List_After_And_Analyze
                              (Parent (Parent (Call)), Stmts);
+
+                        --  Or copied by an assignment made by the compiler
+                        --  (a component of an aggregate built in place,
+                        --  A.C := Call), after which the reference passed to
+                        --  the call is not used (review 10, fuzz seed
+                        --  2002696: P (Node'(L => F (X.L), ...), X.L), the
+                        --  pin of the block of X.L taken for F was held
+                        --  during P, which releases it)
+
+                        elsif Nkind (Parent (Call)) = N_Assignment_Statement
+                          and then Expression (Parent (Call)) = Call
+                          and then not Comes_From_Source (Parent (Call))
+                          and then Is_List_Member (Parent (Call))
+                        then
+                           Insert_List_After_And_Analyze
+                             (Parent (Call), Stmts);
                         end if;
 
                         goto Next_Pair;
