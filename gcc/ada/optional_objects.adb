@@ -1048,6 +1048,13 @@ package body Optional_Objects is
             return Type_May_Run_User_Code (Typ, Finalize_Op);
          elsif Subp = Optional_Wrapper_Equality (Typ) then
             return Type_May_Run_User_Code (Typ, Equality_Op);
+
+         --  (the initialization procedure of a wrapper only sets its
+         --  pointer to null: the wrapper has no Initialize procedure,
+         --  review 11, fuzz seed 6100114)
+
+         elsif Is_Init_Proc (Subp) then
+            return False;
          end if;
 
       elsif Is_Optional_Wrapper_Access (Typ)
@@ -1060,6 +1067,27 @@ package body Optional_Objects is
 
       elsif Is_TSS (Subp, TSS_Deep_Finalize) then
          return Type_May_Run_User_Code (Typ, Finalize_Op);
+
+      --  An initialization procedure built by the compiler whose body calls
+      --  no subprogram that may execute user code (the default
+      --  initialization of an aggregate with box components of optional
+      --  types, for example, review 11, fuzz seed 6100114)
+
+      elsif Is_Init_Proc (Subp) then
+         declare
+            Bod : Node_Id := Unit_Declaration_Node (Subp);
+         begin
+            if Nkind (Bod) = N_Subprogram_Declaration then
+               if No (Corresponding_Body (Bod)) then
+                  return True;
+               end if;
+
+               Bod := Unit_Declaration_Node (Corresponding_Body (Bod));
+            end if;
+
+            return Nkind (Bod) /= N_Subprogram_Body
+              or else Has_User_Code_Call (Bod);
+         end;
       end if;
 
       return True;
@@ -9478,6 +9506,13 @@ package body Optional_Objects is
       --  if its result is of an elementary type other than an access type,
       --  otherwise Empty
 
+      function In_Copy_Action (D : Node_Id) return Boolean;
+      --  True if the innermost action that contains dereference D is the
+      --  declaration of a constant made by the compiler, of an elementary
+      --  type other than an access type, whose value is a copy of data (it
+      --  reads no bound, length or discriminant): no other dereference
+      --  relies upon it (review 11, fuzz seed 6100114)
+
       function Reads_Captured_Pointer (D : Node_Id) return Boolean;
       --  True if the pointer of D (pinned, see Pin_Dereference) is read
       --  from an object that captured it before, not from the optional
@@ -9735,6 +9770,23 @@ package body Optional_Objects is
                when Unknown =>
                   OK := False;
             end case;
+
+            --  A call that has the use of the reference in an actual: its
+            --  body runs once its actuals have been evaluated, after the
+            --  reference has died (review 11, fuzz seed 6100114: the value
+            --  of X.K captured for the operand of an if expression that is
+            --  an actual of F, in P (X, F ((if C then 3 else X.K))), P
+            --  releasing X)
+
+            if not OK
+              and then Present (Last_Use)
+              and then Nkind (Node (Elmt)) in N_Function_Call
+                                            | N_Procedure_Call_Statement
+              and then Is_Ancestor_Node (Node (Elmt), Last_Use)
+              and then not Is_Ancestor_Node (Name (Node (Elmt)), Last_Use)
+            then
+               OK := True;
+            end if;
 
             if not OK then
                return False;
@@ -10603,6 +10655,20 @@ package body Optional_Objects is
             --  object, fuzz seed 4015296: P (X.Items, F (Leaf'(K => 1,
             --  S => X.Items (1).S))))
 
+            --  (Also from the declaration of a constant that copies an
+            --  elementary value in the actions of an expression, to that
+            --  expression: see In_Copy_Action)
+
+            if Present (Par)
+              and then Nkind (Par) = N_Object_Declaration
+              and then Is_List_Member (Par)
+              and then Nkind (Parent (Par)) = N_Expression_With_Actions
+              and then List_Containing (Par) = Actions (Parent (Par))
+              and then In_Copy_Action (D)
+            then
+               Par := Parent (Par);
+            end if;
+
             if No (Par)
               or else Par = N
               or else (Nkind (Par) not in N_Subexpr | N_Parameter_Association
@@ -10640,6 +10706,62 @@ package body Optional_Objects is
 
          return Par;
       end Elementary_Call_Of;
+
+      function In_Copy_Action (D : Node_Id) return Boolean is
+         P     : Node_Id := D;
+         Found : Boolean := False;
+
+         function Visit (Nod : Node_Id) return Traverse_Result;
+         --  Look for a bound, a length or a discriminant
+
+         -----------
+         -- Visit --
+         -----------
+
+         function Visit (Nod : Node_Id) return Traverse_Result is
+         begin
+            if (Nkind (Nod) = N_Attribute_Reference
+                 and then Get_Attribute_Id (Attribute_Name (Nod)) in
+                            Attribute_First
+                          | Attribute_Last
+                          | Attribute_Length
+                          | Attribute_Range
+                          | Attribute_Range_Length)
+              or else (Nkind (Nod) = N_Selected_Component
+                        and then Present (Entity (Selector_Name (Nod)))
+                        and then Ekind (Entity (Selector_Name (Nod))) =
+                                   E_Discriminant)
+            then
+               Found := True;
+               return Abandon;
+            end if;
+
+            return OK;
+         end Visit;
+
+         procedure Search is new Traverse_Proc (Visit);
+
+      begin
+         while Present (P) and then P /= N and then not Is_List_Member (P)
+         loop
+            P := Parent (P);
+         end loop;
+
+         if No (P)
+           or else Nkind (P) /= N_Object_Declaration
+           or else not Constant_Present (P)
+           or else No (Expression (P))
+           or else Comes_From_Source (Defining_Identifier (P))
+           or else No (Etype (Defining_Identifier (P)))
+           or else not Is_Elementary_Type (Etype (Defining_Identifier (P)))
+           or else Is_Access_Type (Etype (Defining_Identifier (P)))
+         then
+            return False;
+         end if;
+
+         Search (Expression (P));
+         return not Found;
+      end In_Copy_Action;
 
       function Reads_Captured_Pointer (D : Node_Id) return Boolean is
          P : Node_Id := Prefix (D);
@@ -10938,7 +11060,8 @@ package body Optional_Objects is
                   if (Present (Reached_Twice)
                        and then Contains (Reached_Twice, Node (Elmt)))
                     or else In_Loop (Node (Elmt))
-                    or else In_Fact_Action (Node (Elmt))
+                    or else (In_Fact_Action (Node (Elmt))
+                              and then not In_Copy_Action (Node (Elmt)))
                     or else No (Elementary_Call_Of (Node (Elmt)))
                     or else Reads_Captured_Pointer (Node (Elmt))
                   then
@@ -11143,6 +11266,29 @@ package body Optional_Objects is
                         then
                            Insert_List_After_And_Analyze
                              (Parent (Call), Stmts);
+
+                        --  Or copied into a new block by an allocator that
+                        --  initializes a constant made by the compiler (the
+                        --  conversion of the result to an optional type,
+                        --  Rnn : constant TNIR := new T'(Call), review 11,
+                        --  fuzz seed 6100114: P (X, F (X.K)), F returning
+                        --  an array for an optional formal, P releasing X)
+
+                        elsif Nkind (Parent (Call)) = N_Qualified_Expression
+                          and then Nkind (Parent (Parent (Call))) =
+                                     N_Allocator
+                          and then Nkind (Parent (Parent (Parent (Call)))) =
+                                     N_Object_Declaration
+                          and then Expression (Parent (Parent (Parent (Call))))
+                                     = Parent (Parent (Call))
+                          and then not Comes_From_Source
+                                     (Defining_Identifier
+                                        (Parent (Parent (Parent (Call)))))
+                          and then Is_List_Member
+                                     (Parent (Parent (Parent (Call))))
+                        then
+                           Insert_List_After_And_Analyze
+                             (Parent (Parent (Parent (Call))), Stmts);
                         end if;
 
                         goto Next_Pair;
