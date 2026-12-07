@@ -2420,7 +2420,14 @@ gnat_to_gnu_entity (Entity_Id gnat_entity, tree gnu_expr, bool definition)
 	    gnu_template_reference
 	      = build_unary_op (INDIRECT_REF, gnu_template_type, tem);
 	    TREE_READONLY (gnu_template_reference) = 1;
-	    TREE_THIS_NOTRAP (gnu_template_reference) = 1;
+
+	    /* GNAT extension (AI22-0152-1): not for an array type that has an
+	       optional wrapper, whose fat pointer may be a component of a
+	       variant part.  Read from the storage of another variant, its
+	       bounds pointer is not valid, so the loads of the bounds must not
+	       be moved above the test of the discriminant.  */
+	    if (No (Optional_Wrapper (gnat_entity)))
+	      TREE_THIS_NOTRAP (gnu_template_reference) = 1;
 	  }
 
 	if (!extended_access_p)
