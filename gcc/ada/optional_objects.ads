@@ -275,13 +275,17 @@ package Optional_Objects is
    procedure Finalize_Declare_Expression_Objects (N : Node_Id);
    --  Called at the end of the expansion of N, an expression with actions
    --  (a declare expression), whose value has been captured. Finalize the
-   --  constants of N of an optional wrapper type, or of a type with optional
-   --  parts, at the end of the actions of N, if the value of N is an
-   --  elementary copy: the general finalization mechanism finalizes them at
-   --  the end of the enclosing scope, after the storage of the declare
-   --  expression is gone (a defect of the compiler with controlled objects
-   --  as well, review 8: a read of a dead stack slot, which may then hold
-   --  another object, and the release of the block whose address it holds).
+   --  objects declared in the actions of N and attached to a master node
+   --  (the constants of a declare expression, the temporaries made for the
+   --  actuals of a call or the components of an aggregate, a function result
+   --  captured by reference, Rnn.all) at the end of the actions of N, if the
+   --  value of N is an elementary copy (not an access value or an address):
+   --  the general finalization mechanism finalizes them at the end of the
+   --  enclosing scope, after the storage of the expression is gone (a defect
+   --  of the compiler with controlled objects as well, review 8: a read of a
+   --  dead stack slot, which may then hold another object, and the release
+   --  of the block whose address it holds). If an exception is propagated
+   --  by the actions, they are still finalized by the enclosing scope.
 
    procedure Hoist_Allocator_Calls (N : Node_Id);
    --  Called at the start of the expansion of allocator N. If N allocates
@@ -634,6 +638,44 @@ package Optional_Objects is
    --       <unpin>
    --    end;
 
+   function Replace_Optional_Target_Names (N : Node_Id) return Boolean;
+   --  Called by Sem_Ch5.Analyze_Assignment for assignment statement N, before
+   --  its target and its source are analyzed. If the source of N has target
+   --  names (@) and the target, of an elementary type, goes through the
+   --  dereference of an optional object and denotes an object, or a part of
+   --  one through components, dereferences of optional objects and indexed
+   --  components, replace each target name by a copy of the target and
+   --  clear Has_Target_Names (N):
+
+   --    X.A.C := (@ + F (Y)) mod 9   ==>   X.A.C := (X.A.C + F (Y)) mod 9
+
+   --  The index expressions of the target that are not static or constant
+   --  are first evaluated once into constants (the target name is evaluated
+   --  before the source, RM 5.2.1(7/5)); N is then rewritten as a block
+   --  that declares them, which is analyzed, and True is returned:
+
+   --    declare
+   --       I : constant Index := Expr;
+   --    begin
+   --       X.V (I) := X.V (I) + F (Y);
+   --    end;
+
+   --  The target then denotes the same object whenever it is evaluated,
+   --  unless a call of the source releases or replaces an optional object
+   --  of the target or changes a discriminant on which it depends (the
+   --  canonical execution is then erroneous, RM 3.7.2(4), 13.11.2(16)). The
+   --  source is evaluated first and the target afresh with its checks
+   --  afterwards, as for X.A.C := X.A.C + F (Y) (see Capture_Assignment_
+   --  Source): if F releases or replaces X, the assignment raises
+   --  Program_Error (the read of the target is pinned across the call) or
+   --  Constraint_Error (a check of the target made again after the call),
+   --  or it is made to the new value of X if no reference to the old one is
+   --  held across the call. Not done when a target name is in a construct
+   --  of the source that declares names (declare, quantified and iterated
+   --  expressions), where the copy of the target could denote another
+   --  object, nor when the source is a target name. Return False if N has
+   --  not been rewritten as a block.
+
    procedure Resolve_Optional_Conversion (N : Node_Id; Typ : Entity_Id);
    --  N is an expression and Typ the type expected for it. If Typ is an
    --  optional wrapper type, rewrite N as the aggregate (_p => new T'(N)),
@@ -702,7 +744,14 @@ package Optional_Objects is
    --    * pinned: it has the shape built by Pin_Dereference (or was pinned
    --      before the construct), the pointer pinned is read from the
    --      optional object where the pin is taken, and the pin is not removed
-   --      before the end of the window of the dereference (see below);
+   --      before the end of the window of the dereference (see below); if
+   --      its name (or the name of a renaming of it) goes through a
+   --      component that depends on a discriminant that may change in place
+   --      (a variant of a record component whose subtype is not
+   --      constrained, or an array component whose bounds depend on such a
+   --      discriminant), which no pin prevents, no call that may execute
+   --      user code may come between the earliest check or fact of the
+   --      dereference and the end of the reference (RM 3.7.2(4));
 
    --    * elided, with a recorded reason whose argument is local to the
    --      dereference (an actual passed by copy for the only call of its

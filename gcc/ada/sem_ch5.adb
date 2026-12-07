@@ -417,6 +417,14 @@ package body Sem_Ch5 is
 
       Mark_And_Set_Ghost_Assignment (N);
 
+      --  GNAT extension (AI22-0152-1): target names of a target that goes
+      --  through the dereference of an optional object are replaced by
+      --  copies of the target when it can be evaluated again.
+
+      if Replace_Optional_Target_Names (N) then
+         goto Leave;
+      end if;
+
       if Has_Target_Names (N) then
          pragma Assert (No (Current_Assignment));
          Current_Assignment := N;
