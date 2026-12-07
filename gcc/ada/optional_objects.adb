@@ -11544,6 +11544,21 @@ package body Optional_Objects is
                      function Find_Use (Nod : Node_Id) return Traverse_Result;
                      --  Set In_Other if Nod refers to Ren
 
+                     function Is_Copy_Assignment
+                       (Act : Node_Id;
+                        D   : Node_Id) return Boolean;
+                     --  True if Act is an assignment made by the compiler
+                     --  whose expression contains D and is a copy of data
+                     --  (of an elementary type other than an access type,
+                     --  reading no bound, length or discriminant, without
+                     --  call that may execute user code), and whose target
+                     --  is a component of an object made by the compiler,
+                     --  or the declaration of a constant made by the
+                     --  compiler whose value is such a copy
+
+                     procedure Set_Last_Use (M : Node_Id);
+                     --  Set Last_Use to M if M comes after it
+
                      ---------------
                      -- Check_Use --
                      ---------------
@@ -11617,6 +11632,25 @@ package body Optional_Objects is
                            Act := Parent (Act);
                         end loop;
 
+                        --  (or in the copy of an elementary value read from
+                        --  the block into a component of an object made by
+                        --  the compiler: the aggregate of an actual built in
+                        --  a temporary by the actions before N, Tmp.C :=
+                        --  X.L.K; the reference dies in that assignment,
+                        --  review 12, fuzz seed 7213684: P (X.L, Holder'(Cnt
+                        --  => X.L.K, others => <>)), P setting X.L to null)
+
+                        if Present (Act)
+                          and then Is_Copy_Assignment (Act, D)
+                          and then not In_Loop (D)
+                          and then not (Present (Reached_Twice)
+                                         and then Contains (Reached_Twice, D))
+                          and then not Reads_Captured_Pointer (D)
+                        then
+                           Set_Last_Use (Act);
+                           return;
+                        end if;
+
                         if No (Act)
                           or else Nkind (Act) /= N_Object_Renaming_Declaration
                           or else Comes_From_Source (Act)
@@ -11667,23 +11701,143 @@ package body Optional_Objects is
 
                               --  (the last of these actions)
 
-                              if No (Last_Use) then
-                                 Last_Use := M;
-                              else
-                                 X := Next (Last_Use);
-                                 while Present (X) and then X /= M loop
-                                    Next (X);
-                                 end loop;
-
-                                 if Present (X) then
-                                    Last_Use := M;
-                                 end if;
-                              end if;
+                              Set_Last_Use (M);
                            end if;
 
                            Next (M);
                         end loop;
                      end Check_Deref;
+
+                     ------------------------
+                     -- Is_Copy_Assignment --
+                     ------------------------
+
+                     function Is_Copy_Assignment
+                       (Act : Node_Id;
+                        D   : Node_Id) return Boolean
+                     is
+                        Found : Boolean := False;
+                        Obj   : Node_Id;
+
+                        function Visit (Nod : Node_Id) return Traverse_Result;
+                        --  Look for a bound, a length or a discriminant (a
+                        --  fact, see In_Copy_Action), or a call that may
+                        --  execute user code
+
+                        -----------
+                        -- Visit --
+                        -----------
+
+                        function Visit (Nod : Node_Id) return Traverse_Result
+                        is
+                        begin
+                           if (Nkind (Nod) = N_Attribute_Reference
+                                and then Get_Attribute_Id
+                                           (Attribute_Name (Nod)) in
+                                             Attribute_First
+                                           | Attribute_Last
+                                           | Attribute_Length
+                                           | Attribute_Range
+                                           | Attribute_Range_Length)
+                             or else
+                               (Nkind (Nod) = N_Selected_Component
+                                 and then
+                                   Present (Entity (Selector_Name (Nod)))
+                                 and then
+                                   Ekind (Entity (Selector_Name (Nod))) =
+                                     E_Discriminant)
+                           then
+                              Found := True;
+                              return Abandon;
+                           end if;
+
+                           return OK;
+                        end Visit;
+
+                        procedure Search is new Traverse_Proc (Visit);
+
+                     begin
+                        if Nkind (Act) not in N_Assignment_Statement
+                                            | N_Object_Declaration
+                          or else Comes_From_Source (Act)
+                          or else No (Expression (Act))
+                          or else not Is_Ancestor_Node (Expression (Act), D)
+                          or else No (Etype (Expression (Act)))
+                          or else not Is_Elementary_Type
+                                        (Etype (Expression (Act)))
+                          or else Is_Access_Type (Etype (Expression (Act)))
+                          or else Has_User_Code_Call (Act)
+                        then
+                           return False;
+                        end if;
+
+                        --  (or a constant made by the compiler that copies
+                        --  such a value, used in an allocator of a later
+                        --  action: the components of an aggregate evaluated
+                        --  before its allocation, R : constant Integer :=
+                        --  X.L.K; P : constant TNIR := new Leaf'(K => R))
+
+                        if Nkind (Act) = N_Object_Declaration then
+                           if not Constant_Present (Act)
+                             or else Comes_From_Source
+                                       (Defining_Identifier (Act))
+                           then
+                              return False;
+                           end if;
+
+                           Search (Expression (Act));
+                           return not Found;
+                        end if;
+
+                        --  (the target: a component of an object made by the
+                        --  compiler, which is not a carrier, see Verify_Pins.
+                        --  Declared_Carrier)
+
+                        Obj := Name (Act);
+
+                        if Is_Entity_Name (Obj) then
+                           return False;
+                        end if;
+
+                        while Nkind (Obj) in N_Selected_Component
+                                           | N_Indexed_Component
+                        loop
+                           Obj := Prefix (Obj);
+                        end loop;
+
+                        if not Is_Entity_Name (Obj)
+                          or else No (Entity (Obj))
+                          or else Comes_From_Source (Entity (Obj))
+                          or else Ekind (Entity (Obj)) not in E_Variable
+                                                            | E_Constant
+                        then
+                           return False;
+                        end if;
+
+                        Search (Expression (Act));
+                        return not Found;
+                     end Is_Copy_Assignment;
+
+                     ------------------
+                     -- Set_Last_Use --
+                     ------------------
+
+                     procedure Set_Last_Use (M : Node_Id) is
+                        X : Node_Id;
+                     begin
+                        if No (Last_Use) then
+                           Last_Use := M;
+                        else
+                           X := Next (Last_Use);
+                           while Present (X) and then X /= M loop
+                              Next (X);
+                           end loop;
+
+                           if Present (X) then
+                              Last_Use := M;
+                           end if;
+                        end if;
+                     end Set_Last_Use;
 
                   begin
                      if Present (Acts) and then not Is_Empty_List (Acts) then
