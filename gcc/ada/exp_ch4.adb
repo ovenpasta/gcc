@@ -8609,6 +8609,13 @@ package body Exp_Ch4 is
    --  Start of processing for Expand_N_Op_Eq
 
    begin
+      --  GNAT extension (AI22-0152-1): equality of an optional object and
+      --  of a value of its designated type
+
+      if Optional_Objects_Used and then Expand_Mixed_Equality (N) then
+         return;
+      end if;
+
       Binary_Op_Validity_Checks (N);
 
       --  Deal with private types
@@ -10248,6 +10255,13 @@ package body Exp_Ch4 is
       Typ : constant Entity_Id := Etype (Left_Opnd (N));
 
    begin
+      --  GNAT extension (AI22-0152-1): equality of an optional object and
+      --  of a value of its designated type
+
+      if Optional_Objects_Used and then Expand_Mixed_Equality (N) then
+         return;
+      end if;
+
       --  Case of elementary type with standard operator. But if unnesting,
       --  handle elementary types whose Equivalent_Types are records because
       --  there may be padding or undefined fields.

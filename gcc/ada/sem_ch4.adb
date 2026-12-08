@@ -6499,6 +6499,13 @@ package body Sem_Ch4 is
 
       Analyze_Expression (Expr);
 
+      --  GNAT extension (AI22-0152-1): conversion of the value of an
+      --  optional object
+
+      if Optional_Objects_Used then
+         Rewrite_Optional_Conversion_Operand (N);
+      end if;
+
       Check_Fully_Declared (Typ, N);
       Validate_Remote_Type_Type_Conversion (N);
 
@@ -7897,6 +7904,16 @@ package body Sem_Ch4 is
    procedure Operator_Check (N : Node_Id) is
    begin
       Remove_Abstract_Operations (N);
+
+      --  GNAT extension (AI22-0152-1): an operand that is an optional object
+      --  (see Optional_Objects.Retry_Optional_Operator)
+
+      if Etype (N) = Any_Type
+        and then Optional_Objects_Used
+        and then Retry_Optional_Operator (N)
+      then
+         return;
+      end if;
 
       --  Test for case of no interpretation found for operator
 

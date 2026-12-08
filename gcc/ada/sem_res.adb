@@ -3485,7 +3485,14 @@ package body Sem_Res is
             when N_Op_Eq
                | N_Op_Ne
             =>
-               Resolve_Equality_Op               (N, Ctx_Type);
+               --  GNAT extension (AI22-0152-1): equality of an optional
+               --  object and of a value of its designated type
+
+               if not (Optional_Objects_Used
+                        and then Resolve_Mixed_Equality (N, Ctx_Type))
+               then
+                  Resolve_Equality_Op            (N, Ctx_Type);
+               end if;
 
             when N_Op_Ge
                | N_Op_Gt

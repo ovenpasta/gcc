@@ -322,19 +322,24 @@ package Optional_Objects is
    --  would otherwise leave the block allocated and lost. The order of
    --  evaluation of the components of an aggregate is arbitrary.
 
+   function Expand_Mixed_Equality (N : Node_Id) return Boolean;
+   --  Called at the start of the expansion of equality operator N. If N is
+   --  the equality of an optional object and of a value of its designated
+   --  type (see Retry_Optional_Operator), expand it, after the removal of
+   --  the side effects of its operands, as
+   --    Opt = Val  ==>  (if Opt._p = null then False else Opt._p.all = Val)
+   --  (True and "/=" for "/="), and return True; otherwise return False.
+
    procedure Expand_Move_Attribute (N : Node_Id);
    --  Expand N, a reference X'Move to attribute Move whose prefix X is of an
    --  optional wrapper type W (see Analyze_Move_Attribute), as a call to the
    --  Move function of the wrapper (built with the other subprograms of the
    --  wrapper, see Make_Wrapper_Bodies):
 
-   --    X'Move   ==>   TNIM (X, C)
+   --    X'Move   ==>   TNIM (X)
 
-   --    function TNIM (V : in out TNI; C : Boolean) return TNI is
+   --    function TNIM (V : in out TNI) return TNI is
    --    begin
-   --       if C and then Pins_In_Use /= 0 and then V._p /= null then
-   --          Check_Release (V._p.all'Address);
-   --       end if;
    --       return R : TNI do         --  R._p is null
    --          R._p := V._p;          --  with abort deferred
    --          V._p := null;
@@ -350,12 +355,15 @@ package Optional_Objects is
    --  it is not moved (an exception raised after the move, or a conversion
    --  to the designated type, which copies the value).
 
-   --  Interference check: C is True unless the check is suppressed at N.
-   --  Moving the value of X while its block is pinned (a reference into it
-   --  is live across user code) raises Program_Error before anything is
-   --  changed: the reference would otherwise silently designate a part of
-   --  another object. The block keeps its address, so the pins of other
-   --  blocks, keyed by address, stay valid.
+   --  Interference check: the block may be pinned (a reference into it is
+   --  live across user code, for example a loop over a part of it, or a
+   --  formal denoting a part of it). It is moved all the same and the pin
+   --  stays with it: the block keeps its address (pins are keyed by
+   --  address) and is not released, so the reference stays valid, and only
+   --  its release (by its new owner) is refused while it is pinned. After
+   --  the move, X is null: a later evaluation of X in the region of the pin
+   --  raises Constraint_Error (or Program_Error if X has been given another
+   --  block in between).
 
    procedure Expand_Optional_Assignment (N : Node_Id);
    --  Expand assignment statement N, whose target is of an optional wrapper
@@ -746,6 +754,17 @@ package Optional_Objects is
    --  object, nor when the source is a target name. Return False if N has
    --  not been rewritten as a block.
 
+   function Resolve_Mixed_Equality
+     (N   : Node_Id;
+      Typ : Entity_Id) return Boolean;
+   --  Called at the start of the resolution of equality operator N with
+   --  type Typ. If N is the equality of an optional object and of a value of
+   --  its designated type (see Retry_Optional_Operator), resolve the first
+   --  operand with its own type and the second one with the designated
+   --  type, and return True (N is then expanded by Expand_Mixed_Equality,
+   --  or replaced here if the expander is not active); otherwise return
+   --  False.
+
    procedure Resolve_Optional_Conversion (N : Node_Id; Typ : Entity_Id);
    --  N is an expression and Typ the type expected for it. If Typ is an
    --  optional wrapper type, rewrite N as the aggregate (_p => new T'(N)),
@@ -767,6 +786,35 @@ package Optional_Objects is
    --  wrapper type. Rewrite P as P._p.all and analyze it, so that the
    --  enclosing construct applies to the designated value (with an access
    --  check when P is null).
+
+   function Retry_Optional_Operator (N : Node_Id) return Boolean;
+   --  Called by Sem_Ch4.Operator_Check for operator N when no interpretation
+   --  has been found for it. If an operand of N is of an optional wrapper
+   --  type, without other interpretation:
+
+   --  * For "=" and "/=" with another operand that may be of the designated
+   --    type of the wrapper (not null), N is recorded as such a mixed
+   --    equality (resolved and expanded by Resolve_Mixed_Equality and
+   --    Expand_Mixed_Equality), its type is set to Boolean and True is
+   --    returned: X = V is False if X is null, otherwise the equality of the
+   --    values, in both operand orders.
+
+   --  * For another operator ("&", relational and logical operators), each
+   --    such operand is rewritten as its value (with an access check, as for
+   --    a prefix, see Rewrite_Optional_Prefix), N is analyzed again (an
+   --    error is then reported as usual if no interpretation is found) and
+   --    True is returned.
+
+   --  Otherwise return False. The programs that do not use null inclusions
+   --  are not affected (N has no interpretation).
+
+   procedure Rewrite_Optional_Conversion_Operand (N : Node_Id);
+   --  Called by Sem_Ch4.Analyze_Type_Conversion for type conversion N from
+   --  the source, after the analysis of its operand. If the operand is of an
+   --  optional wrapper type and the target type is an array type or a type
+   --  of the derivation class of the designated type (not an optional
+   --  wrapper type), rewrite the operand as its value (with an access check,
+   --  see Rewrite_Optional_Prefix): Id_Array (E), for E : null or Ids.
 
    function Rewrite_Optional_Membership (N : Node_Id) return Boolean;
    --  N is a membership test whose left operand has been analyzed and whose
