@@ -3522,6 +3522,14 @@ package body Sem_Ch3 is
       then
          Complete_Optional_Wrapper (T, Prev);
 
+      --  The partial view of a private type, swapped in Def_Id
+
+      elsif T /= Def_Id
+        and then Is_Private_Type (Def_Id)
+        and then Present (Optional_Wrapper (Def_Id))
+      then
+         Complete_Optional_Wrapper (T, Def_Id);
+
       elsif Present (Optional_Wrapper (T)) then
          Complete_Optional_Wrapper (T, Empty);
       end if;
