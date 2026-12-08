@@ -66,9 +66,16 @@
 --  type is also recorded on its full view when the type is completed, and
 --  the full view is checked then.
 
---  Only untagged, nonlimited record and array types declared in the current
---  compilation unit are supported for now, without constraint, outside of
---  generic units.
+--  For a type declared in another unit (a library package, a child unit,
+--  an instance, or Standard for null or String), the wrapper is declared
+--  in the main unit of each compilation that needs it, with link-once
+--  subprograms, and is shared by all the units analyzed in the
+--  compilation (see Build_Foreign_Wrapper in the body), unless the unit
+--  of the type declares one in its spec, which is then reused.
+
+--  Only untagged, nonlimited record and array types are supported for now,
+--  without constraint, outside of generic units; for a type of another
+--  unit, not through a limited view, nor an incomplete type.
 
 --  The wrapper also has an equality function (field Optional_Wrapper_
 --  Equality), which is used for its predefined equality and for the

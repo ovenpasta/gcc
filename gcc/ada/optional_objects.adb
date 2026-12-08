@@ -84,12 +84,18 @@ package body Optional_Objects is
    --  True if the bodies of the Adjust and Finalize procedures of optional
    --  wrapper W have been built.
 
+   function Build_Foreign_Wrapper (Typ : Entity_Id) return Entity_Id;
+   --  Build the optional wrapper of Typ, a type declared in another unit
+   --  than the null inclusion being processed, with its bodies, in the main
+   --  unit of the compilation (see Make_Null_Inclusion), and return it
+
    function Build_Wrapper
      (Typ    : Entity_Id;
       Desig  : Entity_Id;
       Decl   : Node_Id;
       Loc    : Source_Ptr;
-      Shared : Boolean) return Entity_Id;
+      Shared : Boolean;
+      Nam    : Name_Id := No_Name) return Entity_Id;
    --  Build, insert before declaration Decl and analyze the access type, the
    --  wrapper type and the declarations of the Adjust and Finalize procedures
    --  and of the equality function of an optional wrapper of type Typ, whose
@@ -97,7 +103,10 @@ package body Optional_Objects is
    --  return the wrapper. If Shared is True, the wrapper gets the Ghost mode
    --  of Typ and is recorded as the optional wrapper of Typ, for reuse by
    --  other null inclusions. Otherwise it belongs to the ignored Ghost code
-   --  being analyzed, is removed with it, and is not recorded.
+   --  being analyzed, is removed with it, and is not recorded. If Nam is
+   --  present, it is the name of the wrapper (the names of the other
+   --  entities are derived from it); otherwise a name is derived from the
+   --  name of Typ.
 
    function Call_May_Run_User_Code (N : Node_Id) return Boolean;
    --  N is a subprogram or entry call. Return True unless it is known not to
@@ -792,6 +801,246 @@ package body Optional_Objects is
             (Unit_Declaration_Node (Optional_Wrapper_Adjust (W))));
    end Bodies_Built;
 
+   ---------------------------
+   -- Build_Foreign_Wrapper --
+   ---------------------------
+
+   --  The type T of a null inclusion may be declared in another unit than
+   --  the null inclusion: a library package (child units and instances
+   --  included) or Standard (null or String). The unit of T has been
+   --  compiled without the wrapper, and several units of the program may
+   --  need it (null or P.T in the spec of A, in the spec of C and in the
+   --  body of B). Within a compilation, there is a single wrapper of T: the
+   --  first null inclusion of T declares it, and it is recorded on T for the
+   --  others (in the main unit and in all the units it depends on), so that
+   --  "null or P.T" denotes the same type in the spec of A, in the spec of
+   --  C and in B (assignment, parameters, conformance of a body with its
+   --  declaration in another compilation unit).
+
+   --  The wrapper is declared at library level in the main unit, in the
+   --  declarations of its auxiliary node (with scope Standard), whichever
+   --  unit contains the null inclusion, together with the bodies of its
+   --  subprograms, with names derived from the expanded name of T (P.T gives
+   --  standard__p__tNIU, standard__p__tNIUA...; the upper case letters cannot
+   --  occur in the external names of user entities, and P's own wrapper of T
+   --  is p__tNI), and its subprograms (including the type support
+   --  subprograms of the wrapper, its init proc) are marked Is_Link_Once, as
+   --  the structural instances of generic units are (see Sem_Ch12.Mark_Link_
+   --  Once): every compilation that uses null or P.T, directly or through a
+   --  unit it depends on, defines the same subprograms under the same names,
+   --  and the linker keeps one copy of each. Their bodies only depend on T
+   --  (deep copy, release, equality and move of a value of T, with the pins
+   --  of the interference check, which are always generated), so the copies
+   --  are equivalent. Every object file that refers to them also defines
+   --  them, so there is no undefined reference whatever the order in which
+   --  the units are analyzed (a wrapper declared in the spec of a unit that
+   --  depends on another one would not have this property: the first unit
+   --  that declares it differs between compilations, and the unit whose
+   --  compilation declares it may not be the one whose object defines it).
+   --  The type itself has no external name of its own; the layout (one
+   --  pointer) is the same in every compilation, so values of null or P.T
+   --  are passed between units compiled separately.
+
+   --  A unit P that itself declares the wrapper of its own type T in its
+   --  spec (null or T in P, see Make_Null_Inclusion) provides it to the
+   --  other units, which reuse it (it is declared whenever P is analyzed),
+   --  and no foreign wrapper of T is made then.
+
+   function Build_Foreign_Wrapper (Typ : Entity_Id) return Entity_Id is
+      function Main_Spec_Or_Body return Node_Id;
+      --  Return the compilation unit node of the spec of the main unit if
+      --  it is a body with a separate spec, otherwise of the main unit. The
+      --  back end translates the spec first, starting with the declarations
+      --  of its auxiliary node, before any use of the wrapper.
+
+      -----------------------
+      -- Main_Spec_Or_Body --
+      -----------------------
+
+      function Main_Spec_Or_Body return Node_Id is
+         CU : constant Node_Id := Cunit (Main_Unit);
+      begin
+         if (Nkind (Unit (CU)) = N_Package_Body
+              or else (Nkind (Unit (CU)) = N_Subprogram_Body
+                        and then not Acts_As_Spec (CU)))
+           and then Present (Spec_Lib_Unit (CU))
+         then
+            return Spec_Lib_Unit (CU);
+         else
+            return CU;
+         end if;
+      end Main_Spec_Or_Body;
+
+      Aux : constant Node_Id    := Aux_Decls_Node (Main_Spec_Or_Body);
+      Loc : constant Source_Ptr := Sloc (Unit (Main_Spec_Or_Body));
+      --  The declarations are in the main unit, which generates their code
+
+      procedure Mark_Link_Once (First_D : Node_Id);
+      --  Set Is_Link_Once on the public entities declared by the
+      --  declaration First_D and the declarations that follow it in its
+      --  list, including the freeze actions
+
+      function Wrapper_Name return Name_Id;
+      --  Return the name of the wrapper: the expanded name of Typ, with
+      --  double underscores, followed by NIU (standard__stringNIU)
+
+      --------------------
+      -- Mark_Link_Once --
+      --------------------
+
+      procedure Mark_Link_Once (First_D : Node_Id) is
+         D : Node_Id;
+         E : Entity_Id;
+
+      begin
+         D := First_D;
+         while Present (D) loop
+            E := Empty;
+
+            case Nkind (D) is
+               when N_Freeze_Entity =>
+                  if Present (Actions (D)) then
+                     Mark_Link_Once (First (Actions (D)));
+                  end if;
+
+               when N_Full_Type_Declaration
+                  | N_Subprogram_Declaration
+               =>
+                  E := Defining_Entity (D);
+
+               when N_Subprogram_Body =>
+                  E := Unique_Defining_Entity (D);
+
+               when others =>
+                  null;
+            end case;
+
+            if Present (E) and then Is_Public (E) then
+               Set_Is_Link_Once (E);
+            end if;
+
+            Next (D);
+         end loop;
+      end Mark_Link_Once;
+
+      ------------------
+      -- Wrapper_Name --
+      ------------------
+
+      function Wrapper_Name return Name_Id is
+         Buf : Bounded_String;
+
+         procedure Append_Scope (S : Entity_Id);
+         --  Append the expanded name of scope S followed by "__"
+
+         ------------------
+         -- Append_Scope --
+         ------------------
+
+         procedure Append_Scope (S : Entity_Id) is
+         begin
+            if Present (S) and then S /= Standard_Standard then
+               Append_Scope (Scope (S));
+               Append (Buf, Chars (S));
+            else
+               Append (Buf, "standard");
+            end if;
+
+            Append (Buf, "__");
+         end Append_Scope;
+
+      begin
+         Append_Scope (Scope (Typ));
+         Append (Buf, Chars (Typ));
+         Append (Buf, "NIU");
+         return Name_Find (Buf);
+      end Wrapper_Name;
+
+      --  Local variables
+
+      Saved_Ghost_Config : constant Ghost_Config_Type := Ghost_Config;
+      S_Expander_Active  : constant Boolean           := Expander_Active;
+      S_Full_Analysis    : constant Boolean           := Full_Analysis;
+      S_In_Spec_Expr     : constant Boolean           := In_Spec_Expression;
+      S_Inside_A_Generic : constant Boolean           := Inside_A_Generic;
+
+      Anchor : Node_Id;
+      Last_D : Node_Id;
+      W      : Entity_Id;
+
+   --  Start of processing for Build_Foreign_Wrapper
+
+   begin
+      --  The wrapper is shared by all the null inclusions of Typ, so it gets
+      --  the Ghost mode of Typ, not that of the null inclusion
+
+      Set_Ghost_Mode (Typ);
+
+      Anchor := Make_Null_Statement (Loc);
+
+      if No (Declarations (Aux)) then
+         Set_Declarations (Aux, New_List);
+      end if;
+
+      Last_D := Last (Declarations (Aux));
+      Append_To (Declarations (Aux), Anchor);
+
+      --  The declarations are analyzed outside of the context of the null
+      --  inclusion (as for structural instances, see Sem_Ch12.Analyze_
+      --  Structural_Associations), and always expanded when code is
+      --  generated: the other compilations rely on them.
+
+      Expander_Active    := Operating_Mode = Generate_Code;
+      Full_Analysis      := True;
+      In_Spec_Expression := False;
+      Inside_A_Generic   := False;
+
+      Push_Scope (Standard_Standard);
+
+      W :=
+        Build_Wrapper
+          (Typ    => Typ,
+           Desig  => Typ,
+           Decl   => Anchor,
+           Loc    => Loc,
+           Shared => True,
+           Nam    => Wrapper_Name);
+
+      --  The wrapper is frozen here (there is no end of declarative part
+      --  after it), so that its type support subprograms (init proc,
+      --  Finalize_Address) are also declared in the main unit.
+
+      if Expander_Active then
+         declare
+            L : constant List_Id := Freeze_Entity (W, Anchor);
+         begin
+            if Present (L) then
+               Insert_List_Before_And_Analyze (Anchor, L);
+            end if;
+         end;
+
+         Insert_List_Before_And_Analyze (Anchor, Make_Wrapper_Bodies (W));
+      end if;
+
+      Pop_Scope;
+      Restore_Ghost_Region (Saved_Ghost_Config);
+
+      Expander_Active    := S_Expander_Active;
+      Full_Analysis      := S_Full_Analysis;
+      In_Spec_Expression := S_In_Spec_Expr;
+      Inside_A_Generic   := S_Inside_A_Generic;
+
+      Remove (Anchor);
+
+      if Present (Last_D) then
+         Mark_Link_Once (Next (Last_D));
+      else
+         Mark_Link_Once (First (Declarations (Aux)));
+      end if;
+
+      return W;
+   end Build_Foreign_Wrapper;
+
    ----------------------------------
    -- Build_Pending_Wrapper_Bodies --
    ----------------------------------
@@ -872,7 +1121,8 @@ package body Optional_Objects is
       Desig  : Entity_Id;
       Decl   : Node_Id;
       Loc    : Source_Ptr;
-      Shared : Boolean) return Entity_Id
+      Shared : Boolean;
+      Nam    : Name_Id := No_Name) return Entity_Id
    is
       function Make_Spec (Proc_Id : Entity_Id; W : Entity_Id) return Node_Id;
       --  Build the declaration of procedure Proc_Id (V : in out W)
@@ -938,11 +1188,15 @@ package body Optional_Objects is
       --  A serial number is added if the name is already used in the scope
       --  (wrappers of homonym types declared in different scopes).
 
-      loop
-         W_Nam := New_External_Name (Chars (Typ), "NI", Index);
-         exit when No (Current_Entity_In_Scope (W_Nam));
-         Index := Index + 1;
-      end loop;
+      if Nam /= No_Name then
+         W_Nam := Nam;
+      else
+         loop
+            W_Nam := New_External_Name (Chars (Typ), "NI", Index);
+            exit when No (Current_Entity_In_Scope (W_Nam));
+            Index := Index + 1;
+         end loop;
+      end if;
 
       Ptr_Id := Make_Defining_Identifier (Loc, New_External_Name (W_Nam, 'R'));
       W_Id   := Make_Defining_Identifier (Loc, W_Nam);
@@ -7158,15 +7412,46 @@ package body Optional_Objects is
             Loc);
          return False;
 
-      elsif not In_Current_Unit (Typ, Ind) then
+      --  A type declared in another unit gets a wrapper declared in the
+      --  main unit (see Build_Foreign_Wrapper), which needs the full
+      --  declaration of the type.
+
+      elsif not In_Current_Unit (Typ, Ind)
+        and then (From_Limited_With (Typ)
+                   or else (Is_Incomplete_Type (Typ)
+                             and then From_Limited_With (Typ)))
+      then
          Error_Msg
-           ("null inclusion is not yet supported for types declared in "
-            & "another unit", Loc);
+           ("null inclusion is not supported for a type of a limited view "
+            & "(limited with)", Loc);
+         return False;
+
+      elsif not In_Current_Unit (Typ, Ind)
+        and then (Is_Incomplete_Type (Typ) or else not Is_Frozen (Typ))
+      then
+         Error_Msg
+           ("null inclusion is not yet supported for an incomplete type "
+            & "declared in another unit", Loc);
+         return False;
+
+      elsif not In_Current_Unit (Typ, Ind) and then Is_Ghost_Entity (Typ)
+      then
+         Error_Msg
+           ("null inclusion is not yet supported for a Ghost type declared "
+            & "in another unit", Loc);
          return False;
 
       --  Subtypes other than the first subtype, which may add a constraint
 
-      elsif not Is_Incomplete_Type (Typ) and then not Is_First_Subtype (Typ)
+      --  The string types of Standard are first subtypes, but their base
+      --  type is anonymous (see Cstand).
+
+      elsif not Is_Incomplete_Type (Typ)
+        and then not Is_First_Subtype (Typ)
+        and then not (Scope (Typ) = Standard_Standard
+                       and then Is_Array_Type (Typ)
+                       and then not Is_Constrained (Typ)
+                       and then not Is_Itype (Typ))
       then
          if Is_Constrained (Typ)
            and then not Is_Constrained (First_Subtype (Typ))
@@ -7187,6 +7472,7 @@ package body Optional_Objects is
       --  example for a library-level subprogram, or an accept statement.
 
       elsif No (Existing_Wrapper (Typ))
+        and then In_Current_Unit (Typ, Ind)
         and then No (Insertion_Point (Context))
       then
          Error_Msg ("null inclusion is not yet supported in this context",
@@ -7484,7 +7770,15 @@ package body Optional_Objects is
 
       W := Existing_Wrapper (Typ);
 
-      if No (W) then
+      --  A type declared in another unit (see Build_Foreign_Wrapper)
+
+      if No (W)
+        and then No (Self_Typ)
+        and then not In_Current_Unit (Typ, Ind)
+      then
+         W := Build_Foreign_Wrapper (Typ);
+
+      elsif No (W) then
          Decl := Insertion_Point (Context);
          Scop := Wrapper_Scope (Decl);
 
