@@ -5452,7 +5452,19 @@ package body Sem_Ch4 is
 
       --  GNAT extension (AI22-0152-1): the prefix is an optional object,
       --  select from its designated value (Pref._p.all), unless this is the
-      --  selection of the component of the wrapper itself.
+      --  selection of the component of the wrapper itself. An access value
+      --  designating an optional object (the Element discriminant of the
+      --  Reference_Type of a container of optional objects) is dereferenced
+      --  first.
+
+      if Is_Access_Type (Prefix_Type)
+        and then Is_Optional_Wrapper (Designated_Type (Prefix_Type))
+        and then Chars (Sel) /= Wrapper_Component_Name
+        and then not Is_Remote_Access_To_Class_Wide_Type (Prefix_Type)
+      then
+         Insert_Explicit_Dereference (Pref);
+         Prefix_Type := Etype (Pref);
+      end if;
 
       if Is_Optional_Wrapper (Prefix_Type)
         and then Chars (Sel) /= Wrapper_Component_Name

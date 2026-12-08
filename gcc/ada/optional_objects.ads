@@ -73,9 +73,20 @@
 --  compilation (see Build_Foreign_Wrapper in the body), unless the unit
 --  of the type declares one in its spec, which is then reused.
 
---  Only untagged, nonlimited record and array types are supported for now,
---  without constraint, outside of generic units; for a type of another
---  unit, not through a limited view, nor an incomplete type.
+--  Supported for now: nonlimited record and array types, specific tagged
+--  types (not class-wide, interface or abstract types), and private types
+--  whose full view is not elementary where it is visible (where only the
+--  partial view is seen, the value is held in a block whatever the full
+--  view), without constraint; for a type of another unit, not through a
+--  limited view, nor an incomplete type.
+
+--  In a generic unit (not in the profile of a generic subprogram), null or
+--  E for a formal type E, a type of the template or another type: in the
+--  template, which generates no code, the wrapper is declared without
+--  bodies and is never recorded on a type declared outside of the template.
+--  The null inclusion is processed again in each instance, where null or E
+--  denotes the wrapper of the actual of E (the same type as null or the
+--  actual outside of the instance). See Make_Null_Inclusion in the body.
 
 --  The wrapper also has an equality function (field Optional_Wrapper_
 --  Equality), which is used for its predefined equality and for the
@@ -262,11 +273,12 @@ package Optional_Objects is
 
    procedure Complete_Optional_Wrapper (Full_T : Entity_Id; Inc_T : Entity_Id);
    --  Called after the analysis of the full type declaration of Full_T, if
-   --  Full_T or its incomplete view Inc_T (Empty if none) has an optional
-   --  wrapper. Record the wrapper of Inc_T also as the wrapper of Full_T, and
-   --  check that Full_T is a type supported in null inclusions; this is where
-   --  a record type with a self-referencing optional component is found to
-   --  be limited because of a limited component.
+   --  Full_T or its incomplete or partial view Inc_T (Empty if none) has an
+   --  optional wrapper. Record the wrapper of Inc_T also as the wrapper of
+   --  Full_T, and check that Full_T is a type supported in null inclusions;
+   --  this is where a record type with a self-referencing optional component
+   --  is found to be limited because of a limited component, or a private
+   --  type to have an elementary full view.
 
    function Declaration_Pin_Cleanups (Scop : Entity_Id) return List_Id;
    --  Called by Exp_Ch7.Expand_Cleanup_Actions for the block or body whose
@@ -508,7 +520,9 @@ package Optional_Objects is
    --  wrapper can be generated for Ind in this context, otherwise post an
    --  error on Ind and return False. If Self_Typ is present, Ind denotes the
    --  record type Self_Typ that is being declared (a self-referencing
-   --  component). Otherwise the subtype mark of Ind is analyzed.
+   --  component). Otherwise the subtype mark of Ind is analyzed; in an
+   --  instance, the actual of a formal type is checked (see Wrapped_Type in
+   --  the body), and an error is then reported as an instantiation error.
 
    procedure Make_Null_Inclusion
      (Ind      : Node_Id;

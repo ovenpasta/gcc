@@ -2976,8 +2976,16 @@ package body Optional_Objects is
       elsif Is_Class_Wide_Type (Typ) then
          Error ("null inclusion is not yet supported for class-wide types");
 
-      elsif Is_Tagged_Type (Typ) then
-         Error ("null inclusion is not yet supported for tagged types");
+      elsif Is_Interface (Typ) then
+         Error ("null inclusion is not yet supported for interface types");
+
+      --  A specific tagged type (including a controlled type): the value is
+      --  copied, finalized and compared as a value of the specific type,
+      --  whose tag is always that of the type (the block is allocated by
+      --  "new T'(V)"). An abstract type has no values.
+
+      elsif Is_Tagged_Type (Typ) and then Is_Abstract_Type (Typ) then
+         Error ("null inclusion is not allowed for abstract types");
 
       --  A formal incomplete type has no full view whose objects could be
       --  allocated in the template
@@ -8077,7 +8085,7 @@ package body Optional_Objects is
          --  (its equality is then directly visible where the type is). The
          --  instance is the outermost one that does not contain the type.
 
-         if In_Instance and then not In_Generic_Template then
+         if In_Instance then
             declare
                Ent : Entity_Id;
                P   : Node_Id := Parent (Decl);
