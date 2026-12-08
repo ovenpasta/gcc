@@ -9517,6 +9517,18 @@ package body Optional_Objects is
       elsif Is_Optional_Dereference (N) then
          return Prefix (Prefix (N));
 
+      --  T'(E), an operand of an operator (see Retry_Optional_Operator)
+
+      elsif Nkind (N) = N_Qualified_Expression
+        and then not Comes_From_Source (N)
+        and then Original_Node (N) /= N
+        and then (Is_Optional_Dereference (Expression (N))
+                   or else (Present (Etype (Expression (N)))
+                             and then Is_Optional_Wrapper
+                                        (Etype (Expression (N)))))
+      then
+         return Expression (N);
+
       --  (_p => new T'(E))
 
       elsif Is_Optional_Aggregate (N) then

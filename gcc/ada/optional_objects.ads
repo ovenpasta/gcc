@@ -577,8 +577,9 @@ package Optional_Objects is
    function Optional_Rewritten_Operand (N : Node_Id) return Node_Id;
    --  If N is the result of the rewriting of an expression E during its
    --  analysis or resolution, as the dereference E._p.all of an optional
-   --  object (see Rewrite_Optional_Prefix and Resolve_Optional_Conversion)
-   --  or as the implicit allocation (_p => new T'(E)), return E, otherwise
+   --  object (see Rewrite_Optional_Prefix and Resolve_Optional_Conversion),
+   --  as the implicit allocation (_p => new T'(E)) or as the qualified
+   --  expression T'(E) (see Retry_Optional_Operator), return E, otherwise
    --  Empty. Used by Sem_Ch12.Save_Global_References: the references in E
    --  are saved in the generic template, the rewriting being done again in
    --  each instance.

@@ -18404,7 +18404,31 @@ package body Sem_Ch12 is
                     (N, Is_Component_Right_Opnd (N2));
                end if;
 
-               Reset_Entity (N);
+               --  GNAT extension (AI22-0152-1): an operand that is an
+               --  optional object was qualified by its designated type
+               --  (see Optional_Objects.Retry_Optional_Operator), which is
+               --  done again in the instance: the operator is resolved
+               --  again there.
+
+               if Optional_Objects_Used
+                 and then
+                   ((Nkind (N2) in N_Binary_Op
+                      and then Nkind (Left_Opnd (N2)) =
+                                 N_Qualified_Expression
+                      and then Present
+                                 (Optional_Rewritten_Operand
+                                   (Left_Opnd (N2))))
+                    or else
+                      (Nkind (Right_Opnd (N2)) = N_Qualified_Expression
+                        and then Present
+                                   (Optional_Rewritten_Operand
+                                     (Right_Opnd (N2)))))
+               then
+                  Set_Associated_Node (N, Empty);
+                  Set_Etype           (N, Empty);
+               else
+                  Reset_Entity (N);
+               end if;
 
             --  The analysis of the generic copy transformed the operator into
             --  some other construct. Propagate the changes to the template if
