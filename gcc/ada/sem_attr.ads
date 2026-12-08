@@ -369,6 +369,16 @@ package Sem_Attr is
       --     9 = by descriptor (A    contiguous array)
       --    10 = by descriptor (NCA  non-contiguous array)
 
+      ----------
+      -- Move --
+      ----------
+
+      Attribute_Move => True,
+      --  GNAT extension (AI22-0164-3), with -gnatX0: X'Move, where X is a
+      --  variable of an optional subtype (AI22-0152-1), yields the value of
+      --  X and leaves X null. The value is transferred, not copied. See
+      --  Optional_Objects.Analyze_Move_Attribute.
+
       --------------------
       -- Null_Parameter --
       --------------------

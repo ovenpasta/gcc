@@ -863,6 +863,7 @@ package Gen_IL.Fields is
       Optional_Wrapper_Adjust,
       Optional_Wrapper_Equality,
       Optional_Wrapper_Finalize,
+      Optional_Wrapper_Move,
       Optional_Wrapper_Release,
       Original_Access_Type,
       Original_Array_Type,

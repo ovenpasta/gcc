@@ -5298,6 +5298,26 @@ package body Exp_Ch7 is
          else
             Must_Export := Has_Subprogram_Call (N) = Abandon;
             Insert_Nod  := Last_Object;
+
+            --  GNAT extension (AI22-0152-1): likewise if a call is among the
+            --  actions inserted before the related node, which may come after
+            --  the declaration of a transient object (the block of an optional
+            --  object built by an allocator whose aggregate has a component
+            --  moved from a temporary, see Optional_Objects.Expand_Move_
+            --  Attribute): the transient object, which owns storage, must be
+            --  finalized if the call raises an exception.
+
+            if not Must_Export and then Optional_Objects_Used then
+               Obj_Decl := First_Object;
+               while Present (Obj_Decl) and then Obj_Decl /= Related_Node loop
+                  if Has_Subprogram_Call (Obj_Decl) = Abandon then
+                     Must_Export := True;
+                     exit;
+                  end if;
+
+                  Next (Obj_Decl);
+               end loop;
+            end if;
          end if;
 
          Insert_List_After_And_Analyze (Insert_Nod, Act_Cleanup);

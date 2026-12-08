@@ -4046,6 +4046,13 @@ package Einfo is
 --       component to null. Returned by Exp_Util.Find_Controlled_Prim_Op for
 --       Name_Finalize.
 
+--    Optional_Wrapper_Move [base type only]
+--       Defined in all type entities. Set for an optional wrapper type (see
+--       flag Is_Optional_Wrapper): denotes its Move function, which returns
+--       the value of its in out formal and sets the formal to null, without
+--       copying the designated value (see Optional_Objects.Expand_Move_
+--       Attribute, attribute Move).
+
 --    Optional_Wrapper_Release [base type only]
 --       Defined in all type entities. Set for an optional wrapper type (see
 --       flag Is_Optional_Wrapper): denotes its Release procedure, which takes
@@ -5251,6 +5258,7 @@ package Einfo is
    --    Optional_Wrapper_Adjust              (base type only)
    --    Optional_Wrapper_Equality            (base type only)
    --    Optional_Wrapper_Finalize            (base type only)
+   --    Optional_Wrapper_Move                (base type only)
    --    Optional_Wrapper_Release             (base type only)
    --    Partial_View_Has_Unknown_Discr
    --    Size_Depends_On_Discriminant

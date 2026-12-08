@@ -47,6 +47,7 @@ with Namet;          use Namet;
 with Nmake;          use Nmake;
 with Nlists;         use Nlists;
 with Opt;            use Opt;
+with Optional_Objects; use Optional_Objects;
 with Restrict;       use Restrict;
 with Rident;         use Rident;
 with Rtsfind;        use Rtsfind;
@@ -6507,6 +6508,13 @@ package body Exp_Aggr is
       T : constant Entity_Id := Etype (N);
 
    begin
+      --  GNAT extension (AI22-0164-3): components whose value is moved are
+      --  built last.
+
+      if Optional_Objects_Used then
+         Order_Aggregate_Moves (N);
+      end if;
+
       --  Record aggregate case
 
       if Is_Record_Type (T)

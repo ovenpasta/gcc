@@ -5473,6 +5473,25 @@ package body Sem_Attr is
          Check_Modular_Integer_Type;
          Set_Etype (N, Universal_Integer);
 
+      ----------
+      -- Move --
+      ----------
+
+      --  GNAT extension (AI22-0164-3), see Optional_Objects
+
+      when Attribute_Move =>
+         if not All_Extensions_Allowed then
+            Error_Msg_Name_1 := Aname;
+            Error_Msg_GNAT_Extension ("attribute %", Loc);
+            raise Bad_Attribute;
+         end if;
+
+         Check_E0;
+
+         if not Analyze_Move_Attribute (N) then
+            raise Bad_Attribute;
+         end if;
+
       --------------------
       -- Null_Parameter --
       --------------------
@@ -10357,6 +10376,15 @@ package body Sem_Attr is
 
       when Attribute_Modulus =>
          Fold_Uint (N, Modulus (P_Type), Static);
+
+      ----------
+      -- Move --
+      ----------
+
+      --  Not a static attribute, and it changes its prefix
+
+      when Attribute_Move =>
+         null;
 
       --------------------
       -- Null_Parameter --

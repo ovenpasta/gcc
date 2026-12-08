@@ -102,6 +102,23 @@ with Types; use Types;
 
 package Optional_Objects is
 
+   function Analyze_Move_Attribute (N : Node_Id) return Boolean;
+   --  Called by Sem_Attr.Analyze_Attribute for N, a reference to attribute
+   --  Move (AI22-0164-3) without expressions, whose prefix has been
+   --  analyzed. Check its legality and set its type, the type of the prefix
+   --  (the optional wrapper), then return True; otherwise report an error
+   --  and return False. Legality rules: the prefix is a variable (not a
+   --  constant, a formal parameter of mode in or a function result); it is
+   --  of an optional subtype ("null or T"; other composite subtypes, which
+   --  the AI also allows, are not yet supported); it is not a component
+   --  that depends on a discriminant of a mutable object (as for an actual
+   --  of mode in out with optional parts, see Check_Optional_Actuals); and
+   --  the attribute is the value of an assignment context: the expression
+   --  of an object declaration, of an assignment, of a component of an
+   --  aggregate, of an actual parameter, of a return statement or of a
+   --  default expression, possibly as a dependent expression of conditional
+   --  expressions and through qualified expressions.
+
    procedure Build_Pending_Wrapper_Bodies (Typ : Entity_Id);
    --  Called when type Typ is frozen, after its own type support subprograms
    --  have been built. If Typ has an optional wrapper whose Adjust and
@@ -297,6 +314,41 @@ package Optional_Objects is
    --  that dereference optional objects (their access checks): an exception
    --  would otherwise leave the block allocated and lost. The order of
    --  evaluation of the components of an aggregate is arbitrary.
+
+   procedure Expand_Move_Attribute (N : Node_Id);
+   --  Expand N, a reference X'Move to attribute Move whose prefix X is of an
+   --  optional wrapper type W (see Analyze_Move_Attribute), as a call to the
+   --  Move function of the wrapper (built with the other subprograms of the
+   --  wrapper, see Make_Wrapper_Bodies):
+
+   --    X'Move   ==>   TNIM (X, C)
+
+   --    function TNIM (V : in out TNI; C : Boolean) return TNI is
+   --    begin
+   --       if C and then Pins_In_Use /= 0 and then V._p /= null then
+   --          Check_Release (V._p.all'Address);
+   --       end if;
+   --       return R : TNI do         --  R._p is null
+   --          R._p := V._p;          --  with abort deferred
+   --          V._p := null;
+   --       end return;
+   --    end TNIM;
+
+   --  The name X is evaluated once (an actual of mode in out), the block
+   --  designated by X is transferred to the result without copy (no Adjust,
+   --  no Finalize of the designated value), and X is left null. The result
+   --  is a function result: the existing protocols move it into its target
+   --  (an assignment, an initialization, an aggregate component, an actual,
+   --  a return), and the transient scope of the construct finalizes it if
+   --  it is not moved (an exception raised after the move, or a conversion
+   --  to the designated type, which copies the value).
+
+   --  Interference check: C is True unless the check is suppressed at N.
+   --  Moving the value of X while its block is pinned (a reference into it
+   --  is live across user code) raises Program_Error before anything is
+   --  changed: the reference would otherwise silently designate a part of
+   --  another object. The block keeps its address, so the pins of other
+   --  blocks, keyed by address, stay valid.
 
    procedure Expand_Optional_Assignment (N : Node_Id);
    --  Expand assignment statement N, whose target is of an optional wrapper
@@ -527,6 +579,16 @@ package Optional_Objects is
 
    function Optional_Objects_Used return Boolean;
    --  True if a null inclusion has been processed in the current compilation
+
+   procedure Order_Aggregate_Moves (N : Node_Id);
+   --  Called at the start of the expansion of aggregate N. If N is a record
+   --  aggregate whose components are named, move to the end of its list the
+   --  components whose value is moved (see Expand_Move_Attribute), possibly
+   --  in a subaggregate: the order of evaluation of the components of an
+   --  aggregate is arbitrary, and the aggregate may be built in place (in
+   --  an object, or in the block of an optional object, which is not
+   --  finalized if an exception is raised), so that no other component may
+   --  raise an exception after a moved value has been stored.
 
    procedure Order_Optional_Actuals
      (N       : Node_Id;

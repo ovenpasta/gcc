@@ -636,6 +636,150 @@ package body Optional_Objects is
       return Present (Pool) and then not Is_Safe_Run_Time_Entity (Pool);
    end Allocator_May_Run_User_Code;
 
+   ----------------------------
+   -- Analyze_Move_Attribute --
+   ----------------------------
+
+   function Analyze_Move_Attribute (N : Node_Id) return Boolean is
+      P   : constant Node_Id   := Prefix (N);
+      Typ : constant Entity_Id := Etype (P);
+
+      function In_Assignment_Context return Boolean;
+      --  True if N is the value of an assignment context (AI22-0164-3,
+      --  legality rules of Move, see the spec), looking through qualified
+      --  expressions and the dependent expressions of conditional
+      --  expressions. A context built by the compiler (a copy of a default
+      --  expression) is accepted: its source was checked.
+
+      ---------------------------
+      -- In_Assignment_Context --
+      ---------------------------
+
+      function In_Assignment_Context return Boolean is
+         Ctx : Node_Id := N;
+         Par : Node_Id := Parent (N);
+
+      begin
+         loop
+            case Nkind (Par) is
+               when N_Qualified_Expression =>
+                  null;
+
+               --  A dependent expression, not the condition
+
+               when N_If_Expression =>
+                  exit when Ctx = First (Expressions (Par));
+
+               --  The expression of an alternative: continue from the case
+               --  expression (the selector is not an alternative)
+
+               when N_Case_Expression_Alternative =>
+                  Par := Parent (Par);
+
+               when others =>
+                  exit;
+            end case;
+
+            Ctx := Par;
+            Par := Parent (Par);
+         end loop;
+
+         if No (Par) then
+            return False;
+
+         elsif not Comes_From_Source (Par) then
+            return True;
+         end if;
+
+         case Nkind (Par) is
+            when N_Assignment_Statement
+               | N_Component_Association
+               | N_Component_Declaration
+               | N_Expression_Function
+               | N_Iterated_Component_Association
+               | N_Object_Declaration
+               | N_Parameter_Specification
+               | N_Simple_Return_Statement
+            =>
+               return Ctx = Expression (Par);
+
+            when N_Aggregate =>
+               return Is_List_Member (Ctx)
+                 and then List_Containing (Ctx) = Expressions (Par);
+
+            when N_Extension_Aggregate =>
+               return Ctx = Ancestor_Part (Par)
+                 or else (Is_List_Member (Ctx)
+                           and then List_Containing (Ctx) = Expressions (Par));
+
+            when N_Parameter_Association =>
+               return Ctx = Explicit_Actual_Parameter (Par);
+
+            --  (a default actual is analyzed before it is inserted in the
+            --  list of actuals)
+
+            when N_Entry_Call_Statement
+               | N_Function_Call
+               | N_Procedure_Call_Statement
+            =>
+               return Ctx /= Name (Par);
+
+            when N_Generic_Association =>
+               return Ctx = Explicit_Generic_Actual_Parameter (Par);
+
+            when others =>
+               return False;
+         end case;
+      end In_Assignment_Context;
+
+   --  Start of processing for Analyze_Move_Attribute
+
+   begin
+      Error_Msg_Name_1 := Name_Move;
+
+      if No (Typ) or else Typ = Any_Type then
+         return False;
+
+      elsif not Is_Variable (P) then
+         Error_Msg_N ("prefix of attribute % must be a variable", P);
+         return False;
+
+      elsif not Is_Optional_Wrapper (Base_Type (Typ)) then
+         if Is_Composite_Type (Typ) then
+            Error_Msg_N
+              ("attribute % of an object that is not optional is not yet "
+               & "supported", N);
+         else
+            Error_Msg_N
+              ("prefix of attribute % must be of an optional or composite "
+               & "subtype", P);
+         end if;
+
+         return False;
+
+      --  As for an actual of mode in out (see Check_Optional_Actuals)
+
+      elsif Is_Dependent_Component_Of_Mutable_Object (P) then
+         Error_Msg_N
+           ("prefix of attribute % is a component depending on a "
+            & "discriminant of a mutable object", P);
+         Error_Msg_N
+           ("\declare the object with a discriminant constraint", P);
+         return False;
+
+      elsif not In_Assignment_Context then
+         Error_Msg_N
+           ("attribute % must be the value of an assignment, a "
+            & "declaration, an aggregate component, an actual parameter of "
+            & "mode in or a return statement", N);
+         return False;
+      end if;
+
+      Note_Possible_Modification (P, Sure => True);
+      Set_Etype (N, Typ);
+      return True;
+   end Analyze_Move_Attribute;
+
    ------------------
    -- Bodies_Built --
    ------------------
@@ -691,7 +835,7 @@ package body Optional_Objects is
         and then not In_Ignored_Ghost_Scope (Typ)
       then
          declare
-            type Subps is array (1 .. 4) of Entity_Id;
+            type Subps is array (1 .. 5) of Entity_Id;
 
             Ptr : constant Entity_Id := Optional_Access_Type (Typ);
             L   : List_Id;
@@ -699,6 +843,7 @@ package body Optional_Objects is
             for S of Subps'(Optional_Wrapper_Adjust (Typ),
                             Optional_Wrapper_Finalize (Typ),
                             Optional_Wrapper_Equality (Typ),
+                            Optional_Wrapper_Move (Typ),
                             (if Present (Ptr)
                              then Optional_Wrapper_Release (Ptr)
                              else Empty))
@@ -767,6 +912,8 @@ package body Optional_Objects is
       Eq_Id    : Entity_Id;
       Fin_Decl : Node_Id;
       Fin_Id   : Entity_Id;
+      Mov_Decl : Node_Id;
+      Mov_Id   : Entity_Id;
       Ptr_Decl : Node_Id;
       Ptr_Id   : Entity_Id;
       Rel_Decl  : Node_Id;
@@ -803,6 +950,7 @@ package body Optional_Objects is
       Fin_Id := Make_Defining_Identifier (Loc, New_External_Name (W_Nam, 'F'));
       Eq_Id  := Make_Defining_Identifier (Loc, New_External_Name (W_Nam, 'E'));
       Rel_Id := Make_Defining_Identifier (Loc, New_External_Name (W_Nam, 'D'));
+      Mov_Id := Make_Defining_Identifier (Loc, New_External_Name (W_Nam, 'M'));
 
       --  Generate:
       --    type TNIR is access T;
@@ -918,6 +1066,34 @@ package body Optional_Objects is
 
       Set_Optional_Wrapper_Release (W_Id, Rel_Id);
       Set_Optional_Wrapper_Release (Ptr_Id, Rel_Id);
+
+      --  Generate:
+      --    function TNIM (V : in out TNI; C : Boolean) return TNI;
+
+      --  The function of attribute Move (see Expand_Move_Attribute)
+
+      Mov_Decl :=
+        Make_Subprogram_Declaration (Loc,
+          Specification =>
+            Make_Function_Specification (Loc,
+              Defining_Unit_Name       => Mov_Id,
+              Parameter_Specifications => New_List (
+                Make_Parameter_Specification (Loc,
+                  Defining_Identifier =>
+                    Make_Defining_Identifier (Loc, Name_V),
+                  In_Present          => True,
+                  Out_Present         => True,
+                  Parameter_Type      => New_Occurrence_Of (W_Id, Loc)),
+                Make_Parameter_Specification (Loc,
+                  Defining_Identifier =>
+                    Make_Defining_Identifier (Loc, Name_C),
+                  Parameter_Type      =>
+                    New_Occurrence_Of (Standard_Boolean, Loc))),
+              Result_Definition        => New_Occurrence_Of (W_Id, Loc)));
+      Insert_Before (Decl, Mov_Decl);
+      Analyze (Mov_Decl);
+
+      Set_Optional_Wrapper_Move (W_Id, Mov_Id);
 
       Set_Optional_Wrapper_Adjust   (W_Id, Adj_Id);
       Set_Optional_Wrapper_Equality (W_Id, Eq_Id);
@@ -1048,6 +1224,12 @@ package body Optional_Objects is
             return Type_May_Run_User_Code (Typ, Finalize_Op);
          elsif Subp = Optional_Wrapper_Equality (Typ) then
             return Type_May_Run_User_Code (Typ, Equality_Op);
+
+         --  (the Move function only moves the pointer, see Expand_Move_
+         --  Attribute)
+
+         elsif Subp = Optional_Wrapper_Move (Typ) then
+            return False;
 
          --  (the initialization procedure of a wrapper only sets its
          --  pointer to null: the wrapper has no Initialize procedure,
@@ -3964,6 +4146,124 @@ package body Optional_Objects is
 
       return W;
    end Existing_Wrapper;
+
+   ---------------------------
+   -- Expand_Move_Attribute --
+   ---------------------------
+
+   procedure Expand_Move_Attribute (N : Node_Id) is
+      Loc : constant Source_Ptr := Sloc (N);
+      Typ : constant Entity_Id  := Etype (N);
+      W   : constant Entity_Id  := Base_Type (Typ);
+
+      function Hoistable return Boolean;
+      --  True if N is a component of an aggregate (possibly of a subaggregate,
+      --  through qualified expressions) that is evaluated once, not in an
+      --  iterated component association or a quantified expression, where
+      --  the prefix could denote a different object at each evaluation
+
+      function Move_Call (Obj : Node_Id; Check : Boolean) return Node_Id;
+      --  Return the call TNIM (Obj, Check)
+
+      ---------------
+      -- Hoistable --
+      ---------------
+
+      function Hoistable return Boolean is
+         Agg : Boolean := False;
+         P   : Node_Id := Parent (N);
+
+      begin
+         while Nkind (P) in N_Aggregate
+                          | N_Component_Association
+                          | N_Qualified_Expression
+         loop
+            Agg := Agg or else Nkind (P) = N_Aggregate;
+            P := Parent (P);
+         end loop;
+
+         if not Agg then
+            return False;
+         end if;
+
+         while Present (P) loop
+            if Nkind (P) in N_Iterated_Component_Association
+                          | N_Iterated_Element_Association
+                          | N_Quantified_Expression
+            then
+               return False;
+
+            elsif Nkind (P) in N_Statement_Other_Than_Procedure_Call
+                             | N_Procedure_Call_Statement
+                             | N_Declaration
+                             | N_Later_Decl_Item
+            then
+               return True;
+            end if;
+
+            P := Parent (P);
+         end loop;
+
+         return True;
+      end Hoistable;
+
+      ---------------
+      -- Move_Call --
+      ---------------
+
+      function Move_Call (Obj : Node_Id; Check : Boolean) return Node_Id is
+      begin
+         return
+           Make_Function_Call (Loc,
+             Name                   =>
+               New_Occurrence_Of (Optional_Wrapper_Move (W), Loc),
+             Parameter_Associations => New_List (
+               Obj,
+               New_Occurrence_Of (Boolean_Literals (Check), Loc)));
+      end Move_Call;
+
+      --  Local variables
+
+      Check : constant Boolean := Pins_Enabled;
+      Tmp   : Entity_Id;
+
+   --  Start of processing for Expand_Move_Attribute
+
+   begin
+      --  A component of an aggregate: the value is moved into a temporary
+      --  before the evaluation of the aggregate, then from the temporary
+      --  into the component, which cannot fail; such components are built
+      --  after the others (see Order_Aggregate_Moves). The aggregate may be
+      --  built in place, in an object (or the block of an optional object)
+      --  that is not finalized if the evaluation of another component (or a
+      --  check of the move) raises an exception: the moved value is then
+      --  finalized with the temporary, by the transient scope of the
+      --  construct, and is not lost. Generate:
+
+      --    Tmp : TNI := TNIM (X, C);    --  before the construct
+      --    ... TNIM (Tmp, False) ...    --  the component
+
+      if Hoistable then
+         Tmp := Make_Temporary (Loc, 'M', N);
+
+         Insert_Action (N,
+           Make_Object_Declaration (Loc,
+             Defining_Identifier => Tmp,
+             Object_Definition   => New_Occurrence_Of (W, Loc),
+             Expression          =>
+               Move_Call (Relocate_Node (Prefix (N)), Check)));
+
+         Rewrite (N, Move_Call (New_Occurrence_Of (Tmp, Loc), False));
+
+      --  Generate:
+      --    TNIM (X, C)
+
+      else
+         Rewrite (N, Move_Call (Relocate_Node (Prefix (N)), Check));
+      end if;
+
+      Analyze_And_Resolve (N, Typ);
+   end Expand_Move_Attribute;
 
    --------------------------------
    -- Expand_Optional_Assignment --
@@ -8475,6 +8775,68 @@ package body Optional_Objects is
       Append_List_To
         (Statements (Handled_Statement_Sequence (Last (Bodies))), Eq_Stmts);
 
+      --  Generate:
+      --    function TNIM (V : in out TNI; C : Boolean) return TNI is
+      --    begin
+      --       if C then
+      --          if Pins_In_Use /= 0 and then V._p /= null then
+      --             Check_Release (V._p.all'Address);
+      --          end if;
+      --       end if;
+      --       return R : TNI do
+      --          Abort_Defer;
+      --          R._p := V._p;
+      --          V._p := null;
+      --          Abort_Undefer;
+      --       end return;
+      --    end TNIM;
+
+      --  The function of attribute Move (see Expand_Move_Attribute). The
+      --  return object is created (and attached for its finalization by
+      --  the caller) before the pointer is moved, and nothing can raise an
+      --  exception after the move: the block always has exactly one owner.
+      --  Abort is deferred so that an abort never leaves it with two.
+
+      declare
+         Mov_Stmts : constant List_Id   := New_List;
+         Res       : constant Entity_Id := Make_Temporary (Loc, 'R');
+
+      begin
+         Append_To (Mov_Stmts,
+           Make_Assignment_Statement (Loc,
+             Name       =>
+               Make_Selected_Component (Loc,
+                 Prefix        => New_Occurrence_Of (Res, Loc),
+                 Selector_Name => New_Occurrence_Of (Comp, Loc)),
+             Expression => Comp_Ref));
+         Append_To (Mov_Stmts,
+           Make_Assignment_Statement (Loc,
+             Name       => Comp_Ref,
+             Expression => Make_Null (Loc)));
+
+         if Abort_Allowed then
+            Prepend_To (Mov_Stmts, Build_Runtime_Call (Loc, RE_Abort_Defer));
+            Append_To (Mov_Stmts, Build_Runtime_Call (Loc, RE_Abort_Undefer));
+         end if;
+
+         Append_To (Bodies,
+           Make_Body (Optional_Wrapper_Move (W),
+             Decls => New_List,
+             Stmts => New_List (
+               Make_If_Statement (Loc,
+                 Condition       => Make_Identifier (Loc, Name_C),
+                 Then_Statements => New_List (
+                   Make_Release_Check (Comp_Ref))),
+               Make_Extended_Return_Statement (Loc,
+                 Return_Object_Declarations => New_List (
+                   Make_Object_Declaration (Loc,
+                     Defining_Identifier => Res,
+                     Object_Definition   => New_Occurrence_Of (W, Loc))),
+                 Handled_Statement_Sequence =>
+                   Make_Handled_Sequence_Of_Statements (Loc,
+                     Statements => Mov_Stmts)))));
+      end;
+
       return Bodies;
    end Make_Wrapper_Bodies;
 
@@ -8798,6 +9160,109 @@ package body Optional_Objects is
          return False;
       end if;
    end Optional_Types_Compatible;
+
+   ---------------------------
+   -- Order_Aggregate_Moves --
+   ---------------------------
+
+   procedure Order_Aggregate_Moves (N : Node_Id) is
+      function Has_Move (E : Node_Id) return Boolean;
+      --  True if component expression E is a call to the Move function of
+      --  an optional wrapper (see Expand_Move_Attribute), or a subaggregate
+      --  with such a component, through qualified expressions
+
+      --------------
+      -- Has_Move --
+      --------------
+
+      function Has_Move (E : Node_Id) return Boolean is
+         X     : Node_Id := E;
+         Assoc : Node_Id;
+         Elmt  : Node_Id;
+         Subp  : Entity_Id;
+         Typ   : Entity_Id;
+
+      begin
+         while Nkind (X) = N_Qualified_Expression loop
+            X := Expression (X);
+         end loop;
+
+         case Nkind (X) is
+            when N_Function_Call =>
+               if Is_Entity_Name (Name (X))
+                 and then Present (Entity (Name (X)))
+                 and then Ekind (Entity (Name (X))) = E_Function
+               then
+                  Subp := Entity (Name (X));
+                  Typ  := Base_Type (Etype (Subp));
+
+                  return Is_Optional_Wrapper (Typ)
+                    and then Subp = Optional_Wrapper_Move (Typ);
+               end if;
+
+            when N_Aggregate =>
+               Elmt := First (Expressions (X));
+               while Present (Elmt) loop
+                  if Has_Move (Elmt) then
+                     return True;
+                  end if;
+
+                  Next (Elmt);
+               end loop;
+
+               Assoc := First (Component_Associations (X));
+               while Present (Assoc) loop
+                  if Nkind (Assoc) = N_Component_Association
+                    and then not Box_Present (Assoc)
+                    and then Has_Move (Expression (Assoc))
+                  then
+                     return True;
+                  end if;
+
+                  Next (Assoc);
+               end loop;
+
+            when others =>
+               null;
+         end case;
+
+         return False;
+      end Has_Move;
+
+      --  Local variables
+
+      Assoc : Node_Id;
+      Moves : List_Id;
+      Nxt   : Node_Id;
+
+   --  Start of processing for Order_Aggregate_Moves
+
+   begin
+      if not Is_Record_Type (Etype (N))
+        or else Present (Expressions (N))
+        or else No (Component_Associations (N))
+      then
+         return;
+      end if;
+
+      Moves := New_List;
+      Assoc := First (Component_Associations (N));
+      while Present (Assoc) loop
+         Nxt := Next (Assoc);
+
+         if Nkind (Assoc) = N_Component_Association
+           and then not Box_Present (Assoc)
+           and then Has_Move (Expression (Assoc))
+         then
+            Remove (Assoc);
+            Append (Assoc, Moves);
+         end if;
+
+         Assoc := Nxt;
+      end loop;
+
+      Append_List (Moves, Component_Associations (N));
+   end Order_Aggregate_Moves;
 
    ----------------------------
    -- Order_Optional_Actuals --
@@ -9264,6 +9729,7 @@ package body Optional_Objects is
            and then Subp in Optional_Wrapper_Adjust (Typ)
                           | Optional_Wrapper_Equality (Typ)
                           | Optional_Wrapper_Finalize (Typ)
+                          | Optional_Wrapper_Move (Typ)
          then
             return False;
 
@@ -14928,6 +15394,7 @@ package body Optional_Objects is
                     and then Subp in Optional_Wrapper_Adjust (Typ)
                                    | Optional_Wrapper_Equality (Typ)
                                    | Optional_Wrapper_Finalize (Typ)
+                                   | Optional_Wrapper_Move (Typ)
                   then
                      return True;
 

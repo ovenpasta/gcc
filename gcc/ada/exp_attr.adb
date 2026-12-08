@@ -5738,6 +5738,15 @@ package body Exp_Attr is
             Expand_Fpt_Attribute_R (N);
          end if;
 
+      ----------
+      -- Move --
+      ----------
+
+      --  GNAT extension (AI22-0164-3), see Optional_Objects
+
+      when Attribute_Move =>
+         Expand_Move_Attribute (N);
+
       -----------------
       -- Object_Size --
       -----------------

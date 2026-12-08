@@ -1019,6 +1019,7 @@ package Snames is
    Name_Model_Mantissa                 : constant Name_Id := N + $;
    Name_Model_Small                    : constant Name_Id := N + $;
    Name_Modulus                        : constant Name_Id := N + $;
+   Name_Move                           : constant Name_Id := N + $; -- GNAT
    Name_Null_Parameter                 : constant Name_Id := N + $; -- GNAT
    Name_Object_Size                    : constant Name_Id := N + $; -- GNAT
    Name_Old                            : constant Name_Id := N + $; -- Ada 12
@@ -1567,6 +1568,7 @@ package Snames is
       Attribute_Model_Mantissa,
       Attribute_Model_Small,
       Attribute_Modulus,
+      Attribute_Move,
       Attribute_Null_Parameter,
       Attribute_Object_Size,
       Attribute_Old,
