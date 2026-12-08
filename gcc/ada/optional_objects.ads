@@ -586,9 +586,10 @@ package Optional_Objects is
    --  components whose value is moved (see Expand_Move_Attribute), possibly
    --  in a subaggregate: the order of evaluation of the components of an
    --  aggregate is arbitrary, and the aggregate may be built in place (in
-   --  an object, or in the block of an optional object, which is not
-   --  finalized if an exception is raised), so that no other component may
-   --  raise an exception after a moved value has been stored.
+   --  an object, or in the block of an optional object, whose parts are not
+   --  all finalized if an exception is raised: see Exp_Aggr), so that no
+   --  other component may raise an exception after a moved value has been
+   --  stored.
 
    procedure Order_Optional_Actuals
      (N       : Node_Id;

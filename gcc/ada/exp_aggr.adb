@@ -3727,22 +3727,236 @@ package body Exp_Aggr is
       --  GNAT extension (AI22-0152-1): for the implicit allocation of the
       --  value of an optional object (see Optional_Objects), the memory is
       --  deallocated if Stmts raise an exception, so that an assignment of
-      --  such a value whose evaluation fails does not leak it (subcomponents
-      --  that were already built are not finalized).
+      --  such a value whose evaluation fails does not leak it. The optional
+      --  parts of the value (see Collect_Optional_Parts) are set to null
+      --  before the components are built, and released before the memory
+      --  is deallocated, so that the optional components that were already
+      --  built (for example from a function result) are released with
+      --  their payload. The other parts that need finalization are not
+      --  finalized, as for any aggregate built in place.
 
       ----------------------------------------
       -- Insert_Optional_Allocation_Actions --
       ----------------------------------------
 
       procedure Insert_Optional_Allocation_Actions (Stmts : List_Id) is
+         Pre_Null : constant List_Id := New_List;
+         --  Statements that set the optional parts to null
+
+         Releases : constant List_Id := New_List;
+         --  Statements that release the optional parts, in reverse order
+
+         procedure Collect_Optional_Parts
+           (Part     : Node_Id;
+            Part_Typ : Entity_Id;
+            Depth    : Nat);
+         --  Part (of type Part_Typ) is a part of the value being built: if
+         --  it is of an optional wrapper type, or a one-dimensional array
+         --  of an optional wrapper type, append to Pre_Null the code that
+         --  sets it to null, and to Releases the code that releases it.
+         --  If it is an untagged record that is not itself controlled (and
+         --  has no discriminants, unless it is the whole value), process
+         --  its components outside variant parts in the same way.
+
+         procedure Add_Release (Part : Node_Id; T : Entity_Id);
+         --  Prepend to Releases the finalization of Part (of type T), in a
+         --  block that ignores the exceptions it raises (the exception
+         --  being propagated is reraised after the cleanup)
+
+         function In_Variant_Part (Comp : Entity_Id) return Boolean;
+         --  True if component Comp is declared in a variant part, or if its
+         --  declaration cannot be found
+
+         function Wrapper_Pointer (W : Node_Id) return Node_Id;
+         --  The pointer component of the wrapper object W
+
+         -----------------
+         -- Add_Release --
+         -----------------
+
+         procedure Add_Release (Part : Node_Id; T : Entity_Id) is
+            Call : constant Node_Id :=
+              Make_Final_Call (Obj_Ref => New_Copy_Tree (Part), Typ => T);
+         begin
+            if Present (Call) then
+               Prepend_To (Releases,
+                 Make_Block_Statement (Loc,
+                   Handled_Statement_Sequence =>
+                     Make_Handled_Sequence_Of_Statements (Loc,
+                       Statements         => New_List (Call),
+                       Exception_Handlers => New_List (
+                         Make_Exception_Handler (Loc,
+                           Exception_Choices => New_List (
+                             Make_Others_Choice (Loc)),
+                           Statements        => New_List (
+                             Make_Null_Statement (Loc)))))));
+            end if;
+         end Add_Release;
+
+         ----------------------------
+         -- Collect_Optional_Parts --
+         ----------------------------
+
+         procedure Collect_Optional_Parts
+           (Part     : Node_Id;
+            Part_Typ : Entity_Id;
+            Depth    : Nat)
+         is
+            T    : constant Entity_Id := Underlying_Type (Part_Typ);
+            Comp : Entity_Id;
+            J    : Entity_Id;
+
+         begin
+            if No (T) then
+               return;
+
+            elsif Is_Optional_Wrapper (Base_Type (T)) then
+               Append_To (Pre_Null,
+                 Make_Assignment_Statement (Loc,
+                   Name       => Wrapper_Pointer (Part),
+                   Expression => Make_Null (Loc)));
+
+               Add_Release (Part, T);
+
+            elsif Is_Array_Type (T)
+              and then Number_Dimensions (T) = 1
+              and then Is_Constrained (T)
+              and then Is_Optional_Wrapper
+                         (Base_Type (Underlying_Type (Component_Type (T))))
+            then
+               J := Make_Temporary (Loc, 'J');
+
+               Append_To (Pre_Null,
+                 Make_Loop_Statement (Loc,
+                   Iteration_Scheme =>
+                     Make_Iteration_Scheme (Loc,
+                       Loop_Parameter_Specification =>
+                         Make_Loop_Parameter_Specification (Loc,
+                           Defining_Identifier         => J,
+                           Discrete_Subtype_Definition =>
+                             Make_Attribute_Reference (Loc,
+                               Prefix         => New_Copy_Tree (Part),
+                               Attribute_Name => Name_Range))),
+                   Statements       => New_List (
+                     Make_Assignment_Statement (Loc,
+                       Name       =>
+                         Wrapper_Pointer
+                           (Make_Indexed_Component (Loc,
+                              Prefix      => New_Copy_Tree (Part),
+                              Expressions => New_List (
+                                New_Occurrence_Of (J, Loc)))),
+                       Expression => Make_Null (Loc))),
+                   End_Label        => Empty));
+
+               Add_Release (Part, T);
+
+            elsif Is_Record_Type (T)
+              and then not Is_Tagged_Type (T)
+              and then not Is_Controlled (T)
+              and then not Has_Aspect (T, Aspect_Finalizable)
+              and then not Is_Unchecked_Union (T)
+              and then (Depth = 0 or else not Has_Discriminants (T))
+              and then Depth < 4
+            then
+               Comp := First_Component (T);
+               while Present (Comp) loop
+                  if Needs_Finalization (Etype (Comp))
+                    and then not In_Variant_Part (Comp)
+                  then
+                     Collect_Optional_Parts
+                       (Part     =>
+                          Make_Selected_Component (Loc,
+                            Prefix        => New_Copy_Tree (Part),
+                            Selector_Name => New_Occurrence_Of (Comp, Loc)),
+                        Part_Typ => Etype (Comp),
+                        Depth    => Depth + 1);
+                  end if;
+
+                  Next_Component (Comp);
+               end loop;
+            end if;
+         end Collect_Optional_Parts;
+
+         ---------------------
+         -- In_Variant_Part --
+         ---------------------
+
+         function In_Variant_Part (Comp : Entity_Id) return Boolean is
+            Orig : Entity_Id := Original_Record_Component (Comp);
+            Decl : Node_Id;
+         begin
+            if No (Orig) then
+               Orig := Comp;
+            end if;
+
+            Decl := Parent (Orig);
+
+            return Nkind (Decl) /= N_Component_Declaration
+              or else Nkind (Parent (Decl)) /= N_Component_List
+              or else Nkind (Parent (Parent (Decl))) = N_Variant;
+         end In_Variant_Part;
+
+         ---------------------
+         -- Wrapper_Pointer --
+         ---------------------
+
+         function Wrapper_Pointer (W : Node_Id) return Node_Id is
+         begin
+            return
+              Make_Selected_Component (Loc,
+                Prefix        => W,
+                Selector_Name =>
+                  Make_Identifier (Loc, Wrapper_Component_Name));
+         end Wrapper_Pointer;
+
+         Blk  : Node_Id;
+         Stmt : Node_Id;
+
+      --  Start of processing for Insert_Optional_Allocation_Actions
+
       begin
          if Is_Optional_Wrapper_Access (Etype (N))
            and then not Restriction_Active (No_Exception_Propagation)
            and then RTE_Available (RE_Free)
          then
-            Insert_Action (N,
-              Build_Cleanup_For_Allocator (Loc,
-                Temp, Storage_Pool (N), Stmts));
+            Collect_Optional_Parts (New_Copy_Tree (Occ), Typ, 0);
+
+            if Is_Non_Empty_List (Pre_Null) then
+
+               --  The optional parts are set to null after the
+               --  discriminants are stored (their position may depend on
+               --  the discriminants), and before any other component is
+               --  built.
+
+               Stmt := First (Stmts);
+               while Present (Stmt)
+                 and then Nkind (Stmt) = N_Assignment_Statement
+                 and then Nkind (Name (Stmt)) = N_Selected_Component
+                 and then Present (Entity (Selector_Name (Name (Stmt))))
+                 and then Ekind (Entity (Selector_Name (Name (Stmt)))) =
+                            E_Discriminant
+               loop
+                  Next (Stmt);
+               end loop;
+
+               if Present (Stmt) then
+                  Insert_List_Before (Stmt, Pre_Null);
+               else
+                  Append_List (Pre_Null, Stmts);
+               end if;
+            end if;
+
+            Blk :=
+              Build_Cleanup_For_Allocator (Loc, Temp, Storage_Pool (N), Stmts);
+
+            if Is_Non_Empty_List (Releases) then
+               Insert_List_Before
+                 (First (Statements (First (Exception_Handlers
+                    (Handled_Statement_Sequence (Blk))))),
+                  Releases);
+            end if;
+
+            Insert_Action (N, Blk);
          else
             Insert_Actions (N, Stmts);
          end if;
