@@ -1346,7 +1346,7 @@ package body Optional_Objects is
       Set_Optional_Wrapper_Release (Ptr_Id, Rel_Id);
 
       --  Generate:
-      --    function TNIM (V : in out TNI) return TNI;
+      --    function TNIM (V : in out TNI; C : Boolean) return TNI;
 
       --  The function of attribute Move (see Expand_Move_Attribute)
 
@@ -1361,7 +1361,12 @@ package body Optional_Objects is
                     Make_Defining_Identifier (Loc, Name_V),
                   In_Present          => True,
                   Out_Present         => True,
-                  Parameter_Type      => New_Occurrence_Of (W_Id, Loc))),
+                  Parameter_Type      => New_Occurrence_Of (W_Id, Loc)),
+                Make_Parameter_Specification (Loc,
+                  Defining_Identifier =>
+                    Make_Defining_Identifier (Loc, Name_C),
+                  Parameter_Type      =>
+                    New_Occurrence_Of (Standard_Boolean, Loc))),
               Result_Definition        => New_Occurrence_Of (W_Id, Loc)));
       Insert_Before (Decl, Mov_Decl);
       Analyze (Mov_Decl);
@@ -4461,8 +4466,8 @@ package body Optional_Objects is
       --  iterated component association or a quantified expression, where
       --  the prefix could denote a different object at each evaluation
 
-      function Move_Call (Obj : Node_Id) return Node_Id;
-      --  Return the call TNIM (Obj)
+      function Move_Call (Obj : Node_Id; Check : Boolean) return Node_Id;
+      --  Return the call TNIM (Obj, Check)
 
       ---------------
       -- Hoistable --
@@ -4510,18 +4515,21 @@ package body Optional_Objects is
       -- Move_Call --
       ---------------
 
-      function Move_Call (Obj : Node_Id) return Node_Id is
+      function Move_Call (Obj : Node_Id; Check : Boolean) return Node_Id is
       begin
          return
            Make_Function_Call (Loc,
              Name                   =>
                New_Occurrence_Of (Optional_Wrapper_Move (W), Loc),
-             Parameter_Associations => New_List (Obj));
+             Parameter_Associations => New_List (
+               Obj,
+               New_Occurrence_Of (Boolean_Literals (Check), Loc)));
       end Move_Call;
 
       --  Local variables
 
-      Tmp : Entity_Id;
+      Check : constant Boolean := Pins_Enabled;
+      Tmp   : Entity_Id;
 
    --  Start of processing for Expand_Move_Attribute
 
@@ -4536,8 +4544,8 @@ package body Optional_Objects is
       --  finalized with the temporary, by the transient scope of the
       --  construct, and is not lost. Generate:
 
-      --    Tmp : TNI := TNIM (X);    --  before the construct
-      --    ... TNIM (Tmp) ...        --  the component
+      --    Tmp : TNI := TNIM (X, C);    --  before the construct
+      --    ... TNIM (Tmp, False) ...    --  the component
 
       if Hoistable then
          Tmp := Make_Temporary (Loc, 'M', N);
@@ -4547,15 +4555,15 @@ package body Optional_Objects is
              Defining_Identifier => Tmp,
              Object_Definition   => New_Occurrence_Of (W, Loc),
              Expression          =>
-               Move_Call (Relocate_Node (Prefix (N)))));
+               Move_Call (Relocate_Node (Prefix (N)), Check)));
 
-         Rewrite (N, Move_Call (New_Occurrence_Of (Tmp, Loc)));
+         Rewrite (N, Move_Call (New_Occurrence_Of (Tmp, Loc), False));
 
       --  Generate:
-      --    TNIM (X)
+      --    TNIM (X, C)
 
       else
-         Rewrite (N, Move_Call (Relocate_Node (Prefix (N))));
+         Rewrite (N, Move_Call (Relocate_Node (Prefix (N)), Check));
       end if;
 
       Analyze_And_Resolve (N, Typ);
@@ -9158,8 +9166,13 @@ package body Optional_Objects is
         (Statements (Handled_Statement_Sequence (Last (Bodies))), Eq_Stmts);
 
       --  Generate:
-      --    function TNIM (V : in out TNI) return TNI is
+      --    function TNIM (V : in out TNI; C : Boolean) return TNI is
       --    begin
+      --       if C then
+      --          if Pins_In_Use /= 0 and then V._p /= null then
+      --             Check_Release (V._p.all'Address);
+      --          end if;
+      --       end if;
       --       return R : TNI do
       --          Abort_Defer;
       --          R._p := V._p;
@@ -9173,17 +9186,6 @@ package body Optional_Objects is
       --  the caller) before the pointer is moved, and nothing can raise an
       --  exception after the move: the block always has exactly one owner.
       --  Abort is deferred so that an abort never leaves it with two.
-
-      --  The block may be pinned (a reference into it is live across user
-      --  code): it is moved all the same, and the pin stays with it. A move
-      --  keeps the block and its address (pins are keyed by address), and
-      --  only a release of a pinned block is refused (by its new owner, whose
-      --  Finalize and assignments check the pins as for any block), so the
-      --  reference stays valid. The source becomes null: a later evaluation
-      --  of its name in the region of the pin raises Constraint_Error (its
-      --  access check), or Program_Error if a new block has been given to it
-      --  meanwhile (the slot of the pin holds another block, see Pin_
-      --  Dereference).
 
       declare
          Mov_Stmts : constant List_Id   := New_List;
@@ -9211,6 +9213,10 @@ package body Optional_Objects is
            Make_Body (Optional_Wrapper_Move (W),
              Decls => New_List,
              Stmts => New_List (
+               Make_If_Statement (Loc,
+                 Condition       => Make_Identifier (Loc, Name_C),
+                 Then_Statements => New_List (
+                   Make_Release_Check (Comp_Ref))),
                Make_Extended_Return_Statement (Loc,
                  Return_Object_Declarations => New_List (
                    Make_Object_Declaration (Loc,

@@ -336,10 +336,13 @@ package Optional_Objects is
    --  Move function of the wrapper (built with the other subprograms of the
    --  wrapper, see Make_Wrapper_Bodies):
 
-   --    X'Move   ==>   TNIM (X)
+   --    X'Move   ==>   TNIM (X, C)
 
-   --    function TNIM (V : in out TNI) return TNI is
+   --    function TNIM (V : in out TNI; C : Boolean) return TNI is
    --    begin
+   --       if C and then Pins_In_Use /= 0 and then V._p /= null then
+   --          Check_Release (V._p.all'Address);
+   --       end if;
    --       return R : TNI do         --  R._p is null
    --          R._p := V._p;          --  with abort deferred
    --          V._p := null;
@@ -355,15 +358,12 @@ package Optional_Objects is
    --  it is not moved (an exception raised after the move, or a conversion
    --  to the designated type, which copies the value).
 
-   --  Interference check: the block may be pinned (a reference into it is
-   --  live across user code, for example a loop over a part of it, or a
-   --  formal denoting a part of it). It is moved all the same and the pin
-   --  stays with it: the block keeps its address (pins are keyed by
-   --  address) and is not released, so the reference stays valid, and only
-   --  its release (by its new owner) is refused while it is pinned. After
-   --  the move, X is null: a later evaluation of X in the region of the pin
-   --  raises Constraint_Error (or Program_Error if X has been given another
-   --  block in between).
+   --  Interference check: C is True unless the check is suppressed at N.
+   --  Moving the value of X while its block is pinned (a reference into it
+   --  is live across user code) raises Program_Error before anything is
+   --  changed: the reference would otherwise silently designate a part of
+   --  another object. The block keeps its address, so the pins of other
+   --  blocks, keyed by address, stay valid.
 
    procedure Expand_Optional_Assignment (N : Node_Id);
    --  Expand assignment statement N, whose target is of an optional wrapper
