@@ -38,6 +38,7 @@ with Namet;          use Namet;
 with Nlists;         use Nlists;
 with Nmake;          use Nmake;
 with Opt;            use Opt;
+with Optional_Objects; use Optional_Objects;
 with Sem;            use Sem;
 with Sem_Aux;        use Sem_Aux;
 with Sem_Ch3;        use Sem_Ch3;
@@ -2263,6 +2264,10 @@ package body Contracts is
          --  Add an invariant check if the type of Id is access to a type with
          --  invariants. The routine appends the generated code to Stmts.
 
+         procedure Add_Invariant_Optional_Checks (Id : Entity_Id);
+         --  Same as above, when the type of Id is an optional type "null or T"
+         --  and T has invariants: the value, if any, is checked.
+
          function Invariant_Checks_OK (Typ : Entity_Id) return Boolean;
          --  Determine whether type Typ can benefit from invariant checks. To
          --  qualify, the type must have a non-null invariant procedure and
@@ -2308,6 +2313,65 @@ package body Contracts is
                end if;
             end if;
          end Add_Invariant_Access_Checks;
+
+         -----------------------------------
+         -- Add_Invariant_Optional_Checks --
+         -----------------------------------
+
+         procedure Add_Invariant_Optional_Checks (Id : Entity_Id) is
+            Loc : constant Source_Ptr := Sloc (Body_Decl);
+            W   : constant Entity_Id  := Base_Type (Etype (Id));
+
+            function Pointer return Node_Id;
+            --  Return a new reference to Id._p
+
+            -------------
+            -- Pointer --
+            -------------
+
+            function Pointer return Node_Id is
+            begin
+               return
+                 Make_Selected_Component (Loc,
+                   Prefix        => New_Occurrence_Of (Id, Loc),
+                   Selector_Name =>
+                     Make_Identifier (Loc, Wrapper_Component_Name));
+            end Pointer;
+
+            --  Local variables
+
+            Ref : Node_Id;
+            Typ : Entity_Id;
+
+         --  Start of processing for Add_Invariant_Optional_Checks
+
+         begin
+            if Is_Optional_Wrapper (W) then
+               Typ := Optional_Designated_Type (W);
+
+               if Invariant_Checks_OK (Typ) then
+                  Ref :=
+                    Make_Explicit_Dereference (Loc, Prefix => Pointer);
+                  Set_Etype (Ref, Typ);
+
+                  --  Generate:
+                  --    if <Id>._p /= null then
+                  --       <invariant_call (<Id>._p.all)>
+                  --    end if;
+
+                  Append_Enabled_Item
+                    (Item =>
+                       Make_If_Statement (Loc,
+                         Condition =>
+                           Make_Op_Ne (Loc,
+                             Left_Opnd  => Pointer,
+                             Right_Opnd => Make_Null (Loc)),
+                         Then_Statements => New_List (
+                           Make_Invariant_Call (Ref))),
+                     List => Stmts);
+               end if;
+            end if;
+         end Add_Invariant_Optional_Checks;
 
          -------------------------
          -- Invariant_Checks_OK --
@@ -2451,6 +2515,10 @@ package body Contracts is
             --  type with invariants.
 
             Add_Invariant_Access_Checks (Result);
+
+            --  Likewise for the value of an optional return type
+
+            Add_Invariant_Optional_Checks (Result);
          end if;
 
          --  Add invariant checks for all formals that qualify (see AI05-0289
@@ -2472,6 +2540,7 @@ package body Contracts is
                end if;
 
                Add_Invariant_Access_Checks (Formal);
+               Add_Invariant_Optional_Checks (Formal);
 
                --  Note: we used to add predicate checks for OUT and IN OUT
                --  formals here, but that was misguided, since such checks are
