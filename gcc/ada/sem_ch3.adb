@@ -19083,6 +19083,16 @@ package body Sem_Ch3 is
 
             Set_Full_View (Id, Prev);
             New_Id := Prev;
+
+            --  GNAT extension (AI22-0152-1): the optional wrapper that a null
+            --  inclusion of the private type has recorded on the partial view,
+            --  now Id, is also that of the full view. It must be known before
+            --  the full declaration is analyzed, since a component may contain
+            --  a null inclusion of the type itself.
+
+            if Present (Optional_Wrapper (Id)) then
+               Set_Optional_Wrapper (Prev, Optional_Wrapper (Id));
+            end if;
          end if;
 
          --  Verify that full declaration conforms to partial one
