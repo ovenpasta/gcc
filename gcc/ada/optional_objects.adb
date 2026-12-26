@@ -10146,10 +10146,16 @@ package body Optional_Objects is
             Push_Scope (Scop);
          end if;
 
+         --  The full view of a private type has no incomplete view: its entity
+         --  is that of the private type declaration, which already precedes
+         --  the wrapper, and is designated directly, as by an anonymous access
+         --  component (see Sem_Ch3.Check_Anonymous_Access_Component).
+
          W :=
            Build_Wrapper
              (Typ    => Typ,
               Desig  => (if Present (Self_Typ)
+                           and then Present (Incomplete_View (Self_Typ))
                          then Incomplete_View (Self_Typ) else Typ),
               Decl   => Decl,
               Loc    => Loc,

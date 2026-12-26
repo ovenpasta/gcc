@@ -64,7 +64,9 @@
 --  access type then designates an incomplete view of the record type (see
 --  Sem_Ch3.Check_Anonymous_Access_Component). The wrapper of an incomplete
 --  type is also recorded on its full view when the type is completed, and
---  the full view is checked then.
+--  the full view is checked then. If the record type is the full view of a
+--  private type, there is no incomplete view, and the access type designates
+--  the type itself, whose entity comes from the private type declaration.
 
 --  For a type declared neither in the main unit (or its spec) nor in the
 --  unit of the null inclusion, such as String, the wrapper is declared
@@ -730,8 +732,8 @@ package Optional_Objects is
    --  Ind and Context are as for Legal_Null_Inclusion, which must have
    --  returned True. Find or generate the optional wrapper of the type of Ind
    --  and rewrite Ind as a reference to the wrapper. If Self_Typ is present,
-   --  its incomplete view must have been declared already. If Ind has a
-   --  constraint (scalar types only), a subtype with this constraint is
+   --  its incomplete or partial view must have been declared already. If Ind
+   --  has a constraint (scalar types only), a subtype with this constraint is
    --  declared before the declaration that contains Ind; Ind is rewritten as
    --  Any_Type if this subtype is illegal or not supported.
 
