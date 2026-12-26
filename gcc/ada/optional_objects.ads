@@ -166,10 +166,10 @@ package Optional_Objects is
    --  expressions and through qualified expressions.
 
    procedure Build_Pending_Wrapper_Bodies (Typ : Entity_Id);
-   --  Called when type Typ is frozen, after its own type support subprograms
-   --  have been built. If Typ has an optional wrapper whose Adjust and
-   --  Finalize bodies have not been built yet, append them to the freeze
-   --  actions of Typ.
+   --  Called when type Typ, of any kind, is frozen, after its own type support
+   --  subprograms have been built. If Typ has an optional wrapper whose Adjust
+   --  and Finalize bodies have not been built yet, append them to the freeze
+   --  actions of Typ, unless another view of it is frozen later.
 
    procedure Apply_Optional_Subtype_Check (N : Node_Id; Typ : Entity_Id);
    --  Typ is a subtype "null or S" of an inline wrapper, and N an analyzed

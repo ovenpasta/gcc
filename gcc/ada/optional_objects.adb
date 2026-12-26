@@ -1618,18 +1618,55 @@ package body Optional_Objects is
    ----------------------------------
 
    procedure Build_Pending_Wrapper_Bodies (Typ : Entity_Id) is
+      function Is_Last_View return Boolean;
+      --  Return False if Typ is a private type whose full view is frozen by
+      --  another freeze node: the bodies are built there. Otherwise no view
+      --  of the type is frozen after Typ. The full view of a type derived
+      --  from a private type may share the freeze node of Typ, be only an
+      --  underlying full view, or not exist at all (if the full view of the
+      --  parent is tagged, see Sem_Ch3.Build_Derived_Private_Type).
+
+      ------------------
+      -- Is_Last_View --
+      ------------------
+
+      function Is_Last_View return Boolean is
+         Full : Entity_Id;
+
+      begin
+         if not Is_Private_Type (Typ) then
+            return True;
+         end if;
+
+         Full := Full_View (Typ);
+
+         if No (Full) then
+            Full := Underlying_Full_View (Typ);
+         end if;
+
+         return No (Full) or else Freeze_Node (Full) = Freeze_Node (Typ);
+      end Is_Last_View;
+
+      --  Local variables
+
       W : Entity_Id := Optional_Wrapper (Typ);
+
+   --  Start of processing for Build_Pending_Wrapper_Bodies
 
    begin
       --  The wrapper may still be attached to the incomplete view of Typ,
       --  or, for an array type, to its first subtype when Typ is the base
-      --  type.
+      --  type. (The first subtype of an elementary type is frozen after its
+      --  base type, and the bodies are built then.)
 
       if No (W) and then Present (Incomplete_View (Typ)) then
          W := Optional_Wrapper (Incomplete_View (Typ));
       end if;
 
-      if No (W) and then First_Subtype (Typ) /= Typ then
+      if No (W)
+        and then Is_Composite_Type (Typ)
+        and then First_Subtype (Typ) /= Typ
+      then
          W := Optional_Wrapper (First_Subtype (Typ));
       end if;
 
@@ -1642,6 +1679,7 @@ package body Optional_Objects is
                    or else Base_Type (Underlying_Type
                              (Optional_Designated_Type (W))) = Base_Type (Typ))
         and then not Bodies_Built (W)
+        and then Is_Last_View
         and then not In_Ignored_Ghost_Scope (W)
       then
          Append_Freeze_Actions (Typ, Make_Wrapper_Bodies (W));
@@ -9086,6 +9124,7 @@ package body Optional_Objects is
 
       --  Local variables
 
+      Addr : Node_Id;
       Decl : Node_Id;
 
    --  Start of processing for Make_Group_Pins
@@ -9100,6 +9139,19 @@ package body Optional_Objects is
       --    end if;
 
       elsif Is_Optional_Wrapper (U) then
+         Addr :=
+           Make_Block_Address
+             (Make_Selected_Component (Loc,
+                Prefix        => New_Copy_Tree (Ref),
+                Selector_Name =>
+                  Make_Identifier (Loc, Wrapper_Component_Name)));
+
+         --  The statements may be in the body of Deep_Adjust, analyzed before
+         --  the type of the block is frozen. It must not be frozen there: its
+         --  freeze actions contain bodies that belong to its own scope.
+
+         Set_Must_Not_Freeze (Prefix (Addr));
+
          Append_To (Result,
            Make_If_Statement (Loc,
              Condition       =>
@@ -9114,13 +9166,7 @@ package body Optional_Objects is
                Make_Procedure_Call_Statement (Loc,
                  Name                   =>
                    New_Occurrence_Of (RTE (RE_Pin_Group), Loc),
-                 Parameter_Associations => New_List (
-                   Make_Block_Address
-                     (Make_Selected_Component (Loc,
-                        Prefix        => New_Copy_Tree (Ref),
-                        Selector_Name =>
-                          Make_Identifier
-                            (Loc, Wrapper_Component_Name))))))));
+                 Parameter_Associations => New_List (Addr)))));
 
       elsif not Has_Optional_Component (Base_Type (U)) then
          null;
