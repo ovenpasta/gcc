@@ -17984,6 +17984,25 @@ package body Sem_Ch3 is
          Error_Msg_N
            ("\the values would not be checked against its scalar subtype",
             Indic);
+
+      --  The derived type would be a record with the same pointer, copied
+      --  without a call to Adjust: two objects would own the same value. In
+      --  an instance, Parent_Type may be the actual of a formal type. But a
+      --  formal derived type is not a new type: it denotes its actual in the
+      --  instance, i.e. the optional type itself.
+
+      elsif Is_Optional_Wrapper (Parent_Type)
+        and then not Is_Generic_Type (T)
+      then
+         Error_Msg_NE
+           ("derivation from & is not yet supported", Indic, Parent_Type);
+         Error_Msg_N
+           ("\its objects would share the value of the optional object",
+            Indic);
+
+         --  Processed below as an illegal parent, to avoid cascaded errors
+
+         Parent_Type := Any_Type;
       end if;
 
       --  Ada 2005 (AI-251): In case of interface derivation check that the
