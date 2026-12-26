@@ -2601,9 +2601,12 @@ vn_nary_build_or_lookup_1 (gimple_match_op *res_op, bool insert,
 	 to the stmt we just built.  */
       vn_nary_op_t nary = NULL;
       vn_nary_op_lookup_stmt (new_stmt, &nary);
-      if (nary)
+      /* An entry with only predicated values, recorded for a dominating
+	 or sibling condition, is not a value for the expression itself:
+	 insert the new non-predicated value over it.  */
+      if (nary && ! nary->predicated_values)
 	{
-	  gcc_assert (! nary->predicated_values && nary->u.result == NULL_TREE);
+	  gcc_assert (nary->u.result == NULL_TREE);
 	  nary->u.result = gimple_assign_lhs (new_stmt);
 	}
       /* As all "inserted" statements are singleton SCCs, insert
