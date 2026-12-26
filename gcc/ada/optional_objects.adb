@@ -139,10 +139,18 @@ package body Optional_Objects is
    --  operator (the composite equality of an enclosing type, which uses the
    --  predefined equality).
 
+   function Build_Adjacent_Wrapper
+     (Typ : Entity_Id;
+      Ind : Node_Id) return Entity_Id;
+   --  Build the optional wrapper of Typ, frozen or not, in the declarative
+   --  region of Typ, next to its declaration, and return it (see Make_Null_
+   --  Inclusion). Ind is the subtype mark of the null inclusion.
+
    function Build_Foreign_Wrapper (Typ : Entity_Id) return Entity_Id;
-   --  Build the optional wrapper of Typ, a type declared in another unit
-   --  than the null inclusion being processed, with its bodies, in the main
-   --  unit of the compilation (see Make_Null_Inclusion), and return it
+   --  Build the optional wrapper of Typ, a type declared neither in the unit
+   --  of the null inclusion being processed nor in the main unit, with its
+   --  bodies, in the main unit of the compilation (see Make_Null_Inclusion),
+   --  and return it
 
    function Build_Wrapper
      (Typ    : Entity_Id;
@@ -232,6 +240,14 @@ package body Optional_Objects is
    --  is declared for it may be used outside of it (each instance is analyzed
    --  again, with the actuals). False for the analysis of the body of a
    --  subprogram for front-end inlining, which also sets Inside_A_Generic.
+
+   function In_Template_Scope (S : Entity_Id) return Boolean;
+   --  True if scope S is a generic unit, or is declared within one
+
+   function Is_Template_Unit (E : Entity_Id) return Boolean;
+   --  True if E is a generic unit, also while the body of a generic
+   --  subprogram is analyzed (E then temporarily has a subprogram kind, see
+   --  Sem_Ch6.Analyze_Generic_Subprogram_Body)
 
    function Is_Template_Entity (E : Entity_Id) return Boolean;
    --  True if entity E is declared in a generic unit (a formal type, or a
@@ -588,11 +604,6 @@ package body Optional_Objects is
    --  the main unit or in a unit it depends on): checks that are needed only
    --  for programs that use optional objects are skipped otherwise.
 
-   Template_Wrappers : Elist_Id := No_Elist;
-   --  The wrappers declared in generic templates for types declared outside
-   --  the generic unit (see Make_Null_Inclusion). They are not recorded on
-   --  the type: a wrapper of a template must not be used outside of it.
-
    --  What the interference check has decided for each dereference of a
    --  value of the access type of an optional wrapper that has been
    --  expanded in the compilation (see Establish_Pin_Region and Process_Pin_
@@ -887,6 +898,181 @@ package body Optional_Objects is
             (Unit_Declaration_Node (Optional_Wrapper_Adjust (W))));
    end Bodies_Built;
 
+   ----------------------------
+   -- Build_Adjacent_Wrapper --
+   ----------------------------
+
+   --  If Typ is not frozen, the wrapper is declared just after it. Its bodies
+   --  are built when Typ is frozen (see Build_Pending_Wrapper_Bodies), and it
+   --  is frozen by its first use or at the end of the declarative part, as
+   --  any other type declared there.
+
+   --  If Typ is frozen, its region may have been completely analyzed (the
+   --  spec of the main unit, when the null inclusion is in its body, in a
+   --  unit used by its body, or in the body of an instance), and the wrapper
+   --  may be used anywhere after the freeze node of Typ, in particular by
+   --  the body of an instance that precedes the null inclusion in the tree.
+   --  So the wrapper is declared, frozen and gets its bodies at the end of
+   --  the freeze actions of Typ, next to the type support subprograms of
+   --  Typ, which its own ones call.
+
+   function Build_Adjacent_Wrapper
+     (Typ : Entity_Id;
+      Ind : Node_Id) return Entity_Id
+   is
+      Scop     : constant Entity_Id := Scope (Typ);
+      Was_Open : constant Boolean   := In_Open_Scopes (Scop);
+      Last_E   : constant Entity_Id := Last_Entity (Scop);
+      Templ    : constant Boolean   := Is_Template_Entity (Typ);
+      Frozen   : constant Boolean   :=
+        not Templ and then Is_Fully_Frozen (Typ);
+
+      Loc : constant Source_Ptr :=
+        (if Frozen or else Templ then Sloc (Typ) else Sloc (Ind));
+      --  An error detected when a private type is completed is posted at the
+      --  first null inclusion (see Complete_Optional_Wrapper). Otherwise the
+      --  null inclusion may be in another unit, but not the wrapper.
+
+      procedure Move_Entities;
+      --  Move the entities declared after Last_E just after Typ in the list
+      --  of the entities of Scop: they belong to the visible part of a
+      --  package if Typ does (use clauses, and the end of the scope of the
+      --  package, only deal with the entities of the part they expect).
+
+      -------------------
+      -- Move_Entities --
+      -------------------
+
+      procedure Move_Entities is
+         First_New : constant Entity_Id := Next_Entity (Last_E);
+         Last_New  : constant Entity_Id := Last_Entity (Scop);
+         E         : Entity_Id := First_New;
+
+      begin
+         if No (First_New) then
+            return;
+         end if;
+
+         --  The region is not being analyzed: nothing would make the
+         --  entities invisible at its end.
+
+         if not Was_Open then
+            while Present (E) loop
+               Set_Is_Immediately_Visible (E, False);
+               Next_Entity (E);
+            end loop;
+         end if;
+
+         if Typ /= Last_E then
+            Link_Entities (Last_E, Empty);
+            Link_Entities (Last_New, Next_Entity (Typ));
+            Link_Entities (Typ, First_New);
+            Set_Last_Entity (Scop, Last_E);
+         end if;
+      end Move_Entities;
+
+      --  Local variables
+
+      Saved_Ghost_Config : constant Ghost_Config_Type := Ghost_Config;
+      S_Expander_Active  : constant Boolean           := Expander_Active;
+      S_Full_Analysis    : constant Boolean           := Full_Analysis;
+      S_In_Spec_Expr     : constant Boolean           := In_Spec_Expression;
+      S_Inside_A_Generic : constant Boolean           := Inside_A_Generic;
+
+      Anchor : constant Node_Id := Make_Null_Statement (Loc);
+      Pushed : constant Boolean := Scop /= Current_Scope;
+      FN     : Node_Id          := Freeze_Node (Typ);
+      L      : List_Id;
+      W      : Entity_Id;
+
+   --  Start of processing for Build_Adjacent_Wrapper
+
+   begin
+      --  The wrapper is shared by all the null inclusions of Typ, so it gets
+      --  the Ghost mode of Typ, not that of the null inclusion
+
+      Set_Ghost_Mode (Typ);
+
+      --  It is analyzed as if it had been written next to Typ: without code
+      --  in a template, otherwise with its code, whatever the context of the
+      --  null inclusion.
+
+      Expander_Active    := Operating_Mode = Generate_Code and then not Templ;
+      Full_Analysis      := True;
+      In_Spec_Expression := False;
+      Inside_A_Generic   := Templ;
+
+      --  The freeze node of a private type may be that of its full view
+
+      if Frozen
+        and then (No (FN) or else Nkind (FN) /= N_Freeze_Entity)
+        and then Is_Private_Type (Typ)
+        and then Present (Full_View (Typ))
+      then
+         FN := Freeze_Node (Full_View (Typ));
+      end if;
+
+      if Frozen
+        and then Expander_Active
+        and then Present (FN)
+        and then Nkind (FN) = N_Freeze_Entity
+        and then Is_List_Member (FN)
+      then
+         if No (Actions (FN)) then
+            Set_Actions (FN, New_List);
+         end if;
+
+         Append_To (Actions (FN), Anchor);
+
+      else
+         Insert_After (Parent (Typ), Anchor);
+      end if;
+
+      if Pushed then
+         Push_Scope (Scop);
+      end if;
+
+      W :=
+        Build_Wrapper
+          (Typ    => Typ,
+           Desig  => Typ,
+           Decl   => Anchor,
+           Loc    => Loc,
+           Shared => True);
+
+      if Frozen and then Expander_Active then
+         L := Freeze_Entity (W, Anchor);
+
+         if Present (L) then
+            Insert_List_Before_And_Analyze (Anchor, L);
+         end if;
+
+         --  An inline wrapper has no subprograms
+
+         if not Is_Inline_Optional (W) then
+            Insert_List_Before_And_Analyze (Anchor, Make_Wrapper_Bodies (W));
+         end if;
+      end if;
+
+      if Frozen or else not Was_Open then
+         Move_Entities;
+      end if;
+
+      if Pushed then
+         Pop_Scope;
+      end if;
+
+      Remove (Anchor);
+      Restore_Ghost_Region (Saved_Ghost_Config);
+
+      Expander_Active    := S_Expander_Active;
+      Full_Analysis      := S_Full_Analysis;
+      In_Spec_Expression := S_In_Spec_Expr;
+      Inside_A_Generic   := S_Inside_A_Generic;
+
+      return W;
+   end Build_Adjacent_Wrapper;
+
    ---------------------------
    -- Build_Foreign_Wrapper --
    ---------------------------
@@ -927,38 +1113,110 @@ package body Optional_Objects is
    --  pointer) is the same in every compilation, so values of null or P.T
    --  are passed between units compiled separately.
 
-   --  A unit P that itself declares the wrapper of its own type T in its
-   --  spec (null or T in P, see Make_Null_Inclusion) provides it to the
-   --  other units, which reuse it (it is declared whenever P is analyzed),
-   --  and no foreign wrapper of T is made then.
+   --  A unit P whose spec contains a null inclusion of its own type T
+   --  declares the wrapper of T there (see Build_Adjacent_Wrapper), provides
+   --  it to the other units, which reuse it (it is declared whenever P is
+   --  analyzed), and no foreign wrapper of T is made then. If the first null
+   --  inclusion of T is elsewhere, the compilation of P has a wrapper p__tNI
+   --  that the other units do not see: they use their own p__tNIU.
 
    function Build_Foreign_Wrapper (Typ : Entity_Id) return Entity_Id is
-      function Main_Spec_Or_Body return Node_Id;
-      --  Return the compilation unit node of the spec of the main unit if
-      --  it is a body with a separate spec, otherwise of the main unit. The
-      --  back end translates the spec first, starting with the declarations
-      --  of its auxiliary node, before any use of the wrapper.
+      function Depends_On (CU, Target : Node_Id) return Boolean;
+      --  True if compilation unit CU is Target or depends semantically on it
 
-      -----------------------
-      -- Main_Spec_Or_Body --
-      -----------------------
+      function Host_Unit return Node_Id;
+      --  Return the compilation unit node that gets the declarations: that of
+      --  the main unit, or of its spec if it is a body with a separate spec.
+      --  The back end translates the spec first, starting with the
+      --  declarations of its auxiliary node, before any use of the wrapper
+      --  (which may be in an instance declared in the spec). But if the unit
+      --  of Typ depends on that spec (it is a child of the main unit, or is
+      --  only named by its body), Typ may need the declarations of the spec,
+      --  which cannot use the wrapper: the body gets it.
 
-      function Main_Spec_Or_Body return Node_Id is
+      ----------------
+      -- Depends_On --
+      ----------------
+
+      function Depends_On (CU, Target : Node_Id) return Boolean is
+         Seen : Elist_Id := New_Elmt_List;
+
+         function Search (U : Node_Id) return Boolean;
+         --  Depends_On for U, skipping the units that are in Seen
+
+         ------------
+         -- Search --
+         ------------
+
+         function Search (U : Node_Id) return Boolean is
+            Item : Node_Id;
+
+         begin
+            if No (U) or else Contains (Seen, U) then
+               return False;
+            elsif U = Target then
+               return True;
+            end if;
+
+            Append_Elmt (U, Seen);
+
+            Item := First (Context_Items (U));
+            while Present (Item) loop
+               if Nkind (Item) = N_With_Clause
+                 and then not Limited_Present (Item)
+                 and then Search (Withed_Lib_Unit (Item))
+               then
+                  return True;
+               end if;
+
+               Next (Item);
+            end loop;
+
+            --  The spec of a body, the parent of a child unit
+
+            if Nkind (Unit (U)) in N_Package_Body | N_Subprogram_Body
+              and then Spec_Lib_Unit (U) /= U
+              and then Search (Spec_Lib_Unit (U))
+            then
+               return True;
+            end if;
+
+            return Nkind (Unit (U)) not in N_Package_Body | N_Subunit
+              and then Present (Parent_Spec (Unit (U)))
+              and then Search (Parent (Parent_Spec (Unit (U))));
+         end Search;
+
+      --  Start of processing for Depends_On
+
+      begin
+         return Search (CU);
+      end Depends_On;
+
+      ---------------
+      -- Host_Unit --
+      ---------------
+
+      function Host_Unit return Node_Id is
          CU : constant Node_Id := Cunit (Main_Unit);
       begin
          if (Nkind (Unit (CU)) = N_Package_Body
               or else (Nkind (Unit (CU)) = N_Subprogram_Body
                         and then not Acts_As_Spec (CU)))
            and then Present (Spec_Lib_Unit (CU))
+           and then (Sloc (Typ) <= Standard_Location
+                      or else not Depends_On
+                                    (Cunit (Get_Top_Level_Code_Unit (Typ)),
+                                     Spec_Lib_Unit (CU)))
          then
             return Spec_Lib_Unit (CU);
          else
             return CU;
          end if;
-      end Main_Spec_Or_Body;
+      end Host_Unit;
 
-      Aux : constant Node_Id    := Aux_Decls_Node (Main_Spec_Or_Body);
-      Loc : constant Source_Ptr := Sloc (Unit (Main_Spec_Or_Body));
+      Host : constant Node_Id    := Host_Unit;
+      Aux  : constant Node_Id    := Aux_Decls_Node (Host);
+      Loc  : constant Source_Ptr := Sloc (Unit (Host));
       --  The declarations are in the main unit, which generates their code
 
       procedure Mark_Link_Once (First_D : Node_Id);
@@ -1050,6 +1308,11 @@ package body Optional_Objects is
       S_In_Spec_Expr     : constant Boolean           := In_Spec_Expression;
       S_Inside_A_Generic : constant Boolean           := Inside_A_Generic;
 
+      Generic_Main : constant Boolean :=
+        Nkind (Unit (Host)) in N_Generic_Package_Declaration
+                             | N_Generic_Subprogram_Declaration;
+      --  A generic unit is compiled, which gets no code
+
       Anchor : Node_Id;
       Last_D : Node_Id;
       W      : Entity_Id;
@@ -1076,7 +1339,8 @@ package body Optional_Objects is
       --  Structural_Associations), and always expanded when code is
       --  generated: the other compilations rely on them.
 
-      Expander_Active    := Operating_Mode = Generate_Code;
+      Expander_Active    :=
+        Operating_Mode = Generate_Code and then not Generic_Main;
       Full_Analysis      := True;
       In_Spec_Expression := False;
       Inside_A_Generic   := False;
@@ -1126,6 +1390,23 @@ package body Optional_Objects is
          Mark_Link_Once (Next (Last_D));
       else
          Mark_Link_Once (First (Declarations (Aux)));
+      end if;
+
+      --  A generic unit gets no code, and the back end does not elaborate
+      --  what the declarations of its wrappers refer to: once analyzed,
+      --  they are removed from its tree (the entities remain).
+
+      if Generic_Main then
+         loop
+            declare
+               D : constant Node_Id :=
+                 (if Present (Last_D) then Next (Last_D)
+                  else First (Declarations (Aux)));
+            begin
+               exit when No (D);
+               Remove (D);
+            end;
+         end loop;
       end if;
 
       return W;
@@ -3557,6 +3838,17 @@ package body Optional_Objects is
       Scan (N);
       return Found;
    end Contains_Unregioned;
+
+   ----------------------------------
+   -- Detach_Instance_Declarations --
+   ----------------------------------
+
+   procedure Detach_Instance_Declarations (Body_Cunit : Node_Id) is
+   begin
+      if Null_Inclusions_Used then
+         Set_Declarations (Aux_Decls_Node (Body_Cunit), No_List);
+      end if;
+   end Detach_Instance_Declarations;
 
    ------------------------------
    -- Declaration_Pin_Cleanups --
@@ -6003,9 +6295,7 @@ package body Optional_Objects is
 
    function In_Generic_Template return Boolean is
    begin
-      return Inside_A_Generic
-        and then (Is_Generic_Unit (Current_Scope)
-                   or else In_Generic_Scope (Current_Scope));
+      return Inside_A_Generic and then In_Template_Scope (Current_Scope);
    end In_Generic_Template;
 
    ----------------------------
@@ -6026,6 +6316,25 @@ package body Optional_Objects is
 
       return False;
    end In_Ignored_Ghost_Scope;
+
+   -----------------------
+   -- In_Template_Scope --
+   -----------------------
+
+   function In_Template_Scope (S : Entity_Id) return Boolean is
+      P : Entity_Id := S;
+
+   begin
+      while Present (P) and then P /= Standard_Standard loop
+         if Is_Template_Unit (P) then
+            return True;
+         end if;
+
+         P := Scope (P);
+      end loop;
+
+      return False;
+   end In_Template_Scope;
 
    ---------------------
    -- Insertion_Point --
@@ -6208,6 +6517,19 @@ package body Optional_Objects is
         (Is_Frozen (T)
           and then (No (Freeze_Node (T)) or else Analyzed (Freeze_Node (T))));
    begin
+      --  The full view of a private type may be frozen first, within its
+      --  package (by an expression function, for example): nothing freezes
+      --  the type again for a wrapper created afterwards, which is recorded
+      --  on the partial view only.
+
+      if Is_Private_Type (Typ)
+        and then Present (Full_View (Typ))
+        and then Present (Freeze_Node (Full_View (Typ)))
+        and then Analyzed (Freeze_Node (Full_View (Typ)))
+      then
+         return True;
+      end if;
+
       return Frozen (Typ) and then Frozen (Base_Type (Typ));
    end Is_Fully_Frozen;
 
@@ -7801,19 +8123,22 @@ package body Optional_Objects is
    ------------------------
 
    function Is_Template_Entity (E : Entity_Id) return Boolean is
-      S : Entity_Id := Scope (E);
-
    begin
-      while Present (S) and then S /= Standard_Standard loop
-         if Is_Generic_Unit (S) then
-            return True;
-         end if;
-
-         S := Scope (S);
-      end loop;
-
-      return False;
+      return Present (Scope (E)) and then In_Template_Scope (Scope (E));
    end Is_Template_Entity;
+
+   ----------------------
+   -- Is_Template_Unit --
+   ----------------------
+
+   function Is_Template_Unit (E : Entity_Id) return Boolean is
+   begin
+      return Is_Generic_Unit (E)
+        or else (Is_Subprogram (E)
+                  and then Present (Unit_Declaration_Node (E))
+                  and then Nkind (Unit_Declaration_Node (E)) =
+                             N_Generic_Subprogram_Declaration);
+   end Is_Template_Unit;
 
    -----------------------
    -- Is_User_Code_Node --
@@ -8475,6 +8800,15 @@ package body Optional_Objects is
       Typ    : Entity_Id;
       W      : Entity_Id;
 
+      function Declared_In_Region return Boolean is
+        (not Is_Generic_Type (Typ)
+          and then Is_List_Member (Parent (Typ))
+          and then Nkind (Parent (Typ)) in N_Full_Type_Declaration
+                                         | N_Private_Extension_Declaration
+                                         | N_Private_Type_Declaration
+                                         | N_Subtype_Declaration);
+      --  True unless Typ is a formal type or an incomplete type
+
    begin
       --  The extension is not supported by the expansion of GNATprove mode
       --  (-gnatd.F), which does not make the optional wrappers
@@ -8496,128 +8830,91 @@ package body Optional_Objects is
 
       W := Existing_Wrapper (Typ);
 
-      --  In a generic template, the wrapper of a type declared outside of
-      --  the generic unit is declared in the template and is not recorded
-      --  on the type (see Template_Wrappers), whereas that of a formal type
-      --  or of a type of the template is recorded on the type, an entity of
-      --  the template. The template wrappers have no bodies (no code is
-      --  generated for a template). The template is analyzed again in each
-      --  instance, and null or E there denotes the wrapper of the actual
-      --  type (see Wrapped_Type); the wrappers of the template, which do not
-      --  appear in the generic tree, are not used outside of it.
+      --  There is a single wrapper for each type, whatever the context of the
+      --  null inclusion (template, instance, nested construct, other unit),
+      --  so that all the null inclusions of the type denote the same type. It
+      --  must be declared before all of them in the tree translated by the
+      --  back end, whereas they are not analyzed in this order (the bodies
+      --  of the instances of a spec, for example, are analyzed after those of
+      --  the main unit). So its place depends on the type only:
 
-      if No (W)
-        and then In_Generic_Template
-        and then No (Self_Typ)
+      --  * A type declared in the main unit or in its spec, or in the unit of
+      --    the null inclusion: next to the type, in its declarative region
+      --    (see Build_Adjacent_Wrapper). If it is the unit of the null
+      --    inclusion but not the main unit, this declaration gets no code
+      --    here, and the compilation of that unit makes the same one.
+
+      --  * A type declared in another unit (or in Standard): in the main unit,
+      --    which gets a link-once copy, before its declarations (see Build_
+      --    Foreign_Wrapper).
+
+      --  A type of a generic template is in the first case, also when its
+      --  unit is another one (the parent of a generic child unit): its
+      --  wrapper is an entity of the template, without code. The null
+      --  inclusion is processed again in each instance, where it denotes the
+      --  wrapper of the type of the instance, or of the actual type (see
+      --  Wrapped_Type and Process_Null_Inclusion). A generic unit that is
+      --  compiled gets no code at all (see Build_Foreign_Wrapper).
+
+      --  The exceptions, for which the wrapper is declared before the
+      --  declaration that contains the null inclusion, are:
+
+      --  * the record type being declared (Self_Typ), and an incomplete type,
+      --    whose completion comes later;
+
+      --  * a formal type, as the generic formal part cannot contain another
+      --    declaration;
+
+      --  * the copy of a subprogram body analyzed for front-end inlining,
+      --    which is discarded with the wrapper: nothing real may be declared
+      --    during its analysis.
+
+      if Present (W) then
+         null;
+
+      elsif No (Self_Typ)
         and then not Is_Template_Entity (Typ)
-      then
-         if Present (Template_Wrappers) then
-            declare
-               Elmt : Elmt_Id := First_Elmt (Template_Wrappers);
-            begin
-               while Present (Elmt) loop
-                  if Optional_Value_Type (Node (Elmt)) = Typ
-                    and then In_Open_Scopes (Scope (Node (Elmt)))
-                  then
-                     W := Node (Elmt);
-                     exit;
-                  end if;
-
-                  Next_Elmt (Elmt);
-               end loop;
-            end;
-         end if;
-
-         if No (W) then
-            Decl := Insertion_Point (Context);
-            Scop := Wrapper_Scope (Decl);
-            Pushed := Scop /= Current_Scope;
-
-            if Pushed then
-               Push_Scope (Scop);
-            end if;
-
-            W :=
-              Build_Wrapper
-                (Typ    => Typ,
-                 Desig  => Typ,
-                 Decl   => Decl,
-                 Loc    => Loc,
-                 Shared => False);
-
-            if Pushed then
-               Pop_Scope;
-            end if;
-
-            Append_New_Elmt (W, Template_Wrappers);
-         end if;
-
-      --  A type declared in another unit (see Build_Foreign_Wrapper)
-
-      elsif No (W)
-        and then No (Self_Typ)
         and then not In_Current_Unit (Typ, Ind)
+        and then not In_Extended_Main_Code_Unit (Typ)
       then
          W := Build_Foreign_Wrapper (Typ);
 
-      elsif No (W) then
+      elsif No (Self_Typ)
+        and then Declared_In_Region
+        and then (not Inside_A_Generic
+                   or else In_Generic_Template
+                   or else not In_Current_Unit (Typ, Ind))
+      then
+         W := Build_Adjacent_Wrapper (Typ, Ind);
+
+      else
          Decl := Insertion_Point (Context);
          Scop := Wrapper_Scope (Decl);
 
-         --  In the body of a task or protected type (whose scope is the
-         --  type, see Wrapper_Scope), the wrapper of a type declared outside
-         --  the body is declared before the body, in the declarative region
-         --  of the type: it may be used there after the body, and the body
-         --  of a task becomes a procedure.
+         --  The wrapper of a formal type is declared in the outermost
+         --  construct of the template that does not contain the type, so that
+         --  it can be used after the null inclusion.
 
-         declare
-            P : Node_Id := Decl;
-         begin
-            while Present (P)
-              and then Nkind (P) not in N_Entry_Body
-                                      | N_Package_Body
-                                      | N_Package_Specification
-                                      | N_Protected_Body
-                                      | N_Subprogram_Body
-                                      | N_Task_Body
-            loop
-               P := Parent (P);
-            end loop;
-
-            if Present (P)
-              and then Nkind (P) in N_Protected_Body | N_Task_Body
-              and then Is_List_Member (P)
-              and then Present (Parent (Typ))
-              and then not Is_Ancestor_Node (P, Parent (Typ))
-            then
-               Decl := P;
-            end if;
-         end;
-
-         --  In an instance, the wrapper of a type declared outside of it (the
-         --  actual of a formal type) is declared before the instance, in the
-         --  enclosing declarative region, where it is used after the instance
-         --  (its equality is then directly visible where the type is). The
-         --  instance is the outermost one that does not contain the type.
-
-         if In_Instance then
+         if No (Self_Typ) and then Is_Generic_Type (Typ) then
             declare
                Ent : Entity_Id;
                P   : Node_Id := Parent (Decl);
 
             begin
                while Present (P) loop
-                  if Nkind (P) in N_Package_Body
+                  if Nkind (P) in N_Generic_Package_Declaration
+                                | N_Generic_Subprogram_Declaration
+                                | N_Package_Body
                                 | N_Package_Declaration
+                                | N_Protected_Body
                                 | N_Subprogram_Body
-                                | N_Subprogram_Declaration
+                                | N_Task_Body
+                    and then Nkind (Parent (P)) /= N_Protected_Body
                   then
                      Ent := Unique_Defining_Entity (P);
 
-                     exit when not (Is_Generic_Instance (Ent)
-                                     or else Is_Wrapper_Package (Ent))
-                       or else Scope_Within_Or_Same (Scope (Typ), Ent)
-                       or else not Is_List_Member (P);
+                     exit when not Is_List_Member (P)
+                       or else Scope_Within_Or_Same (Scope (Typ), Ent);
 
                      Decl := P;
                      Scop := Scope (Ent);
@@ -8628,56 +8925,20 @@ package body Optional_Objects is
             end;
          end if;
 
-         --  The declarations are analyzed in the scope of the declarative
-         --  region that contains Decl.
-
          Pushed := Scop /= Current_Scope;
 
          if Pushed then
             Push_Scope (Scop);
          end if;
 
-         if Present (Self_Typ) then
-            W :=
-              Build_Wrapper
-                (Typ    => Typ,
-                 Desig  => Incomplete_View (Self_Typ),
-                 Decl   => Decl,
-                 Loc    => Loc,
-                 Shared => Shared);
-         else
-            W :=
-              Build_Wrapper
-                (Typ    => Typ,
-                 Desig  => Typ,
-                 Decl   => Decl,
-                 Loc    => Loc,
-                 Shared => Shared);
-         end if;
-
-         --  If the type is already frozen, the bodies are inserted now, in
-         --  the Ghost mode of the wrapper. Otherwise they are built when the
-         --  type is frozen, see Build_Pending_Wrapper_Bodies (not for a
-         --  wrapper that is not shared, which is never frozen in code that
-         --  is kept).
-
-         if Expander_Active
-           and then not Is_Inline_Optional (W)
-           and then Is_Fully_Frozen (Typ)
-         then
-            declare
-               Saved_Ghost_Config : constant Ghost_Config_Type :=
-                 Ghost_Config;
-            begin
-               if Shared then
-                  Set_Ghost_Mode (Typ);
-               end if;
-
-               Insert_List_Before_And_Analyze
-                 (Decl, Make_Wrapper_Bodies (W));
-               Restore_Ghost_Region (Saved_Ghost_Config);
-            end;
-         end if;
+         W :=
+           Build_Wrapper
+             (Typ    => Typ,
+              Desig  => (if Present (Self_Typ)
+                         then Incomplete_View (Self_Typ) else Typ),
+              Decl   => Decl,
+              Loc    => Loc,
+              Shared => Shared);
 
          if Pushed then
             Pop_Scope;
@@ -10316,9 +10577,13 @@ package body Optional_Objects is
       then
          Alloc := Expression (Next (First (Component_Associations (N))));
 
-         if Present (Alloc) and then Nkind (Alloc) = N_Qualified_Expression
+         --  T'(E) is folded if E is static (an enumeration literal keeps its
+         --  entity only in the original node)
+
+         if Present (Alloc)
+           and then Nkind (Original_Node (Alloc)) = N_Qualified_Expression
          then
-            return Expression (Alloc);
+            return Expression (Original_Node (Alloc));
          end if;
 
       elsif Is_Optional_Aggregate (N) then
@@ -10962,7 +11227,48 @@ package body Optional_Objects is
    ----------------------------
 
    procedure Process_Null_Inclusion (Ind : Node_Id; Context : Node_Id) is
+      function In_Template_Of (E : Entity_Id) return Boolean;
+      --  True if the current scope is within the innermost template that
+      --  contains E, an entity of a template. The scope stack is not used:
+      --  it lacks the enclosing scopes of an instance whose body is being
+      --  analyzed (also that of an instance declared in a template).
+
+      --------------------
+      -- In_Template_Of --
+      --------------------
+
+      function In_Template_Of (E : Entity_Id) return Boolean is
+         S : Entity_Id := Scope (E);
+      begin
+         while not Is_Template_Unit (S) loop
+            S := Scope (S);
+         end loop;
+
+         return Scope_Within_Or_Same (Current_Scope, S);
+      end In_Template_Of;
+
+   --  Start of processing for Process_Null_Inclusion
+
    begin
+      --  In an instance, the copy of a reference to the wrapper of a type of
+      --  an enclosing template, whereas the instance is not in that template
+      --  but in an instance of it: resolve the name of the type again, which
+      --  denotes the type of the enclosing instance.
+
+      if In_Instance
+        and then Nkind (Ind) in N_Identifier | N_Expanded_Name
+        and then Comes_From_Source (Ind)
+        and then Present (Entity (Ind))
+        and then Is_Type (Entity (Ind))
+        and then Is_Internal (Entity (Ind))
+        and then Is_Optional_Type (Entity (Ind))
+        and then Is_Template_Entity (Entity (Ind))
+        and then not In_Template_Of (Entity (Ind))
+      then
+         Set_Entity (Ind, Empty);
+         Set_Etype (Ind, Empty);
+      end if;
+
       if Is_Optional_Wrapper_Reference (Ind) then
          null;
 
@@ -10975,6 +11281,21 @@ package body Optional_Objects is
         and then No (Entity (Ind))
       then
          Find_Type (Ind);
+
+      --  In an instance, the copy of a reference of the template to the
+      --  wrapper of a type declared outside of the generic unit: it is a
+      --  global entity, saved in the generic tree (users cannot name it).
+      --  It is an entity of an enclosing template if the instance is in the
+      --  latter (see above).
+
+      elsif In_Instance
+        and then Nkind (Ind) = N_Identifier
+        and then Present (Entity (Ind))
+        and then Is_Type (Entity (Ind))
+        and then Is_Internal (Entity (Ind))
+        and then Is_Optional_Type (Entity (Ind))
+      then
+         Rewrite (Ind, New_Occurrence_Of (Entity (Ind), Sloc (Ind)));
 
       elsif Legal_Null_Inclusion (Ind, Context) then
          Make_Null_Inclusion (Ind, Context);

@@ -3121,7 +3121,13 @@ package body Sem_Type is
          return Is_Potentially_Use_Visible (Typ)
            or else In_Use (Typ)
            or else (In_Use (Scope (Typ)) and then not Is_Hidden (Typ))
-           or else In_Open_Scopes (Scope (Typ));
+           or else In_Open_Scopes (Scope (Typ))
+
+           --  GNAT extension (AI22-0152-1): "null or T" is an anonymous type
+           --  whose place of declaration is internal, and that cannot be
+           --  named in a use type clause.
+
+           or else Is_Optional_Type (Typ);
       end if;
    end Is_Visible_Operator;
 

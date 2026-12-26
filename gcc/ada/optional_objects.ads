@@ -50,15 +50,15 @@
 --  procedures are found through the entity fields Optional_Wrapper_Adjust
 --  and Optional_Wrapper_Finalize (see Exp_Util.Find_Controlled_Prim_Op).
 
---  The type, its access type and the three subprogram declarations are
---  inserted before the declaration that contains the first null inclusion of
---  T (for a component, before the enclosing type declaration; for a profile,
---  before the subprogram, entry, protected or task unit or access type; see
---  Insertion_Point in the body). One wrapper is generated per type T and
---  cached in the Optional_Wrapper field of T; it is reused as long as its
---  scope is active. The bodies of the three subprograms need T to be
---  frozen: they are inserted immediately if T is already frozen, otherwise
---  they are appended to the freeze actions of T (see Exp_Ch3.Freeze_Type).
+--  One wrapper is generated per type T, by its first null inclusion, and
+--  cached in the Optional_Wrapper field of T. The type, its access type and
+--  the subprogram declarations are placed according to T only, whatever the
+--  context of the null inclusion: next to the declaration of T, in the same
+--  declarative region (or at the end of the freeze actions of T if it is
+--  already frozen). The bodies of the subprograms need T to be frozen: they
+--  are appended to the freeze actions of T (see Exp_Ch3.Freeze_Type). See
+--  Make_Null_Inclusion in the body for the exceptions (among which formal
+--  types and incomplete types).
 --  A component of the record type being declared ("Left : null or Tree"
 --  inside Tree) is processed before the components are analyzed, and the
 --  access type then designates an incomplete view of the record type (see
@@ -66,8 +66,8 @@
 --  type is also recorded on its full view when the type is completed, and
 --  the full view is checked then.
 
---  For a type declared in another unit (a library package, a child unit,
---  an instance, or Standard for null or String), the wrapper is declared
+--  For a type declared neither in the main unit (or its spec) nor in the
+--  unit of the null inclusion, such as String, the wrapper is declared
 --  in the main unit of each compilation that needs it, with link-once
 --  subprograms, and is shared by all the units analyzed in the
 --  compilation (see Build_Foreign_Wrapper in the body), unless the unit
@@ -95,12 +95,14 @@
 --  limited view, nor an incomplete type.
 
 --  In a generic unit (not in the profile of a generic subprogram), null or
---  E for a formal type E, a type of the template or another type: in the
---  template, which generates no code, the wrapper is declared without
---  bodies and is never recorded on a type declared outside of the template.
---  The null inclusion is processed again in each instance, where null or E
---  denotes the wrapper of the actual of E (the same type as null or the
---  actual outside of the instance). See Make_Null_Inclusion in the body.
+--  E for a formal type E, a type of the template or another type. For a
+--  formal type or a type of the template, the wrapper is an entity of the
+--  template, which generates no code. For a type declared outside of the
+--  generic unit, it is the same wrapper as outside of it, so that the spec
+--  and the body of the template agree. The null inclusion is processed again
+--  in each instance, where null or E denotes the wrapper of the actual of E
+--  (the same type as null or the actual outside of the instance). See
+--  Make_Null_Inclusion in the body.
 
 --  The wrapper also has an equality function (field Optional_Wrapper_
 --  Equality), which is used for its predefined equality and for the
@@ -304,6 +306,16 @@ package Optional_Objects is
    --  this is where a record type with a self-referencing optional component
    --  is found to be limited because of a limited component, or a private
    --  type to have an elementary full view.
+
+   procedure Detach_Instance_Declarations (Body_Cunit : Node_Id);
+   --  Called by Sem_Ch12.Build_Instance_Compilation_Unit_Nodes, for a
+   --  library-level instance. The auxiliary declarations of the compilation
+   --  unit of the instantiation, which becomes that of the instance body,
+   --  Body_Cunit, have been relocated to that of the instance declaration,
+   --  but the list is still referenced by both. Wrappers may have been
+   --  declared there already (when the template of a generic unit named in
+   --  the context clause was analyzed): leave them to the declaration only,
+   --  as they would otherwise be translated twice.
 
    function Declaration_Pin_Cleanups (Scop : Entity_Id) return List_Id;
    --  Called by Exp_Ch7.Expand_Cleanup_Actions for the block or body whose
