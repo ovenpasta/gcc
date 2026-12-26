@@ -395,6 +395,15 @@ package Optional_Objects is
    --  with actions, after its analysis, for the dereferences of its actions
    --  and expression that could not get a region while its scope was open.
 
+   procedure Evaluate_Optional_Name (N : Node_Id);
+   --  N is the name of an object, analyzed, that goes through an optional
+   --  object or denotes one, and is used before and after a call that may
+   --  change the variables that it mentions. Evaluate its index expressions,
+   --  bounds and access values into constants, so that it denotes the same
+   --  object both times. As Exp_Util.Evaluate_Name, except that the access
+   --  value of an optional object is not copied: the interference check must
+   --  find the dereferences.
+
    procedure Finalize_Declare_Expression_Objects (N : Node_Id);
    --  Called at the end of the expansion of N, an expression with actions
    --  (a declare expression), whose value has been captured. Finalize the

@@ -1880,6 +1880,12 @@ package body Exp_Ch6 is
       --  representation as True. We assume that .FALSE. = False = 0.
       --  What about functions that return a logical type ???
 
+      function Make_Checked_Actual (Expr : Node_Id) return Node_Id;
+      --  Expr is an actual (or the operand of a conversion that is one) of
+      --  mode out or in out, to be checked again after the call. Return the
+      --  expression to use in the check: Expr itself or, for a part of the
+      --  value of an optional object (AI22-0152-1), a copy of it.
+
       function Make_Var (Actual : Node_Id) return Entity_Id;
       --  Returns an entity that refers to the given actual parameter, Actual
       --  (not including any type conversion). If Actual is an entity name,
@@ -2662,6 +2668,28 @@ package body Exp_Ch6 is
          end if;
       end Is_Legal_Copy;
 
+      -------------------------
+      -- Make_Checked_Actual --
+      -------------------------
+
+      function Make_Checked_Actual (Expr : Node_Id) return Node_Id is
+      begin
+         --  The nodes of the actual would otherwise be shared by the call and
+         --  the check. This is harmless for the usual names, but the pin
+         --  of a dereference of an optional object is an expression with
+         --  actions, and its declarations must not appear twice in the tree.
+
+         --  The callee may change the variables in the name of the actual: the
+         --  check must be made for the object that was passed.
+
+         if Optional_Objects_Used and then Has_Optional_Dereference (Expr) then
+            Evaluate_Optional_Name (Expr);
+            return New_Copy_Tree (Expr);
+         else
+            return Expr;
+         end if;
+      end Make_Checked_Actual;
+
       --------------
       -- Make_Var --
       --------------
@@ -3082,7 +3110,8 @@ package body Exp_Ch6 is
                   --  check must precede copy-back. So Prepend.
 
                   Prepend_To (Post_Call,
-                    Make_Predicate_Check (Atyp, Actual));
+                    Make_Predicate_Check
+                      (Atyp, Make_Checked_Actual (Actual)));
                end if;
             end By_Ref_Predicate_Check;
 
@@ -3244,15 +3273,17 @@ package body Exp_Ch6 is
                       = N_Private_Extension_Declaration
                then
                   if Comes_From_Source (N) and then Is_Public_Subp then
-                     Append_To (Post_Call, Make_Invariant_Call (Actual));
+                     Append_To (Post_Call,
+                       Make_Invariant_Call (Make_Checked_Actual (Actual)));
                   end if;
 
                elsif Nkind (Actual) = N_Type_Conversion
                  and then Has_Invariants (Etype (Expression (Actual)))
                then
                   if Comes_From_Source (N) and then Is_Public_Subp then
-                     Append_To
-                       (Post_Call, Make_Invariant_Call (Expression (Actual)));
+                     Append_To (Post_Call,
+                       Make_Invariant_Call
+                         (Make_Checked_Actual (Expression (Actual))));
                   end if;
                end if;
             end Caller_Side_Invariant_Checks;
