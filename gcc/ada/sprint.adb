@@ -456,7 +456,8 @@ package body Sprint is
         or else not Is_Entity_Name (Ind)
         or else No (Entity (Ind))
         or else not Is_Type (Entity (Ind))
-        or else not Is_Optional_Wrapper (Entity (Ind));
+        or else not (Is_Optional_Wrapper (Entity (Ind))
+                      or else Is_Inline_Optional (Entity (Ind)));
    end Null_Inclusion_Printed;
 
    --------

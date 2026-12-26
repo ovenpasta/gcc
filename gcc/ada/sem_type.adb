@@ -918,7 +918,7 @@ package body Sem_Type is
 
         --  GNAT extension (AI22-0152-1): null for an optional wrapper type
 
-        or else (T2 = Universal_Access  and then Is_Optional_Wrapper (T1))
+        or else (T2 = Universal_Access  and then Is_Optional_Type (T1))
         or else (T2 = Any_Fixed         and then Is_Fixed_Point_Type (T1))
         or else (T2 = Any_Character     and then Is_Character_Type (T1))
         or else (T2 = Any_String        and then Is_String_Type (T1))
@@ -3428,7 +3428,7 @@ package body Sem_Type is
 
       --  GNAT extension (AI22-0152-1): null for an optional wrapper type
 
-      elsif T1 = Universal_Access and then Is_Optional_Wrapper (T2) then
+      elsif T1 = Universal_Access and then Is_Optional_Type (T2) then
          return B2;
 
       elsif T1 = Raise_Type then
@@ -3454,7 +3454,7 @@ package body Sem_Type is
       then
          return B1;
 
-      elsif T2 = Universal_Access and then Is_Optional_Wrapper (T1) then
+      elsif T2 = Universal_Access and then Is_Optional_Type (T1) then
          return B1;
 
       elsif T2 = Raise_Type then

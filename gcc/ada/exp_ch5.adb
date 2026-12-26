@@ -2479,6 +2479,15 @@ package body Exp_Ch5 is
          return;
       end if;
 
+      --  GNAT extension (AI22-0152-1): X := null for a scalar optional (its
+      --  other assignments are ordinary record assignments)
+
+      if Is_Inline_Optional (Base_Type (Typ)) and then Nkind (Rhs) = N_Null
+      then
+         Expand_Inline_Null_Assignment (N);
+         return;
+      end if;
+
       --  GNAT extension (AI22-0152-1): assignment to an optional object.
       --  The standard protocol for controlled types (finalize the target,
       --  then copy and adjust) cannot be used, since the new value may be

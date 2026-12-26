@@ -3800,7 +3800,8 @@ package body Errout is
 
          if Nkind (Error_Msg_Node_1) in N_Entity
            and then Is_Type (Error_Msg_Node_1)
-           and then Is_Optional_Wrapper (Error_Msg_Node_1)
+           and then (Is_Optional_Wrapper (Error_Msg_Node_1)
+                      or else Is_Inline_Optional (Error_Msg_Node_1))
          then
             Set_Msg_Insertion_Line_Number (Sloc (Ent), Flag);
          else
@@ -4457,11 +4458,20 @@ package body Errout is
          --  "null or T" (see Optional_Objects) is shown as null or T, T being
          --  the type designated by the access type of its only component.
 
-         if Is_Type (Ent) and then Is_Optional_Wrapper (Ent) then
+         if Is_Type (Ent)
+           and then (Is_Optional_Wrapper (Ent)
+                      or else Is_Inline_Optional (Ent))
+         then
             Buffer_Remove ("subtype of ");
             Set_Msg_Str ("null or ");
-            Ent :=
-              Designated_Type (Etype (First_Component (Base_Type (Ent))));
+
+            if Is_Inline_Optional (Ent) then
+               Ent :=
+                 Etype (Next_Component (First_Component (Base_Type (Ent))));
+            else
+               Ent :=
+                 Designated_Type (Etype (First_Component (Base_Type (Ent))));
+            end if;
 
          --  Implicit access type, use directly designated type In Ada 2005,
          --  the designated type may be an anonymous access to subprogram, in

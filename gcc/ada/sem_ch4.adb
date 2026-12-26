@@ -1739,7 +1739,35 @@ package body Sem_Ch4 is
    --  Start of processing for Analyze_Case_Expression
 
    begin
+      --  GNAT extension (AI22-0152-1): case on an optional object is not
+      --  supported yet. A scalar optional would otherwise be converted to
+      --  its value by the resolution below (the other ones are rejected by
+      --  it as not discrete).
+
+      if Optional_Objects_Used then
+         Analyze (Expr);
+
+         if not Is_Overloaded (Expr)
+           and then Present (Etype (Expr))
+           and then Is_Inline_Optional (Etype (Expr))
+         then
+            Error_Msg_N
+              ("case on an optional object is not yet supported", Expr);
+            Set_Etype (N, Any_Type);
+            return;
+         end if;
+      end if;
+
       Analyze_And_Resolve (Expr, Any_Discrete);
+
+      --  An overloaded selector converted to the value of a scalar optional
+
+      if Optional_Objects_Used and then Is_Inline_Value (Expr) then
+         Error_Msg_N ("case on an optional object is not yet supported", Expr);
+         Set_Etype (N, Any_Type);
+         return;
+      end if;
+
       Check_Unset_Reference (Expr);
       Exp_Type := Etype (Expr);
       Exp_Btype := Base_Type (Exp_Type);
@@ -4147,7 +4175,7 @@ package body Sem_Ch4 is
 
                elsif Optional_Conversion_OK (Etype (Formal), Actual)
                  and then (Ekind (Formal) = E_In_Parameter
-                            or else not Is_Optional_Wrapper (Etype (Formal)))
+                            or else not Is_Optional_Type (Etype (Formal)))
                then
                   Next_Actual (Actual);
                   Next_Formal (Formal);
@@ -6335,6 +6363,13 @@ package body Sem_Ch4 is
       Set_Etype (N, Any_Type);
       Analyze_Expression (L);
       Analyze_Expression (R);
+
+      --  GNAT extension (AI22-0152-1): the resolution of the operands below
+      --  would convert a scalar optional to its value
+
+      if Optional_Objects_Used and then Check_Optional_Short_Circuit (N) then
+         return;
+      end if;
 
       if not Is_Overloaded (L) then
          if Root_Type (Etype (L)) = Standard_Boolean
@@ -9658,7 +9693,7 @@ package body Sem_Ch4 is
            and then not
              (Optional_Conversion_OK (Etype (Formal), Actual)
                and then (Ekind (Formal) = E_In_Parameter
-                          or else not Is_Optional_Wrapper (Etype (Formal))))
+                          or else not Is_Optional_Type (Etype (Formal))))
          then
             return False;
          end if;

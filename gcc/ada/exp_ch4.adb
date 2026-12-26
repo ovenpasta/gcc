@@ -2417,9 +2417,13 @@ package body Exp_Ch4 is
          pragma Assert (Is_Tagged_Type (Full_Type));
       end if;
 
-      --  GNAT extension (AI22-0152-1): deep equality of optional wrappers
+      --  GNAT extension (AI22-0152-1): equality of optional wrappers, of
+      --  scalar types (no equality function) or deep
 
-      if Is_Optional_Wrapper (Full_Type) then
+      if Is_Inline_Optional (Base_Type (Full_Type)) then
+         return Make_Inline_Equality (Lhs, Rhs);
+
+      elsif Is_Optional_Wrapper (Full_Type) then
          return Make_Optional_Equality_Call (Full_Type, Lhs, Rhs);
 
       --  Case of tagged record types
@@ -5549,9 +5553,9 @@ package body Exp_Ch4 is
 
                   --  GNAT extension (AI22-0152-1): an aggregate of an optional
                   --  wrapper type (null or a newly allocated value, see above)
-                  --  is built in a temporary, which is finalized.
+                  --  is built in a temporary, which is finalized (if boxed).
 
-                  elsif Is_Optional_Wrapper (Typ)
+                  elsif Is_Optional_Type (Typ)
                     and then Is_Optional_Aggregate (Alt_Expr)
                   then
                      Obj := Make_Temporary (Loc, 'C', Alt_Expr);
@@ -8638,7 +8642,7 @@ package body Exp_Ch4 is
       --  GNAT extension (AI22-0152-1): equality of optional wrappers, either
       --  a comparison with null or a deep equality.
 
-      if Is_Optional_Wrapper (Typl) then
+      if Is_Optional_Type (Typl) then
          Expand_Optional_Equality (N);
          return;
       end if;
@@ -11173,6 +11177,13 @@ package body Exp_Ch4 is
    --  Start of processing for Expand_N_Selected_Component
 
    begin
+      --  GNAT extension (AI22-0152-1): null check of the value of a scalar
+      --  optional
+
+      if Optional_Objects_Used then
+         Expand_Inline_Check (N);
+      end if;
+
       --  Deal with discriminant check required
 
       if Do_Discriminant_Check (N) then

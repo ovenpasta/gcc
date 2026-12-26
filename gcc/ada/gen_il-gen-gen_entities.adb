@@ -510,6 +510,7 @@ begin -- Gen_IL.Gen.Gen_Entities
         Sm (Is_Generic_Actual_Type, Flag),
         Sm (Is_Implicit_Full_View, Flag),
         Sm (Is_Mutably_Tagged_Type, Flag),
+        Sm (Is_Inline_Optional, Flag, Base_Type_Only),
         Sm (Is_Non_Static_Subtype, Flag),
         Sm (Is_Optional_Wrapper, Flag, Base_Type_Only),
         Sm (Is_Optional_Wrapper_Access, Flag),

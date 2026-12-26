@@ -2572,7 +2572,7 @@ package body Sem_Res is
       --  which is allocated. The aggregates of the wrapper type itself are
       --  built only by the compiler.
 
-      elsif Is_Optional_Wrapper (Typ)
+      elsif Is_Optional_Type (Typ)
         and then Nkind (N) in N_Aggregate
                             | N_Delta_Aggregate
                             | N_Extension_Aggregate
@@ -3492,6 +3492,12 @@ package body Sem_Res is
                         and then Resolve_Mixed_Equality (N, Ctx_Type))
                then
                   Resolve_Equality_Op            (N, Ctx_Type);
+               end if;
+
+               if Optional_Objects_Used
+                 and then Nkind (N) in N_Op_Eq | N_Op_Ne
+               then
+                  Check_Abstract_Equality (N);
                end if;
 
             when N_Op_Ge
@@ -10554,7 +10560,7 @@ package body Sem_Res is
    begin
       --  GNAT extension (AI22-0152-1): null of an optional wrapper type
 
-      if Is_Optional_Wrapper (Typ) then
+      if Is_Optional_Type (Typ) then
          Resolve_Optional_Null (N, Typ);
          return;
       end if;

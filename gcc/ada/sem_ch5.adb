@@ -1642,7 +1642,7 @@ package body Sem_Ch5 is
          --  GNAT extension (AI22-0152-1): null as a case choice is not
          --  supported yet, nor are patterns for the designated value.
 
-         if Is_Optional_Wrapper (Exp_Type) then
+         if Is_Optional_Type (Exp_Type) then
             Error_Msg_N
               ("case on an optional object is not yet supported", Exp);
             return;

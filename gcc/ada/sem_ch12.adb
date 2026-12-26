@@ -18406,14 +18406,18 @@ package body Sem_Ch12 is
                end if;
 
                --  GNAT extension (AI22-0152-1): an operand that is an
-               --  optional object was qualified by its designated type
-               --  (see Optional_Objects.Retry_Optional_Operator), which is
-               --  done again in the instance: the operator is resolved
-               --  again there.
+               --  optional object was qualified by its designated type, or
+               --  the operator is the equality of an optional object and of
+               --  a value (see Optional_Objects.Retry_Optional_Operator),
+               --  which is done again in the instance: the operator is
+               --  resolved again there.
 
                if Optional_Objects_Used
                  and then
-                   ((Nkind (N2) in N_Binary_Op
+                   ((Nkind (N2) in N_Op_Eq | N_Op_Ne
+                      and then Is_Mixed_Optional_Equality (N2))
+                    or else
+                    (Nkind (N2) in N_Binary_Op
                       and then Nkind (Left_Opnd (N2)) =
                                  N_Qualified_Expression
                       and then Present

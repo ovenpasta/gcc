@@ -73,11 +73,25 @@
 --  compilation (see Build_Foreign_Wrapper in the body), unless the unit
 --  of the type declares one in its spec, which is then reused.
 
---  Supported for now: nonlimited record and array types, specific tagged
---  types (not class-wide, interface or abstract types), and private types
---  whose full view is not elementary where it is visible (where only the
---  partial view is seen, the value is held in a block whatever the full
---  view), without constraint; for a type of another unit, not through a
+--  For a scalar type T (the first subtype, or a predefined type), "null or T"
+--  denotes an inline wrapper (flag Is_Inline_Optional), a plain record that
+--  owns no storage and has none of the subprograms described above:
+
+--    type TNI is record
+--       _h : Boolean := False;    --  has a value
+--       _v : T;                   --  meaningful only if _h
+--    end record;
+
+--  null is (_h => False, _v => <>), a T value V is (_h => True, _v => T'(V)),
+--  the value of a wrapper X is X._v, with a null check (Expand_Inline_Check),
+--  and equality is expanded in line (Make_Inline_Equality). Only name
+--  resolution and legality treat both forms alike (Is_Optional_Type).
+
+--  Supported for now: scalar types, nonlimited record and array types,
+--  specific tagged types (not class-wide, interface or abstract types), and
+--  private types whose full view is not elementary where it is visible (where
+--  only the partial view is seen, the value is held in a block whatever the
+--  full view), without constraint; for a type of another unit, not through a
 --  limited view, nor an incomplete type.
 
 --  In a generic unit (not in the profile of a generic subprogram), null or
@@ -167,6 +181,12 @@ package Optional_Objects is
    --  rather than a copy), analyze it and return True. Otherwise return
    --  False.
 
+   procedure Check_Abstract_Equality (N : Node_Id);
+   --  Called by Sem_Res.Resolve after the resolution of equality operator N.
+   --  Report an error if N compares an optional object with another one or
+   --  with a value of its designated type T, and the primitive equality of
+   --  T is abstract, as for two values of T.
+
    procedure Check_Optional_Actuals
      (N       : Node_Id;
       Subp    : Entity_Id;
@@ -229,6 +249,11 @@ package Optional_Objects is
    --  conditional or declare expression of which a dependent expression is
    --  such a part. Renaming the optional object itself, or an optional
    --  component of an object that is not optional, is allowed.
+
+   function Check_Optional_Short_Circuit (N : Node_Id) return Boolean;
+   --  Called by Sem_Ch4.Analyze_Short_Circuit, the operands being analyzed.
+   --  If one of them is a scalar optional (not supported yet), report an
+   --  error and return True.
 
    procedure Check_Optional_Conformance (Designator : Entity_Id);
    --  Called when no declaration has been found for the body of subprogram
@@ -341,6 +366,20 @@ package Optional_Objects is
    --  the side effects of its operands, as
    --    Opt = Val  ==>  (if Opt._p = null then False else Opt._p.all = Val)
    --  (True and "/=" for "/="), and return True; otherwise return False.
+
+   procedure Expand_Inline_Check (N : Node_Id);
+   --  Called by Exp_Ch4.Expand_N_Selected_Component. If N is the selection of
+   --  the value X._v of an inline wrapper (a scalar optional, see Is_Inline_
+   --  Optional), insert before it the check that X has a value:
+
+   --    [constraint_error when not X._h]
+
+   --  X being evaluated once, unless access checks are suppressed. No check
+   --  is made for the selections built under a test of X._h (equality).
+
+   procedure Expand_Inline_Null_Assignment (N : Node_Id);
+   --  Expand assignment statement N, "X := null" where X is of an inline
+   --  wrapper type, as X._h := False.
 
    procedure Expand_Move_Attribute (N : Node_Id);
    --  Expand N, a reference X'Move to attribute Move whose prefix X is of an
@@ -497,6 +536,29 @@ package Optional_Objects is
    --  itself for a nested conditional expression or a target that goes
    --  through an optional object), but the warning for an assignment of an
    --  object to itself does not apply to them (X := (if C then X else null)).
+
+   function Is_Inline_Value (N : Node_Id) return Boolean;
+   --  True if N is the selection X._v of the value of a scalar optional X
+
+   function Is_Optional_Type (T : Entity_Id) return Boolean;
+   --  True if T is an optional wrapper of either form: boxed (Is_Optional_
+   --  Wrapper) or inline (Is_Inline_Optional). Only name resolution and
+   --  legality may treat both forms alike.
+
+   function Make_Inline_Equality
+     (Lhs, Rhs  : Node_Id;
+      Primitive : Boolean := False) return Node_Id;
+   --  Build the equality of Lhs and Rhs, of an inline wrapper type, which
+   --  must be free of side effects (they are copied):
+
+   --    Lhs._h = Rhs._h and then (not Lhs._h or else Lhs._v = Rhs._v)
+
+   --  If Primitive (a direct comparison of two optionals), _v is compared
+   --  with the user-defined primitive "=" of its type if there is one;
+   --  otherwise (equality of an enclosing type) with the predefined one.
+
+   function Optional_Value_Type (W : Entity_Id) return Entity_Id;
+   --  The type T of optional wrapper W of either form ("null or T")
 
    function Is_Optional_Aggregate (N : Node_Id) return Boolean;
    --  True if N is an aggregate of an optional wrapper type built by the
@@ -776,9 +838,8 @@ package Optional_Objects is
    --  type Typ. If N is the equality of an optional object and of a value of
    --  its designated type (see Retry_Optional_Operator), resolve the first
    --  operand with its own type and the second one with the designated
-   --  type, and return True (N is then expanded by Expand_Mixed_Equality,
-   --  or replaced here if the expander is not active); otherwise return
-   --  False.
+   --  type, and return True (N is then expanded by Expand_Mixed_Equality);
+   --  otherwise return False.
 
    procedure Resolve_Optional_Conversion (N : Node_Id; Typ : Entity_Id);
    --  N is an expression and Typ the type expected for it. If Typ is an
@@ -813,6 +874,10 @@ package Optional_Objects is
    --    Expand_Mixed_Equality), its type is set to Boolean and True is
    --    returned: X = V is False if X is null, otherwise the equality of the
    --    values, in both operand orders.
+
+   --  * No other predefined operator is supported yet on scalar optionals: N
+   --    gets the interpretations of the user-defined operators that apply,
+   --    otherwise an error is reported.
 
    --  * For another operator ("&", relational and logical operators), each
    --    such operand is rewritten as its value (with an access check, as for

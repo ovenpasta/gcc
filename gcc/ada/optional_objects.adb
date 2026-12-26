@@ -85,18 +85,59 @@ package body Optional_Objects is
    --  wrapper W have been built.
 
    procedure Mixed_Operands (N : Node_Id; Opt, Val : out Node_Id);
-   --  N is an equality operator recorded in Mixed_Equalities. Return its
+   --  N is an equality operator flagged Is_Mixed_Optional_Equality. Return its
    --  operand of an optional wrapper type in Opt and the other one in Val.
 
    function Make_Mixed_Equality (N : Node_Id) return Node_Id;
-   --  N is an equality operator recorded in Mixed_Equalities, whose operands
-   --  have been resolved. Return the expression that replaces it, with Opt
-   --  and Val the operands (see Mixed_Operands) and T the designated type:
+   --  N is an equality operator flagged Is_Mixed_Optional_Equality, whose
+   --  operands have been resolved. Return the expression that replaces it,
+   --  with Opt and Val the operands (see Mixed_Operands) and T the designated
+   --  type:
    --    Opt = Val  ==>  (if Opt._p = null then False else Opt._p.all = Val)
    --    Opt /= Val ==>  (if Opt._p = null then True else not (...))
    --  where the equality of the values is the primitive equality of T, if
    --  user-defined, as for two optional objects (see Expand_Optional_
    --  Equality). Opt and Val are copied.
+
+   function Build_Inline_Wrapper
+     (Typ  : Entity_Id;
+      Nam  : Name_Id;
+      Decl : Node_Id;
+      Loc  : Source_Ptr) return Entity_Id;
+   --  Insert before Decl the declaration of the inline wrapper of scalar
+   --  type Typ, named Nam, and return it. There are no subprograms: the type
+   --  is a plain record, not controlled.
+
+   function Is_Inline_Candidate (Typ : Entity_Id) return Boolean;
+   --  True if null or Typ is represented by an inline wrapper, i.e. Typ is a
+   --  scalar type for every unit that can see it. A private type whose full
+   --  view is scalar is not, since its clients see only the partial view and
+   --  all units must agree on the representation.
+
+   function Make_Inline_Has (Pref : Node_Id) return Node_Id;
+   --  Build Pref._h
+
+   function Make_Inline_Value
+     (Pref    : Node_Id;
+      Checked : Boolean := True) return Node_Id;
+   --  Build Pref._v. If not Checked, the selection is under a test of
+   --  Pref._h and gets no null check (see Expand_Inline_Check).
+
+   function Has_Abstract_Equality (Typ : Entity_Id) return Boolean;
+   --  True if the primitive equality of Typ is abstract
+
+   function Has_Inline_Interp (Op : Node_Id) return Boolean;
+   --  True if an interpretation of Op is of a scalar optional
+
+   function Make_Value_Equality
+     (Typ       : Entity_Id;
+      Lhs, Rhs  : Node_Id;
+      Primitive : Boolean) return Node_Id;
+   --  Build the equality of values Lhs and Rhs of scalar type Typ: if
+   --  Primitive and Typ has a user-defined primitive "=", a call to it (a
+   --  comparison of optionals, or of an optional and a value), otherwise the
+   --  operator (the composite equality of an enclosing type, which uses the
+   --  predefined equality).
 
    function Build_Foreign_Wrapper (Typ : Entity_Id) return Entity_Id;
    --  Build the optional wrapper of Typ, a type declared in another unit
@@ -129,8 +170,10 @@ package body Optional_Objects is
    --  adjust or finalize procedure of a type whose designated or component
    --  types do not reach user code (see Type_May_Run_User_Code).
 
-   function Check_Wrapped_Type (Typ : Entity_Id; Loc : Source_Ptr)
-     return Boolean;
+   function Check_Wrapped_Type
+     (Typ       : Entity_Id;
+      Loc       : Source_Ptr;
+      Inline_OK : Boolean := True) return Boolean;
    --  Check that type Typ, denoted by the subtype mark of a null inclusion,
    --  is of a kind for which an optional wrapper can be generated, otherwise
    --  post an error at Loc and return False. Only the tagged check is done
@@ -631,16 +674,6 @@ package body Optional_Objects is
    Unregioned_Count : Nat := 0;
    --  Number of dereferences whose state is Unregioned
 
-   package Mixed_Equalities is new GNAT.HTable.Simple_HTable
-     (Header_Num => Deref_Header,
-      Element    => Boolean,
-      No_Element => False,
-      Key        => Node_Id,
-      Hash       => Deref_Hash,
-      Equal      => "=");
-   --  The equality operators whose operands are an optional object and a
-   --  value of its designated type (see Retry_Optional_Operator)
-
    type Reach_Count is range 0 .. 3;
 
    package Reach_Counts is new Table.Table
@@ -798,6 +831,12 @@ package body Optional_Objects is
 
       elsif not Is_Variable (P) then
          Error_Msg_N ("prefix of attribute % must be a variable", P);
+         return False;
+
+      elsif Is_Inline_Optional (Base_Type (Typ)) then
+         Error_Msg_N
+           ("attribute % is not yet supported for optional scalar objects",
+            N);
          return False;
 
       elsif not Is_Optional_Wrapper (Base_Type (Typ)) then
@@ -1066,7 +1105,11 @@ package body Optional_Objects is
             end if;
          end;
 
-         Insert_List_Before_And_Analyze (Anchor, Make_Wrapper_Bodies (W));
+         --  An inline wrapper has no subprograms
+
+         if not Is_Inline_Optional (W) then
+            Insert_List_Before_And_Analyze (Anchor, Make_Wrapper_Bodies (W));
+         end if;
       end if;
 
       Pop_Scope;
@@ -1087,6 +1130,77 @@ package body Optional_Objects is
 
       return W;
    end Build_Foreign_Wrapper;
+
+   --------------------------
+   -- Build_Inline_Wrapper --
+   --------------------------
+
+   function Build_Inline_Wrapper
+     (Typ  : Entity_Id;
+      Nam  : Name_Id;
+      Decl : Node_Id;
+      Loc  : Source_Ptr) return Entity_Id
+   is
+      W_Id   : constant Entity_Id := Make_Defining_Identifier (Loc, Nam);
+      W_Decl : Node_Id;
+
+      function Component
+        (Name    : String;
+         Subtyp  : Entity_Id;
+         Default : Node_Id) return Node_Id;
+      --  Build the declaration of a component
+
+      ---------------
+      -- Component --
+      ---------------
+
+      function Component
+        (Name    : String;
+         Subtyp  : Entity_Id;
+         Default : Node_Id) return Node_Id
+      is
+      begin
+         return
+           Make_Component_Declaration (Loc,
+             Defining_Identifier  =>
+               Make_Defining_Identifier (Loc, Name_Find (Name)),
+             Component_Definition =>
+               Make_Component_Definition (Loc,
+                 Aliased_Present    => False,
+                 Subtype_Indication => New_Occurrence_Of (Subtyp, Loc)),
+             Expression           => Default);
+      end Component;
+
+   --  Start of processing for Build_Inline_Wrapper
+
+   begin
+      --  Generate:
+      --    type TNI is record
+      --       _h : Boolean := False;
+      --       _v : T;
+      --    end record;
+
+      W_Decl :=
+        Make_Full_Type_Declaration (Loc,
+          Defining_Identifier => W_Id,
+          Type_Definition     =>
+            Make_Record_Definition (Loc,
+              Component_List =>
+                Make_Component_List (Loc,
+                  Component_Items => New_List (
+                    Component
+                      ("_h", Standard_Boolean,
+                       New_Occurrence_Of (Standard_False, Loc)),
+                    Component ("_v", Typ, Empty)))));
+
+      Insert_Before (Decl, W_Decl);
+      Analyze (W_Decl);
+
+      Set_Is_Internal        (W_Id);
+      Set_Is_Inline_Optional (W_Id);
+
+      return W_Id;
+   end Build_Inline_Wrapper;
 
    ----------------------------------
    -- Build_Pending_Wrapper_Bodies --
@@ -1112,6 +1226,7 @@ package body Optional_Objects is
       --  scope, together with all its uses, so it gets no bodies.
 
       if Present (W)
+        and then not Is_Inline_Optional (W)
         and then (Base_Type (Optional_Designated_Type (W)) = Base_Type (Typ)
                    or else Base_Type (Underlying_Type
                              (Optional_Designated_Type (W))) = Base_Type (Typ))
@@ -1245,6 +1360,17 @@ package body Optional_Objects is
             exit when No (Current_Entity_In_Scope (W_Nam));
             Index := Index + 1;
          end loop;
+      end if;
+
+      if Is_Inline_Candidate (Typ) then
+         W_Id := Build_Inline_Wrapper (Typ, W_Nam, Decl, Loc);
+
+         if Shared then
+            Set_Optional_Wrapper (Typ, W_Id);
+         end if;
+
+         Restore_Ghost_Region (Saved_Ghost_Config);
+         return W_Id;
       end if;
 
       Ptr_Id := Make_Defining_Identifier (Loc, New_External_Name (W_Nam, 'R'));
@@ -2103,6 +2229,50 @@ package body Optional_Objects is
       return True;
    end Capture_Assignment_Source;
 
+   -----------------------------
+   -- Check_Abstract_Equality --
+   -----------------------------
+
+   procedure Check_Abstract_Equality (N : Node_Id) is
+      L : constant Node_Id := Left_Opnd (N);
+      R : constant Node_Id := Right_Opnd (N);
+
+      Opt : Node_Id;
+
+   begin
+      --  A comparison with null does not use the equality of the values. In
+      --  an instance, as for two values, the call raises Program_Error.
+
+      if not Comes_From_Source (N)
+        or else In_Instance
+        or else Nkind (L) = N_Null
+        or else Nkind (R) = N_Null
+        or else (Present (Entity (N))
+                  and then Ekind (Entity (N)) /= E_Operator)
+      then
+         return;
+      end if;
+
+      if Present (Etype (L)) and then Is_Optional_Type (Etype (L)) then
+         Opt := L;
+      elsif Present (Etype (R)) and then Is_Optional_Type (Etype (R)) then
+         Opt := R;
+      else
+         return;
+      end if;
+
+      if Has_Abstract_Equality (Optional_Value_Type (Etype (Opt))) then
+         declare
+            Eq : constant Entity_Id :=
+              Get_User_Defined_Equality
+                (Base_Type (Optional_Value_Type (Etype (Opt))));
+         begin
+            Error_Msg_Sloc := Sloc (Eq);
+            Error_Msg_NE ("cannot call abstract operation& declared#", N, Eq);
+         end;
+      end if;
+   end Check_Abstract_Equality;
+
    ----------------------------
    -- Check_Optional_Actuals --
    ----------------------------
@@ -2520,7 +2690,7 @@ package body Optional_Objects is
             then
                Error_Msg_Name_1 := Attribute_Name (N);
 
-               if Is_Optional_Wrapper (Typ) then
+               if Is_Optional_Type (Typ) then
                   Error_Msg_N
                     ("attribute % is not yet supported for optional objects",
                      N);
@@ -2595,15 +2765,15 @@ package body Optional_Objects is
          if Base_Type (T1) = Base_Type (T2) then
             return Same;
 
-         elsif Is_Optional_Wrapper (T1)
-           and then not Is_Optional_Wrapper (T2)
-           and then Base_Type (Optional_Designated_Type (T1)) = Base_Type (T2)
+         elsif Is_Optional_Type (T1)
+           and then not Is_Optional_Type (T2)
+           and then Base_Type (Optional_Value_Type (T1)) = Base_Type (T2)
          then
             return Null_Inclusion;
 
-         elsif Is_Optional_Wrapper (T2)
-           and then not Is_Optional_Wrapper (T1)
-           and then Base_Type (Optional_Designated_Type (T2)) = Base_Type (T1)
+         elsif Is_Optional_Type (T2)
+           and then not Is_Optional_Type (T1)
+           and then Base_Type (Optional_Value_Type (T2)) = Base_Type (T1)
          then
             return Null_Inclusion;
 
@@ -2708,7 +2878,7 @@ package body Optional_Objects is
          while Present (Formal) loop
             if Present (Etype (Formal))
               and then Is_Type (Etype (Formal))
-              and then Is_Optional_Wrapper (Etype (Formal))
+              and then Is_Optional_Type (Etype (Formal))
             then
                Error_Msg_N
                  ("user-defined equality on optional objects is not yet "
@@ -2942,18 +3112,61 @@ package body Optional_Objects is
       if Null_Inclusions_Used
         and then (Comes_From_Source (N)
                    or else Present (Corresponding_Generic_Association (N)))
-        and then Has_Dependent_Optional_Dereference (Name (N))
+        and then (Has_Dependent_Optional_Dereference (Name (N))
+                   or else Is_Inline_Value (Name (N)))
       then
          Error_Msg_N ("cannot rename part of optional object", Name (N));
       end if;
    end Check_Optional_Renaming;
 
+   ----------------------------------
+   -- Check_Optional_Short_Circuit --
+   ----------------------------------
+
+   function Check_Optional_Short_Circuit (N : Node_Id) return Boolean is
+      function Is_Optional_Only (Op : Node_Id) return Boolean;
+      --  True if operand Op is a scalar optional and cannot be a Boolean
+
+      ----------------------
+      -- Is_Optional_Only --
+      ----------------------
+
+      function Is_Optional_Only (Op : Node_Id) return Boolean is
+      begin
+         return Has_Inline_Interp (Op)
+           and then (not Is_Overloaded (Op)
+                      or else not Has_Compatible_Type (Op, Standard_Boolean));
+      end Is_Optional_Only;
+
+   --  Start of processing for Check_Optional_Short_Circuit
+
+   begin
+      --  The forms built by the compiler (conjunction of predicates) are
+      --  resolved as the conditions of the program
+
+      if Comes_From_Source (N)
+        and then (Is_Optional_Only (Left_Opnd (N))
+                   or else Is_Optional_Only (Right_Opnd (N)))
+      then
+         Error_Msg_N
+           ((if Nkind (N) = N_And_Then
+             then "short-circuit form ""and then"""
+             else "short-circuit form ""or else""")
+            & " is not yet supported for optional scalar objects", N);
+         return True;
+      end if;
+
+      return False;
+   end Check_Optional_Short_Circuit;
+
    ------------------------
    -- Check_Wrapped_Type --
    ------------------------
 
-   function Check_Wrapped_Type (Typ : Entity_Id; Loc : Source_Ptr)
-     return Boolean
+   function Check_Wrapped_Type
+     (Typ       : Entity_Id;
+      Loc       : Source_Ptr;
+      Inline_OK : Boolean := True) return Boolean
    is
       procedure Error (Msg : String);
       --  Post error message Msg at Loc
@@ -2970,7 +3183,7 @@ package body Optional_Objects is
    --  Start of processing for Check_Wrapped_Type
 
    begin
-      if Is_Optional_Wrapper (Typ) then
+      if Is_Optional_Type (Typ) then
          Error ("null inclusion not allowed for subtype that includes null");
 
       elsif Is_Class_Wide_Type (Typ) then
@@ -3006,6 +3219,9 @@ package body Optional_Objects is
 
       elsif Is_Access_Type (Typ) then
          Error ("null inclusion is not yet supported for access types");
+
+      elsif Inline_OK and then Is_Inline_Candidate (Typ) then
+         return True;
 
       elsif Is_Elementary_Type (Typ) then
          Error ("null inclusion is not yet supported for elementary types");
@@ -3229,7 +3445,7 @@ package body Optional_Objects is
       --  The error is reported at the first null inclusion of the type, which
       --  is the location of the wrapper.
 
-      Ignore := Check_Wrapped_Type (Full_T, Sloc (W));
+      Ignore := Check_Wrapped_Type (Full_T, Sloc (W), Inline_OK => False);
    end Complete_Optional_Wrapper;
 
    ---------------------------
@@ -4490,6 +4706,72 @@ package body Optional_Objects is
       return W;
    end Existing_Wrapper;
 
+   -------------------------
+   -- Expand_Inline_Check --
+   -------------------------
+
+   procedure Expand_Inline_Check (N : Node_Id) is
+      Loc  : constant Source_Ptr := Sloc (N);
+      Pref : Node_Id;
+
+   begin
+      if Nkind (N) /= N_Selected_Component
+        or else not Do_Optional_Value_Check (N)
+      then
+         return;
+      end if;
+
+      Pref := Prefix (N);
+
+      if Access_Checks_Suppressed
+           (if Is_Entity_Name (Pref) then Entity (Pref) else Etype (Pref))
+      then
+         return;
+      end if;
+
+      --  The prefix is evaluated once, for the check and for the value (as
+      --  in Checks.Generate_Discriminant_Check)
+
+      if Is_Entity_Name (Pref) then
+         if Treat_As_Volatile (Entity (Pref)) then
+            Force_Evaluation (Pref, Name_Req => True);
+         end if;
+
+      elsif Treat_As_Volatile (Etype (Pref)) then
+         Force_Evaluation (Pref, Name_Req => True);
+
+      elsif Nkind (Pref) /= N_Selected_Component
+        or else not Is_Entity_Name (Prefix (Pref))
+      then
+         Force_Evaluation (Pref, Name_Req => True);
+      end if;
+
+      Insert_Action (N,
+        Make_Raise_Constraint_Error (Loc,
+          Condition =>
+            Make_Op_Not (Loc,
+              Right_Opnd =>
+                Make_Inline_Has (Duplicate_Subexpr_No_Checks (Pref))),
+          Reason    => CE_Access_Check_Failed));
+   end Expand_Inline_Check;
+
+   -----------------------------------
+   -- Expand_Inline_Null_Assignment --
+   -----------------------------------
+
+   procedure Expand_Inline_Null_Assignment (N : Node_Id) is
+      Loc : constant Source_Ptr := Sloc (N);
+      Lhs : constant Node_Id    := Make_Inline_Has (Relocate_Node (Name (N)));
+
+   begin
+      Set_Assignment_OK (Lhs);
+      Rewrite (N,
+        Make_Assignment_Statement (Loc,
+          Name       => Lhs,
+          Expression => New_Occurrence_Of (Standard_False, Loc)));
+      Analyze (N);
+   end Expand_Inline_Null_Assignment;
+
    ---------------------------
    -- Expand_Mixed_Equality --
    ---------------------------
@@ -4500,7 +4782,7 @@ package body Optional_Objects is
       Val : Node_Id;
 
    begin
-      if not Mixed_Equalities.Get (N) then
+      if not Is_Mixed_Optional_Equality (N) then
          return False;
       end if;
 
@@ -4905,10 +5187,29 @@ package body Optional_Objects is
       Value_Eq : Node_Id;
 
    begin
+      --  A scalar optional: not L._h, or the comparison of the two records
+
+      if Is_Inline_Optional (Base_Type (Etype (L))) then
+         if Nkind (R) = N_Null then
+            Rewrite (N,
+              Make_Op_Not (Loc,
+                Right_Opnd => Make_Inline_Has (Relocate_Node (L))));
+
+         elsif Nkind (L) = N_Null then
+            Rewrite (N,
+              Make_Op_Not (Loc,
+                Right_Opnd => Make_Inline_Has (Relocate_Node (R))));
+
+         else
+            Remove_Side_Effects (L);
+            Remove_Side_Effects (R);
+            Rewrite (N, Make_Inline_Equality (L, R, Primitive => True));
+         end if;
+
       --  Generate:
       --    L._p = null
 
-      if Nkind (R) = N_Null then
+      elsif Nkind (R) = N_Null then
          Rewrite (N,
            Make_Op_Eq (Loc,
              Left_Opnd  => Make_Component_Ref (Relocate_Node (L)),
@@ -4937,11 +5238,20 @@ package body Optional_Objects is
          --  the source, an equality that is not primitive can be visible
          --  instead; this case is not handled).
 
-         Value_Eq :=
-           Build_Eq_Call
-             (Optional_Designated_Type (Etype (L)), Loc,
-              Make_Designated_Ref (New_Copy_Tree (L)),
-              Make_Designated_Ref (New_Copy_Tree (R)));
+         --  An abstract one is only reached in an instance (see Check_
+         --  Abstract_Equality): the predefined one is then used, as for two
+         --  values of an array type.
+
+         Value_Eq := Empty;
+
+         if not Has_Abstract_Equality (Optional_Designated_Type (Etype (L)))
+         then
+            Value_Eq :=
+              Build_Eq_Call
+                (Optional_Designated_Type (Etype (L)), Loc,
+                 Make_Designated_Ref (New_Copy_Tree (L)),
+                 Make_Designated_Ref (New_Copy_Tree (R)));
+         end if;
 
          if No (Value_Eq) then
             Value_Eq :=
@@ -5017,6 +5327,16 @@ package body Optional_Objects is
       Analyze (N);
    end Expand_Owned_Source_Assignment;
 
+   ---------------------------
+   -- Has_Abstract_Equality --
+   ---------------------------
+
+   function Has_Abstract_Equality (Typ : Entity_Id) return Boolean is
+      Eq : constant Entity_Id := Get_User_Defined_Equality (Base_Type (Typ));
+   begin
+      return Present (Eq) and then Is_Abstract_Subprogram (Eq);
+   end Has_Abstract_Equality;
+
    -------------------------------
    -- Has_Default_Optional_Part --
    -------------------------------
@@ -5033,7 +5353,7 @@ package body Optional_Objects is
       if No (T) then
          return False;
 
-      elsif Is_Optional_Wrapper (T) then
+      elsif Is_Optional_Type (T) then
          return True;
 
       elsif not Is_Record_Type (T) and then not Is_Array_Type (T) then
@@ -5124,6 +5444,31 @@ package body Optional_Objects is
 
       return False;
    end Has_Dependent_Optional_Dereference;
+
+   -----------------------
+   -- Has_Inline_Interp --
+   -----------------------
+
+   function Has_Inline_Interp (Op : Node_Id) return Boolean is
+      I  : Interp_Index;
+      It : Interp;
+
+   begin
+      if not Is_Overloaded (Op) then
+         return Present (Etype (Op)) and then Is_Inline_Optional (Etype (Op));
+      end if;
+
+      Get_First_Interp (Op, I, It);
+      while Present (It.Typ) loop
+         if Is_Inline_Optional (It.Typ) then
+            return True;
+         end if;
+
+         Get_Next_Interp (I, It);
+      end loop;
+
+      return False;
+   end Has_Inline_Interp;
 
    -------------------------
    -- Has_No_Side_Effects --
@@ -6399,6 +6744,31 @@ package body Optional_Objects is
       end loop;
    end Is_Fresh_Root;
 
+   -------------------------
+   -- Is_Inline_Candidate --
+   -------------------------
+
+   function Is_Inline_Candidate (Typ : Entity_Id) return Boolean is
+   begin
+      return Is_Scalar_Type (Typ)
+        and then not Is_Generic_Type (Typ)
+        and then not Has_Private_Declaration (Typ)
+        and then not Has_Private_Declaration (Root_Type (Typ))
+        and then not Is_Private_Type (Root_Type (Typ));
+   end Is_Inline_Candidate;
+
+   ---------------------
+   -- Is_Inline_Value --
+   ---------------------
+
+   function Is_Inline_Value (N : Node_Id) return Boolean is
+   begin
+      return Nkind (N) = N_Selected_Component
+        and then Chars (Selector_Name (N)) = Name_Find ("_v")
+        and then Present (Etype (Prefix (N)))
+        and then Is_Inline_Optional (Base_Type (Etype (Prefix (N))));
+   end Is_Inline_Value;
+
    ---------------------------
    -- Is_Optional_Aggregate --
    ---------------------------
@@ -6406,20 +6776,44 @@ package body Optional_Objects is
    function Is_Optional_Aggregate (N : Node_Id) return Boolean is
       Assoc : Node_Id;
 
+      function Is_Choice (A : Node_Id; Name : Name_Id) return Boolean;
+      --  True if association A has the single choice Name
+
+      ---------------
+      -- Is_Choice --
+      ---------------
+
+      function Is_Choice (A : Node_Id; Name : Name_Id) return Boolean is
+      begin
+         return Nkind (A) = N_Component_Association
+           and then List_Length (Choices (A)) = 1
+           and then Nkind (First (Choices (A))) = N_Identifier
+           and then Chars (First (Choices (A))) = Name;
+      end Is_Choice;
+
    begin
       if Nkind (N) /= N_Aggregate
         or else Present (Expressions (N))
-        or else List_Length (Component_Associations (N)) /= 1
+        or else No (Component_Associations (N))
       then
          return False;
       end if;
 
       Assoc := First (Component_Associations (N));
 
-      return Nkind (Assoc) = N_Component_Association
-        and then List_Length (Choices (Assoc)) = 1
-        and then Nkind (First (Choices (Assoc))) = N_Identifier
-        and then Chars (First (Choices (Assoc))) = Wrapper_Component_Name;
+      case List_Length (Component_Associations (N)) is
+         when 1 =>
+            return Is_Choice (Assoc, Wrapper_Component_Name);
+
+         --  (_h => ..., _v => ...), see Resolve_Optional_Conversion
+
+         when 2 =>
+            return Is_Choice (Assoc, Name_Find ("_h"))
+              and then Is_Choice (Next (Assoc), Name_Find ("_v"));
+
+         when others =>
+            return False;
+      end case;
    end Is_Optional_Aggregate;
 
    -----------------------------
@@ -6435,6 +6829,15 @@ package body Optional_Objects is
         and then Is_Optional_Wrapper (Etype (Prefix (Prefix (N))));
    end Is_Optional_Dereference;
 
+   ----------------------
+   -- Is_Optional_Type --
+   ----------------------
+
+   function Is_Optional_Type (T : Entity_Id) return Boolean is
+   begin
+      return Is_Optional_Wrapper (T) or else Is_Inline_Optional (T);
+   end Is_Optional_Type;
+
    -----------------------------------
    -- Is_Optional_Wrapper_Reference --
    -----------------------------------
@@ -6445,7 +6848,7 @@ package body Optional_Objects is
         and then not Comes_From_Source (N)
         and then Present (Entity (N))
         and then Is_Type (Entity (N))
-        and then Is_Optional_Wrapper (Entity (N));
+        and then Is_Optional_Type (Entity (N));
    end Is_Optional_Wrapper_Reference;
 
    ----------------------------------
@@ -7455,50 +7858,21 @@ package body Optional_Objects is
       Mark : Node_Id;
       Typ  : Entity_Id;
 
+      Inline_OK : Boolean := True;
+      --  False for a formal type: its optional is boxed in the template
+
    begin
       --  Errors are posted with Error_Msg rather than Error_Msg_N, so that
       --  no node gets Error_Posted set, which would change the analysis that
       --  follows (the declaration is then analyzed as if there were no null
       --  inclusion).
 
-      --  The wrapper is a controlled type, which allocates its value with
-      --  the standard storage pool (see Freeze.Freeze_Entity).
-
-      if Restriction_Active (No_Finalization) then
-         Error_Msg
-           ("null inclusion not allowed with restriction No_Finalization",
-            Loc);
-         return False;
-
-      elsif Restriction_Active (No_Allocators) then
-         Error_Msg
-           ("null inclusion not allowed with restriction No_Allocators", Loc);
-         return False;
-
-      elsif Restriction_Active (No_Implicit_Heap_Allocations) then
-         Error_Msg
-           ("null inclusion not allowed with restriction "
-            & "No_Implicit_Heap_Allocations", Loc);
-         return False;
-
-      elsif Restriction_Active (No_Standard_Storage_Pools) then
-         Error_Msg
-           ("null inclusion not allowed with restriction "
-            & "No_Standard_Storage_Pools", Loc);
-         return False;
-
-      elsif Present (Default_Pool) and then Nkind (Default_Pool) = N_Null then
-         Error_Msg
-           ("null inclusion needs heap storage, not allowed with pragma "
-            & "Default_Storage_Pool (null)", Loc);
-         return False;
-
       --  The profile of a generic subprogram, whose wrappers would have to
       --  be declared in its generic formal part (in an instance, they are
       --  declared in the package that wraps the subprogram)
 
-      elsif Nkind (Context) in N_Function_Specification
-                             | N_Parameter_Specification
+      if Nkind (Context) in N_Function_Specification
+                          | N_Parameter_Specification
         and then Is_Generic_Subprogram (Current_Scope)
         and then Nkind (Parent ((if Nkind (Context) = N_Parameter_Specification
                                  then Parent (Context)
@@ -7562,15 +7936,55 @@ package body Optional_Objects is
          --  actual, which is checked as such (an error is then reported as
          --  an instantiation error).
 
+         Inline_OK :=
+           Wrapped_Type (Typ) = Typ and then not Is_Generic_Actual_Type (Typ);
          Typ := Wrapped_Type (Typ);
       end if;
 
-      if not Check_Wrapped_Type (Typ, Loc) then
+      if not Check_Wrapped_Type (Typ, Loc, Inline_OK) then
          return False;
+      end if;
+
+      --  A boxed wrapper is a controlled type, which allocates its value
+      --  with the standard storage pool (see Freeze.Freeze_Entity). An
+      --  inline wrapper needs neither.
+
+      if Inline_OK and then Is_Inline_Candidate (Typ) then
+         null;
+
+      elsif Restriction_Active (No_Finalization) then
+         Error_Msg
+           ("null inclusion not allowed with restriction No_Finalization",
+            Loc);
+         return False;
+
+      elsif Restriction_Active (No_Allocators) then
+         Error_Msg
+           ("null inclusion not allowed with restriction No_Allocators", Loc);
+         return False;
+
+      elsif Restriction_Active (No_Implicit_Heap_Allocations) then
+         Error_Msg
+           ("null inclusion not allowed with restriction "
+            & "No_Implicit_Heap_Allocations", Loc);
+         return False;
+
+      elsif Restriction_Active (No_Standard_Storage_Pools) then
+         Error_Msg
+           ("null inclusion not allowed with restriction "
+            & "No_Standard_Storage_Pools", Loc);
+         return False;
+
+      elsif Present (Default_Pool) and then Nkind (Default_Pool) = N_Null then
+         Error_Msg
+           ("null inclusion needs heap storage, not allowed with pragma "
+            & "Default_Storage_Pool (null)", Loc);
+         return False;
+      end if;
 
       --  Constraints (null or Rec (5), null or String (1 .. 3))
 
-      elsif Nkind (Ind) = N_Subtype_Indication then
+      if Nkind (Ind) = N_Subtype_Indication then
          Error_Msg
            ("null inclusion of a constrained subtype is not yet supported",
             Loc);
@@ -7611,8 +8025,13 @@ package body Optional_Objects is
       --  The string types of Standard are first subtypes, but their base
       --  type is anonymous (see Cstand).
 
+      --  Likewise for the predefined scalar types which are base types
+
       elsif not Is_Incomplete_Type (Typ)
         and then not Is_First_Subtype (Typ)
+        and then not (Scope (Typ) = Standard_Standard
+                       and then Is_Scalar_Type (Typ)
+                       and then Typ = Base_Type (Typ))
         and then not (Scope (Typ) = Standard_Standard
                        and then Is_Array_Type (Typ)
                        and then not Is_Constrained (Typ)
@@ -7893,6 +8312,73 @@ package body Optional_Objects is
       return Result;
    end Make_Group_Pins;
 
+   --------------------------
+   -- Make_Inline_Equality --
+   --------------------------
+
+   function Make_Inline_Equality
+     (Lhs, Rhs  : Node_Id;
+      Primitive : Boolean := False) return Node_Id
+   is
+      Loc : constant Source_Ptr := Sloc (Lhs);
+
+   begin
+      return
+        Make_And_Then (Loc,
+          Left_Opnd  =>
+            Make_Op_Eq (Loc,
+              Left_Opnd  => Make_Inline_Has (New_Copy_Tree (Lhs)),
+              Right_Opnd => Make_Inline_Has (New_Copy_Tree (Rhs))),
+          Right_Opnd =>
+            Make_Or_Else (Loc,
+              Left_Opnd  =>
+                Make_Op_Not (Loc,
+                  Right_Opnd => Make_Inline_Has (New_Copy_Tree (Lhs))),
+              Right_Opnd =>
+                Make_Value_Equality
+                  (Typ       => Optional_Value_Type (Etype (Lhs)),
+                   Lhs       =>
+                     Make_Inline_Value
+                       (New_Copy_Tree (Lhs), Checked => False),
+                   Rhs       =>
+                     Make_Inline_Value
+                       (New_Copy_Tree (Rhs), Checked => False),
+                   Primitive => Primitive)));
+   end Make_Inline_Equality;
+
+   ---------------------
+   -- Make_Inline_Has --
+   ---------------------
+
+   function Make_Inline_Has (Pref : Node_Id) return Node_Id is
+   begin
+      return
+        Make_Selected_Component (Sloc (Pref),
+          Prefix        => Pref,
+          Selector_Name => Make_Identifier (Sloc (Pref), Name_Find ("_h")));
+   end Make_Inline_Has;
+
+   -----------------------
+   -- Make_Inline_Value --
+   -----------------------
+
+   function Make_Inline_Value
+     (Pref    : Node_Id;
+      Checked : Boolean := True) return Node_Id
+   is
+      N : constant Node_Id :=
+        Make_Selected_Component (Sloc (Pref),
+          Prefix        => Pref,
+          Selector_Name => Make_Identifier (Sloc (Pref), Name_Find ("_v")));
+
+   begin
+      if Checked then
+         Set_Do_Optional_Value_Check (N);
+      end if;
+
+      return N;
+   end Make_Inline_Value;
+
    -------------------------
    -- Make_Mixed_Equality --
    -------------------------
@@ -7907,13 +8393,42 @@ package body Optional_Objects is
 
    begin
       Mixed_Operands (N, Opt, Val);
+
+      --  A scalar optional: Opt._h and then Opt._v = Val
+
+      if Is_Inline_Optional (Base_Type (Etype (Opt))) then
+         Value_Eq :=
+           Make_And_Then (Loc,
+             Left_Opnd  => Make_Inline_Has (New_Copy_Tree (Opt)),
+             Right_Opnd =>
+               Make_Value_Equality
+                 (Typ       => Optional_Value_Type (Etype (Opt)),
+                  Lhs       =>
+                    Make_Inline_Value
+                      (New_Copy_Tree (Opt), Checked => False),
+                  Rhs       => New_Copy_Tree (Val),
+                  Primitive => True));
+
+         if Nkind (N) = N_Op_Ne then
+            Value_Eq := Make_Op_Not (Loc, Right_Opnd => Value_Eq);
+         end if;
+
+         return Value_Eq;
+      end if;
+
       Typ := Optional_Designated_Type (Etype (Opt));
 
-      Value_Eq :=
-        Build_Eq_Call
-          (Typ, Loc,
-           Make_Designated_Ref (New_Copy_Tree (Opt)),
-           New_Copy_Tree (Val));
+      Value_Eq := Empty;
+
+      --  As in Expand_Optional_Equality
+
+      if not (Is_Array_Type (Typ) and then Has_Abstract_Equality (Typ)) then
+         Value_Eq :=
+           Build_Eq_Call
+             (Typ, Loc,
+              Make_Designated_Ref (New_Copy_Tree (Opt)),
+              New_Copy_Tree (Val));
+      end if;
 
       if No (Value_Eq) then
          Value_Eq :=
@@ -8001,7 +8516,7 @@ package body Optional_Objects is
                Elmt : Elmt_Id := First_Elmt (Template_Wrappers);
             begin
                while Present (Elmt) loop
-                  if Optional_Designated_Type (Node (Elmt)) = Typ
+                  if Optional_Value_Type (Node (Elmt)) = Typ
                     and then In_Open_Scopes (Scope (Node (Elmt)))
                   then
                      W := Node (Elmt);
@@ -8146,7 +8661,10 @@ package body Optional_Objects is
          --  wrapper that is not shared, which is never frozen in code that
          --  is kept).
 
-         if Expander_Active and then Is_Fully_Frozen (Typ) then
+         if Expander_Active
+           and then not Is_Inline_Optional (W)
+           and then Is_Fully_Frozen (Typ)
+         then
             declare
                Saved_Ghost_Config : constant Ghost_Config_Type :=
                  Ghost_Config;
@@ -8316,6 +8834,29 @@ package body Optional_Objects is
               Name       => New_Occurrence_Of (Slot, Loc),
               Expression => Make_Null (Loc)))));
    end Make_Unpin_Statements;
+
+   -------------------------
+   -- Make_Value_Equality --
+   -------------------------
+
+   function Make_Value_Equality
+     (Typ       : Entity_Id;
+      Lhs, Rhs  : Node_Id;
+      Primitive : Boolean) return Node_Id
+   is
+      Result : Node_Id := Empty;
+
+   begin
+      if Primitive then
+         Result := Build_Eq_Call (Typ, Sloc (Lhs), Lhs, Rhs);
+      end if;
+
+      if No (Result) then
+         Result := Make_Op_Eq (Sloc (Lhs), Lhs, Rhs);
+      end if;
+
+      return Result;
+   end Make_Value_Equality;
 
    ------------------------
    -- Make_Variant_Check --
@@ -9443,7 +9984,7 @@ package body Optional_Objects is
 
    procedure Mixed_Operands (N : Node_Id; Opt, Val : out Node_Id) is
    begin
-      if Is_Optional_Wrapper (Etype (Left_Opnd (N))) then
+      if Is_Optional_Type (Etype (Left_Opnd (N))) then
          Opt := Left_Opnd (N);
          Val := Right_Opnd (N);
       else
@@ -9558,9 +10099,13 @@ package body Optional_Objects is
 
    function Optional_Conditional_Type (T1, T2 : Entity_Id) return Entity_Id
    is
+      function With_Null (T : Entity_Id) return Entity_Id;
+      --  The type of a conditional expression with a dependent expression of
+      --  type T and another one that is null, or Empty
+
       function Wrapper_Of (T : Entity_Id) return Entity_Id;
-      --  The optional wrapper of record or array type T, if there is one
-      --  that can be used here, otherwise Empty
+      --  The optional wrapper of record, array or scalar type T, if there is
+      --  one that can be used here, otherwise Empty
 
       ----------------
       -- Wrapper_Of --
@@ -9574,10 +10119,31 @@ package body Optional_Objects is
            and then not Is_Optional_Wrapper (T)
          then
             return Existing_Wrapper (First_Subtype (T));
+
+         elsif Is_Scalar_Type (T) then
+            return Existing_Wrapper (First_Subtype (T));
          end if;
 
          return Empty;
       end Wrapper_Of;
+
+      ---------------
+      -- With_Null --
+      ---------------
+
+      function With_Null (T : Entity_Id) return Entity_Id is
+      begin
+         --  The type of a literal is known only from the context, which the
+         --  dependent expressions are then resolved with (as for aggregates)
+
+         if T = Any_Composite
+           or else T in Universal_Integer | Universal_Real | Any_Character
+         then
+            return Any_Composite;
+         else
+            return Wrapper_Of (T);
+         end if;
+      end With_Null;
 
    --  Start of processing for Optional_Conditional_Type
 
@@ -9594,18 +10160,10 @@ package body Optional_Objects is
          return T1;
 
       elsif T1 = Universal_Access then
-         if T2 = Any_Composite then
-            return T2;
-         else
-            return Wrapper_Of (T2);
-         end if;
+         return With_Null (T2);
 
       elsif T2 = Universal_Access then
-         if T1 = Any_Composite then
-            return T1;
-         else
-            return Wrapper_Of (T1);
-         end if;
+         return With_Null (T1);
       end if;
 
       return Empty;
@@ -9626,7 +10184,7 @@ package body Optional_Objects is
       --  the actual of an out or in out parameter.
 
       if Present (Typ)
-        and then Is_Optional_Wrapper (Typ)
+        and then Is_Optional_Type (Typ)
         and then Is_Actual_Out_Or_In_Out_Parameter (N)
       then
          return False;
@@ -9638,7 +10196,7 @@ package body Optional_Objects is
       elsif Nkind (N) in N_Aggregate
                        | N_Delta_Aggregate
                        | N_Extension_Aggregate
-        and then not Is_Optional_Wrapper (Typ)
+        and then not Is_Optional_Type (Typ)
       then
          return False;
 
@@ -9649,7 +10207,7 @@ package body Optional_Objects is
       --  is chosen when the qualified expression T'(N) is resolved (see
       --  Resolve_Optional_Conversion).
 
-      elsif Present (Typ) and then Is_Optional_Wrapper (Typ) then
+      elsif Present (Typ) and then Is_Optional_Type (Typ) then
          Get_First_Interp (N, I, It);
          while Present (It.Typ) loop
             if Optional_Types_Compatible (Typ, It.Typ) then
@@ -9746,6 +10304,23 @@ package body Optional_Objects is
 
       --  (_p => new T'(E))
 
+      --  E._v
+
+      elsif Is_Inline_Value (N) then
+         return Prefix (N);
+
+      --  (_h => True, _v => T'(E))
+
+      elsif Is_Optional_Aggregate (N)
+        and then List_Length (Component_Associations (N)) = 2
+      then
+         Alloc := Expression (Next (First (Component_Associations (N))));
+
+         if Present (Alloc) and then Nkind (Alloc) = N_Qualified_Expression
+         then
+            return Expression (Alloc);
+         end if;
+
       elsif Is_Optional_Aggregate (N) then
          Alloc := Expression (First (Component_Associations (N)));
 
@@ -9775,17 +10350,30 @@ package body Optional_Objects is
       then
          return False;
 
-      elsif Is_Optional_Wrapper (Typ) then
-         return not Is_Optional_Wrapper (Actual)
-           and then Covers (Optional_Designated_Type (Typ), Actual);
+      elsif Is_Optional_Type (Typ) then
+         return not Is_Optional_Type (Actual)
+           and then Covers (Optional_Value_Type (Typ), Actual);
 
-      elsif Is_Optional_Wrapper (Actual) then
-         return Covers (Typ, Optional_Designated_Type (Actual));
+      elsif Is_Optional_Type (Actual) then
+         return Covers (Typ, Optional_Value_Type (Actual));
 
       else
          return False;
       end if;
    end Optional_Types_Compatible;
+
+   -------------------------
+   -- Optional_Value_Type --
+   -------------------------
+
+   function Optional_Value_Type (W : Entity_Id) return Entity_Id is
+   begin
+      if Is_Inline_Optional (W) then
+         return Etype (Next_Component (First_Component (Base_Type (W))));
+      else
+         return Optional_Designated_Type (W);
+      end if;
+   end Optional_Value_Type;
 
    ---------------------------
    -- Order_Aggregate_Moves --
@@ -13601,6 +14189,38 @@ package body Optional_Objects is
       Loc  : constant Source_Ptr := Sloc (N);
       Expr : Node_Id;
 
+      function Is_Inline_Source return Boolean;
+      --  True if N is converted from a scalar optional
+
+      ----------------------
+      -- Is_Inline_Source --
+      ----------------------
+
+      function Is_Inline_Source return Boolean is
+         I  : Interp_Index;
+         It : Interp;
+
+      begin
+         if not Is_Overloaded (N) then
+            return Is_Inline_Optional (Base_Type (Etype (N)));
+         end if;
+
+         Get_First_Interp (N, I, It);
+         while Present (It.Typ) loop
+            if Is_Inline_Optional (Base_Type (It.Typ))
+              and then Optional_Types_Compatible (Typ, It.Typ)
+            then
+               return True;
+            end if;
+
+            Get_Next_Interp (I, It);
+         end loop;
+
+         return False;
+      end Is_Inline_Source;
+
+      Inline_Source : Boolean;
+
    begin
       --  The dependent expressions of a conditional expression are converted
       --  individually (they may be null, values of the designated type and
@@ -13629,12 +14249,34 @@ package body Optional_Objects is
          Set_Etype (N, Etype (Expression (N)));
       end if;
 
+      Inline_Source :=
+        not Is_Optional_Type (Typ) and then Is_Inline_Source;
       Expr := Relocate_Node (N);
+
+      --  Generate:
+      --    (_h => True, _v => T'(N))
+
+      if Is_Inline_Optional (Typ) then
+         Rewrite (N,
+           Make_Aggregate (Loc,
+             Component_Associations => New_List (
+               Make_Component_Association (Loc,
+                 Choices    => New_List (
+                   Make_Identifier (Loc, Name_Find ("_h"))),
+                 Expression => New_Occurrence_Of (Standard_True, Loc)),
+               Make_Component_Association (Loc,
+                 Choices    => New_List (
+                   Make_Identifier (Loc, Name_Find ("_v"))),
+                 Expression =>
+                   Make_Qualified_Expression (Loc,
+                     Subtype_Mark =>
+                       New_Occurrence_Of (Optional_Value_Type (Typ), Loc),
+                     Expression   => Expr)))));
 
       --  Generate:
       --    (_p => new T'(N))
 
-      if Is_Optional_Wrapper (Typ) then
+      elsif Is_Optional_Wrapper (Typ) then
          Rewrite (N,
            Make_Aggregate (Loc,
              Component_Associations => New_List (
@@ -13649,6 +14291,12 @@ package body Optional_Objects is
                            New_Occurrence_Of
                              (Optional_Designated_Type (Typ), Loc),
                          Expression   => Expr))))));
+
+      --  Generate:
+      --    N._v
+
+      elsif Inline_Source then
+         Rewrite (N, Make_Inline_Value (Expr));
 
       --  Generate:
       --    N._p.all
@@ -13683,6 +14331,25 @@ package body Optional_Objects is
                   and then Expression (Par) = N)
       then
          Set_Etype (N, Typ);
+
+      --  Generate:
+      --    (_h => False, _v => <>)
+
+      elsif Is_Inline_Optional (Typ) then
+         Rewrite (N,
+           Make_Aggregate (Loc,
+             Component_Associations => New_List (
+               Make_Component_Association (Loc,
+                 Choices    => New_List (
+                   Make_Identifier (Loc, Name_Find ("_h"))),
+                 Expression => New_Occurrence_Of (Standard_False, Loc)),
+               Make_Component_Association (Loc,
+                 Choices     => New_List (
+                   Make_Identifier (Loc, Name_Find ("_v"))),
+                 Expression  => Empty,
+                 Box_Present => True))));
+
+         Analyze_And_Resolve (N, Typ);
 
       --  Generate:
       --    (_p => null)
@@ -13724,23 +14391,19 @@ package body Optional_Objects is
       Val : Node_Id;
 
    begin
-      if not Mixed_Equalities.Get (N) then
+      if not Is_Mixed_Optional_Equality (N) then
          return False;
       end if;
 
       Mixed_Operands (N, Opt, Val);
       Resolve (Opt, Etype (Opt));
-      Resolve (Val, Optional_Designated_Type (Etype (Opt)));
+      Resolve (Val, Optional_Value_Type (Etype (Opt)));
       Set_Etype (N, Base_Type (Typ));
 
-      --  Without expansion (preanalysis, semantic checks only), the
-      --  operator is replaced now; otherwise it is expanded, see Expand_
-      --  Mixed_Equality.
-
-      if not Expander_Active then
-         Rewrite (N, Make_Mixed_Equality (N));
-         Analyze_And_Resolve (N, Typ);
-      end if;
+      --  The operator is left in the tree and expanded later (see Expand_
+      --  Mixed_Equality), also after a preanalysis: replacing it without
+      --  the removal of the side effects of the operands, which needs the
+      --  expander, would evaluate them twice in the copies of the tree.
 
       return True;
    end Resolve_Mixed_Equality;
@@ -13755,6 +14418,11 @@ package body Optional_Objects is
       R : constant Node_Id :=
         (if Nkind (N) in N_Op then Right_Opnd (N) else Empty);
 
+      procedure Add_User_Operators;
+      --  Add to N the interpretations of the user-defined operators that
+      --  apply to the operands, one of which is a scalar optional, with the
+      --  implicit conversions of the actuals of a call
+
       function Has_Value_Of (Op : Node_Id; T : Entity_Id) return Boolean;
       --  True if Op is not the null literal and has an interpretation whose
       --  type is covered by T, and the predefined operators of T are visible
@@ -13767,6 +14435,46 @@ package body Optional_Objects is
       procedure Qualify_Operand (Op : Node_Id);
       --  Rewrite Op, an operand of an optional wrapper type, as T'(Op), T
       --  being the designated type, and analyze it
+
+      ------------------------
+      -- Add_User_Operators --
+      ------------------------
+
+      procedure Add_User_Operators is
+         function Matches (Op : Node_Id; F : Entity_Id) return Boolean is
+           (Has_Compatible_Type (Op, Etype (F))
+             or else Optional_Conversion_OK (Etype (F), Op));
+         --  True if Op may be the actual of formal F
+
+         E  : Entity_Id := Get_Name_Entity_Id (Chars (N));
+         F1 : Entity_Id;
+         F2 : Entity_Id;
+
+      begin
+         while Present (E) loop
+            if Ekind (E) = E_Function
+              and then not Is_Abstract_Subprogram (E)
+              and then (Is_Immediately_Visible (E)
+                         or else Is_Potentially_Use_Visible (E))
+            then
+               F1 := First_Formal (E);
+               F2 := (if Present (F1) then Next_Formal (F1) else Empty);
+
+               if Present (F1)
+                 and then
+                   (if No (L)
+                    then No (F2) and then Matches (R, F1)
+                    else Present (F2)
+                           and then Matches (L, F1)
+                           and then Matches (R, F2))
+               then
+                  Add_One_Interp (N, E, Base_Type (Etype (E)));
+               end if;
+            end if;
+
+            E := Homonym (E);
+         end loop;
+      end Add_User_Operators;
 
       ------------------
       -- Has_Value_Of --
@@ -13809,7 +14517,7 @@ package body Optional_Objects is
          return Present (Op)
            and then not Is_Overloaded (Op)
            and then Present (Etype (Op))
-           and then Is_Optional_Wrapper (Etype (Op));
+           and then Is_Optional_Type (Etype (Op));
       end Is_Optional_Operand;
 
       ---------------------
@@ -13834,8 +14542,31 @@ package body Optional_Objects is
         or else R = Error
         or else Etype (R) = Any_Type
         or else (Present (L) and then (L = Error or else Etype (L) = Any_Type))
-        or else not (Is_Optional_Operand (L) or else Is_Optional_Operand (R))
       then
+         return False;
+
+      --  No predefined operator other than "=" and "/=" is supported yet on
+      --  scalar optionals. The operator must be rejected here: Operator_Check
+      --  reports some of the other mismatches by resolving an operand with
+      --  the type of the other one, which succeeds for an optional (implicit
+      --  conversion) and would leave the operator without a type and without
+      --  an error.
+
+      elsif Nkind (N) not in N_Op_Eq | N_Op_Ne
+        and then ((Present (L) and then Has_Inline_Interp (L))
+                   or else Has_Inline_Interp (R))
+      then
+         Add_User_Operators;
+
+         if Etype (N) = Any_Type then
+            Error_Msg_N
+              ("operator& is not yet supported for optional scalar objects",
+               N);
+         end if;
+
+         return True;
+
+      elsif not (Is_Optional_Operand (L) or else Is_Optional_Operand (R)) then
          return False;
 
       --  An equality between an optional object and a value of its
@@ -13849,12 +14580,12 @@ package body Optional_Objects is
       elsif Nkind (N) in N_Op_Eq | N_Op_Ne then
          if (Is_Optional_Operand (L)
               and then not Is_Optional_Operand (R)
-              and then Has_Value_Of (R, Optional_Designated_Type (Etype (L))))
+              and then Has_Value_Of (R, Optional_Value_Type (Etype (L))))
            or else
              (Is_Optional_Operand (R)
                and then not Is_Optional_Operand (L)
                and then
-                 Has_Value_Of (L, Optional_Designated_Type (Etype (R))))
+                 Has_Value_Of (L, Optional_Value_Type (Etype (R))))
          then
             --  The predefined operator of Standard, so that the operator
             --  has an interpretation for its resolution
@@ -13874,7 +14605,7 @@ package body Optional_Objects is
             end;
 
             Set_Etype (N, Standard_Boolean);
-            Mixed_Equalities.Set (N, True);
+            Set_Is_Mixed_Optional_Equality (N);
             return True;
          end if;
 
@@ -14189,19 +14920,25 @@ package body Optional_Objects is
    begin
       if Is_Overloaded (L)
         or else No (Etype (L))
-        or else not Is_Optional_Wrapper (Base_Type (Etype (L)))
+        or else not Is_Optional_Type (Base_Type (Etype (L)))
       then
          return False;
       end if;
 
       W   := Base_Type (Etype (L));
-      Des := Optional_Designated_Type (W);
+      Des := Optional_Value_Type (W);
       Sub := Entity (R);
 
       if Base_Type (Sub) /= Base_Type (Des) then
          return False;
 
-      elsif Has_Predicates (Sub)
+      --  A scalar subtype may add a constraint without being marked as
+      --  constrained: only the type itself yet
+
+      elsif (Is_Inline_Optional (W)
+                  and then Sub /= Des
+                  and then Sub /= Base_Type (Des))
+        or else (not Is_Inline_Optional (W) and then Has_Predicates (Sub))
         or else (Sub /= Des
                   and then Sub /= Base_Type (Des)
                   and then Is_Constrained (Sub)
@@ -14255,13 +14992,13 @@ package body Optional_Objects is
       if No (Alternatives (N))
         or else Is_Overloaded (L)
         or else No (Etype (L))
-        or else not Is_Optional_Wrapper (Base_Type (Etype (L)))
+        or else not Is_Optional_Type (Base_Type (Etype (L)))
       then
          return False;
       end if;
 
       W   := Base_Type (Etype (L));
-      Des := Optional_Designated_Type (W);
+      Des := Optional_Value_Type (W);
 
       Alt := First (Alternatives (N));
       while Present (Alt) loop
@@ -14275,6 +15012,23 @@ package body Optional_Objects is
 
          Next (Alt);
       end loop;
+
+      --  Only the choices null and the subtype for scalar optionals yet
+
+      if Is_Inline_Optional (W) then
+         Alt := First (Alternatives (N));
+         while Present (Alt) loop
+            if Nkind (Alt) /= N_Null and then not Is_Designated_Mark (Alt) then
+               Error_Msg_N
+                 ("membership test of an optional scalar object in values is "
+                  & "not yet supported", Alt);
+               Set_Etype (N, Standard_Boolean);
+               return True;
+            end if;
+
+            Next (Alt);
+         end loop;
+      end if;
 
       if not Has then
          return False;
@@ -14294,7 +15048,11 @@ package body Optional_Objects is
       Alt := First (Alternatives (N));
       while Present (Alt) loop
          if Is_Designated_Mark (Alt) then
-            if Has_Predicates (Entity (Alt))
+            if (not Is_Inline_Optional (W)
+                 and then Has_Predicates (Entity (Alt)))
+              or else (Is_Inline_Optional (W)
+                        and then Entity (Alt) /= Des
+                        and then Entity (Alt) /= Base_Type (Des))
               or else (Entity (Alt) /= Des
                         and then Entity (Alt) /= Base_Type (Des)
                         and then Is_Constrained (Entity (Alt))

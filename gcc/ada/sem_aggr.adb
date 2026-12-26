@@ -5861,6 +5861,11 @@ package body Sem_Aggr is
                           and then not Is_Concurrent_Type (Typ)
                           and then Nkind (Parent (N)) = N_Object_Declaration
                           and then Constant_Present (Parent (N))
+
+                          --  The value of a null scalar optional
+
+                          and then
+                            not Is_Inline_Optional (Base_Type (Etype (N)))
                         then
                            Error_Msg_Node_2 := Typ;
                            Error_Msg_NE

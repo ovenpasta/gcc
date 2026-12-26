@@ -18304,6 +18304,13 @@ package body Sem_Util is
 
    function Is_Fully_Initialized_Type (Typ : Entity_Id) return Boolean is
    begin
+      --  GNAT extension (AI22-0152-1): a scalar optional is null by default,
+      --  its value component is then not read
+
+      if Is_Inline_Optional (Base_Type (Typ)) then
+         return True;
+      end if;
+
       --  Scalar types
 
       if Is_Scalar_Type (Typ) then

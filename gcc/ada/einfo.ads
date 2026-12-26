@@ -3146,6 +3146,14 @@ package Einfo is
 --       out parameter, or if there is some other IN OUT parameter then this
 --       flag is not set in any of them. Used in generation of warnings.
 
+--    Is_Inline_Optional [base type only]
+--       Defined in all type entities. GNAT extension (AI22-0152-1). Set for
+--       the internal record type generated to represent "null or T" where T
+--       is a scalar type (see package Optional_Objects). It has a component
+--       _h of type Boolean (has a value) and a component _v of type T, which
+--       is meaningful only if _h is True. Unlike the types flagged Is_
+--       Optional_Wrapper, it is not controlled and owns no storage.
+
 --    Is_Optional_Wrapper [base type only]
 --       Defined in all type entities. GNAT extension (AI22-0152-1, optional
 --       objects). Set for the internal record type generated to represent
@@ -5237,6 +5245,7 @@ package Einfo is
    --    Is_Frozen
    --    Is_Generic_Actual_Type
    --    Is_Independent
+   --    Is_Inline_Optional                   (base type only)
    --    Is_Non_Static_Subtype
    --    Is_Optional_Wrapper                  (base type only)
    --    Is_Optional_Wrapper_Access

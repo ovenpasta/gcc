@@ -1090,6 +1090,14 @@ package Sinfo is
    --    N_Op_Xor, or N_Type_Conversion node to indicate that a length check
    --    is required. It is not determined who deals with this flag (???).
 
+   --  Do_Optional_Value_Check
+   --    GNAT extension (AI22-0152-1). Set on an N_Selected_Component node
+   --    X._v that stands for the use of a scalar optional X by the program
+   --    where its value is expected (see Optional_Objects.Resolve_Optional_
+   --    Conversion): it needs a check that X has a value. The selections
+   --    built otherwise by the compiler (default initialization, expansion
+   --    of aggregates and equality) may write or read X._v of a null X.
+
    --  Do_Overflow_Check
    --    This flag is set on an operator where an overflow check is required on
    --    the operation. The actual check is either dealt with by the back end
@@ -1770,6 +1778,13 @@ package Sinfo is
    --    This flag is set in an N_Real_Literal node to indicate that the value
    --    is a machine number. This avoids some unnecessary cases of converting
    --    real literals to machine numbers.
+
+   --  Is_Mixed_Optional_Equality
+   --    GNAT extension (AI22-0152-1). Set on an N_Op_Eq or N_Op_Ne node
+   --    whose operands are an optional object and a value of its type (see
+   --    Optional_Objects.Retry_Optional_Operator). It is a field of the node
+   --    so that the copies of the node (Relocate_Node, New_Copy_Tree) keep
+   --    it.
 
    --  Is_Null_Loop
    --    This flag is set in an N_Loop_Statement node if the corresponding loop
@@ -3927,6 +3942,7 @@ package Sinfo is
       --  Selector_Name
       --  Associated_Node
       --  Do_Discriminant_Check
+      --  Do_Optional_Value_Check
       --  Is_In_Discriminant_Check
       --  Atomic_Sync_Required
       --  Is_Prefixed_Call
@@ -4522,12 +4538,14 @@ package Sinfo is
       --  N_Op_Eq
       --  Sloc points to =
       --  Compare_Type
+      --  Is_Mixed_Optional_Equality
       --  plus fields for binary operator
       --  plus fields for expression
 
       --  N_Op_Ne
       --  Sloc points to /=
       --  Compare_Type
+      --  Is_Mixed_Optional_Equality
       --  plus fields for binary operator
       --  plus fields for expression
 
