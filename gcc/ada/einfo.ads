@@ -4023,6 +4023,14 @@ package Einfo is
 --       Optimize_Alignment (Off) mode applies to the type/object, then neither
 --       of the flags Optimize_Alignment_Space/Optimize_Alignment_Time is set.
 
+--    Optional_Scalar_Subtype
+--       Defined in all type entities. GNAT extension (AI22-0152-1). Set for
+--       the subtype of an optional wrapper flagged Is_Inline_Optional that
+--       represents "null or S", where S is a scalar subtype other than the
+--       first subtype of its type: denotes S (see package Optional_Objects).
+--       Also set for the subtypes declared as that subtype. Empty for the
+--       wrapper itself, whose values are not restricted further.
+
 --    Optional_Wrapper
 --       Defined in all type entities. GNAT extension (AI22-0152-1). Set for a
 --       record or array type T (its first subtype), or for the incomplete view
@@ -4030,7 +4038,9 @@ package Einfo is
 --       denotes the optional wrapper type generated for T (see flag
 --       Is_Optional_Wrapper), which is reused by the null inclusions that
 --       follow when its scope is still active. When an incomplete view is
---       completed, the field is copied to the full view.
+--       completed, the field is copied to the full view. For a scalar subtype
+--       S other than a first subtype, denotes the subtype of the wrapper of
+--       the first subtype that represents "null or S".
 
 --    Optional_Wrapper_Adjust [base type only]
 --       Defined in all type entities. Set for an optional wrapper type (see
@@ -5263,6 +5273,7 @@ package Einfo is
    --    Needs_Construction
    --    Optimize_Alignment_Space
    --    Optimize_Alignment_Time
+   --    Optional_Scalar_Subtype
    --    Optional_Wrapper
    --    Optional_Wrapper_Adjust              (base type only)
    --    Optional_Wrapper_Equality            (base type only)

@@ -114,8 +114,60 @@ package body Optional_Objects is
    --  view is scalar is not, since its clients see only the partial view and
    --  all units must agree on the representation.
 
+   function Declare_Constrained_Subtype
+     (Ind     : Node_Id;
+      Context : Node_Id) return Entity_Id;
+   --  Ind is a scalar subtype indication with a constraint, of a null
+   --  inclusion in Context. Declare a subtype with it before the declaration
+   --  that contains Context, and return it, or Empty after an error.
+
+   function Is_Converted_From_Subtype
+     (N   : Node_Id;
+      Typ : Entity_Id) return Boolean;
+   --  True if N is the aggregate (_h => True, _v => S'(V)) made for the
+   --  conversion of a scalar value (see Resolve_Optional_Conversion), or its
+   --  capture by Remove_Side_Effects, S being compatible with the scalar
+   --  subtype of Typ: S'(V) has already checked the predicate.
+
+   function Known_In_Optional_Subtype
+     (N   : Node_Id;
+      Typ : Entity_Id) return Boolean;
+   --  Typ is a subtype of an inline wrapper, and N an expression of the type
+   --  of the wrapper. True if the value of N is known to be null or to belong
+   --  to the subtype S of Typ, null or S. The type of N is only relied upon
+   --  for the names, calls and conversions: the context gives its subtype to
+   --  the other expressions (conditional expressions, for example).
+
+   function Make_Optional_Subtype (S, W : Entity_Id) return Entity_Id;
+   --  Return the subtype null or S of inline wrapper W, where S is a scalar
+   --  subtype other than the first subtype of its type. This is an itype,
+   --  cached in Optional_Wrapper (S): it has no declaration that would have
+   --  to come before its uses, and is a clone of W for the back end.
+
+   function Optional_Subtype_Within (Sub1, Sub2 : Entity_Id) return Boolean;
+   --  True if the values of Sub1 are known to belong to Sub2, two subtypes of
+   --  the same inline wrapper
+
+   function Range_Check_Needed (Typ : Entity_Id) return Boolean;
+   --  Typ is null or S. True if a value of the type of S may be out of the
+   --  range of S, and the check is not suppressed.
+
+   function Within_First_Subtype (S : Entity_Id) return Boolean;
+   --  S is a scalar subtype. True if its values are known to belong to the
+   --  first subtype T of its type: not for T'Base range A .. B in general.
+
    function Make_Inline_Has (Pref : Node_Id) return Node_Id;
    --  Build Pref._h
+
+   function Make_Inline_Subtype_Test
+     (Pref    : Node_Id;
+      S       : Entity_Id;
+      Null_In : Boolean) return Node_Id;
+   --  Build the test that the value of the scalar optional Pref belongs to
+   --  the scalar subtype S (its range and its predicate): Pref._h and then
+   --  Pref._v in S. The subtype of Pref is not relied upon, because its checks
+   --  may have been suppressed or its predicate ignored. If Null_In, build
+   --  not Pref._h or else Pref._v in S.
 
    function Make_Inline_Value
      (Pref    : Node_Id;
@@ -900,6 +952,69 @@ package body Optional_Objects is
       Set_Etype (N, Typ);
       return True;
    end Analyze_Move_Attribute;
+
+   ----------------------------------
+   -- Apply_Optional_Subtype_Check --
+   ----------------------------------
+
+   procedure Apply_Optional_Subtype_Check (N : Node_Id; Typ : Entity_Id) is
+      Pred : Boolean;
+      Ref  : Node_Id;
+
+   begin
+      if No (Optional_Scalar_Subtype (Typ))
+        or else not Expander_Active
+        or else Inside_A_Generic
+        or else No (Etype (N))
+        or else not Is_Inline_Optional (Etype (N))
+        or else Known_In_Optional_Subtype (N, Typ)
+
+        --  The dependent expressions of N will be checked one by one, when
+        --  its expansion is resumed
+
+        or else Is_Delayed_Conditional_Expression (N)
+      then
+         return;
+      end if;
+
+      --  The predicate function of S is built when S is frozen
+
+      Freeze_Before (N, Optional_Scalar_Subtype (Typ));
+
+      --  The predicate is evaluated once. The range is checked again even if
+      --  N converts a value of S: the back end removes a useless check, and
+      --  the value may be out of range if checks were suppressed.
+
+      Pred := Predicate_Enabled (Optional_Scalar_Subtype (Typ))
+        and then not Is_Converted_From_Subtype (N, Typ);
+
+      if not Range_Check_Needed (Typ) and then not Pred then
+         return;
+      end if;
+
+      --  N is evaluated once, for the checks and as the value. The subtype
+      --  that N got from its context is not known to hold yet: a copy must
+      --  not be declared with it, as it would then be checked itself.
+
+      if not Known_In_Optional_Subtype (N, Etype (N)) then
+         Set_Etype (N, Base_Type (Typ));
+      end if;
+
+      if Is_Volatile_Optional (N) then
+         Capture_Optional_Operand (N);
+         Ref := New_Copy_Tree (N);
+      else
+         Ref := Duplicate_Subexpr (N);
+      end if;
+
+      --  Predicate_Check_In_Scope wants an expression from source in an
+      --  initialization procedure. An optional object is only assigned there
+      --  the default expression of a component, possibly rewritten.
+
+      Set_Comes_From_Source (Ref, True);
+      Insert_Actions (N,
+        Make_Optional_Subtype_Checks (Ref, Typ, Predicate => Pred));
+   end Apply_Optional_Subtype_Check;
 
    ------------------
    -- Bodies_Built --
@@ -2535,6 +2650,9 @@ package body Optional_Objects is
       Tmp : Entity_Id;
 
    begin
+      --  (the copy is of the base type: a copy to be checked against its own
+      --  subtype would be checked, and copied, when it is declared)
+
       if not Is_Volatile_Optional (Opt) then
          Remove_Side_Effects (Opt);
 
@@ -2550,7 +2668,7 @@ package body Optional_Objects is
            Make_Object_Declaration (Loc,
              Defining_Identifier => Tmp,
              Constant_Present    => True,
-             Object_Definition   => New_Occurrence_Of (Typ, Loc),
+             Object_Definition   => New_Occurrence_Of (Base_Type (Typ), Loc),
              Expression          => Relocate_Node (Opt)));
          Rewrite (Opt, New_Occurrence_Of (Tmp, Loc));
          Analyze_And_Resolve (Opt, Typ);
@@ -3896,6 +4014,71 @@ package body Optional_Objects is
          Set_Declarations (Aux_Decls_Node (Body_Cunit), No_List);
       end if;
    end Detach_Instance_Declarations;
+
+   ---------------------------------
+   -- Declare_Constrained_Subtype --
+   ---------------------------------
+
+   function Declare_Constrained_Subtype
+     (Ind     : Node_Id;
+      Context : Node_Id) return Entity_Id
+   is
+      Loc    : constant Source_Ptr := Sloc (Ind);
+      Decl   : constant Node_Id    := Insertion_Point (Context);
+      Errors : constant Nat        := Serious_Errors_Detected;
+      Scop   : constant Entity_Id  := Wrapper_Scope (Decl);
+      Pushed : constant Boolean    := Scop /= Current_Scope;
+      Index  : Nat                 := 0;
+      Nam    : Name_Id;
+      S      : Entity_Id;
+      S_Decl : Node_Id;
+
+   begin
+      if Pushed then
+         Push_Scope (Scop);
+      end if;
+
+      --  The name depends only on the source, as the bounds of a subtype
+      --  declared in a package spec may be external symbols.
+
+      loop
+         Nam := New_External_Name
+                  (Chars (Defining_Entity (Decl)), "NIS", Index);
+         exit when No (Current_Entity_In_Scope (Nam));
+         Index := Index + 1;
+      end loop;
+
+      --  Generate:
+      --    subtype XNIS is <Ind>;
+
+      --  The names of the constraint are analyzed there, and not copied: in a
+      --  template, they are the ones whose entities are saved.
+
+      S := Make_Defining_Identifier (Loc, Nam);
+      S_Decl :=
+        Make_Subtype_Declaration (Loc,
+          Defining_Identifier => S,
+          Subtype_Indication  => Relocate_Node (Ind));
+      Insert_Before (Decl, S_Decl);
+      Analyze (S_Decl);
+      Set_Is_Internal (S);
+
+      if Pushed then
+         Pop_Scope;
+      end if;
+
+      if Serious_Errors_Detected > Errors then
+         return Empty;
+
+      elsif not Within_First_Subtype (S) then
+         Error_Msg
+           ("null inclusion is not supported for a subtype that may have "
+            & "values outside of its first subtype", Loc);
+         return Empty;
+      end if;
+
+      return S;
+   end Declare_Constrained_Subtype;
 
    ------------------------------
    -- Declaration_Pin_Cleanups --
@@ -6587,6 +6770,72 @@ package body Optional_Objects is
       return Found;
    end Is_Child_Of;
 
+   -------------------------------
+   -- Is_Converted_From_Subtype --
+   -------------------------------
+
+   function Is_Converted_From_Subtype
+     (N   : Node_Id;
+      Typ : Entity_Id) return Boolean
+   is
+      Agg : Node_Id := N;
+      Dcl : Node_Id;
+      Val : Node_Id;
+
+   begin
+      --  R : constant A := <aggregate>'reference;  ...  R.all
+
+      if Nkind (N) = N_Explicit_Dereference
+        and then Is_Entity_Name (Prefix (N))
+        and then Ekind (Entity (Prefix (N))) = E_Constant
+        and then Is_Internal_Name (Chars (Entity (Prefix (N))))
+      then
+         Dcl := Parent (Entity (Prefix (N)));
+
+         if Nkind (Dcl) = N_Object_Declaration
+           and then Present (Expression (Dcl))
+           and then Nkind (Expression (Dcl)) = N_Reference
+         then
+            Agg := Prefix (Expression (Dcl));
+         end if;
+      end if;
+
+      if not Is_Optional_Aggregate (Agg)
+        or else List_Length (Component_Associations (Agg)) /= 2
+      then
+         return False;
+      end if;
+
+      Val := Expression (Next (First (Component_Associations (Agg))));
+
+      --  S'(V) may have been converted to the type of _v
+
+      while Present (Val)
+        and then Nkind (Val) = N_Type_Conversion
+        and then Is_Scalar_Type (Etype (Val))
+        and then Base_Type (Etype (Expression (Val))) =
+                   Base_Type (Etype (Val))
+      loop
+         Val := Expression (Val);
+      end loop;
+
+      --  S'(V) does not always evaluate the predicate: not in other generated
+      --  subprograms, nor for a formal outside of the body (see
+      --  Apply_Predicate_Check), nor for some default expressions in an
+      --  initialization procedure, already analyzed without expansion. It
+      --  must then be checked by the caller.
+
+      return Present (Val)
+        and then Nkind (Val) = N_Qualified_Expression
+        and then not Inside_Init_Proc
+        and then Predicate_Check_In_Scope (Expression (Val))
+        and then not (Is_Entity_Name (Expression (Val))
+                       and then Ekind (Entity (Expression (Val))) =
+                                  E_In_Parameter)
+        and then Subtypes_Statically_Compatible
+                   (Etype (Val), Optional_Scalar_Subtype (Typ));
+   end Is_Converted_From_Subtype;
+
    ---------------------
    -- Is_Fully_Frozen --
    ---------------------
@@ -7150,12 +7399,18 @@ package body Optional_Objects is
    -------------------------
 
    function Is_Inline_Candidate (Typ : Entity_Id) return Boolean is
+      function OK (T : Entity_Id) return Boolean is
+        (Is_Scalar_Type (T)
+          and then not Is_Generic_Type (T)
+          and then not Has_Private_Declaration (T)
+          and then not Has_Private_Declaration (Root_Type (T))
+          and then not Is_Private_Type (Root_Type (T)));
+      --  True if T is a scalar type for every unit that can see it
+
    begin
-      return Is_Scalar_Type (Typ)
-        and then not Is_Generic_Type (Typ)
-        and then not Has_Private_Declaration (Typ)
-        and then not Has_Private_Declaration (Root_Type (Typ))
-        and then not Is_Private_Type (Root_Type (Typ));
+      --  A subtype has the form of the first subtype, whose wrapper it shares
+
+      return OK (Typ) and then OK (First_Subtype (Typ));
    end Is_Inline_Candidate;
 
    ---------------------
@@ -7251,6 +7506,31 @@ package body Optional_Objects is
         and then Is_Type (Entity (N))
         and then Is_Optional_Type (Entity (N));
    end Is_Optional_Wrapper_Reference;
+
+   ----------------------------------
+   -- Is_Static_Optional_Aggregate --
+   ----------------------------------
+
+   function Is_Static_Optional_Aggregate (N : Node_Id) return Boolean is
+      Assoc : Node_Id;
+      Val   : Node_Id;
+
+   begin
+      --  (_h => True, _v => S'(V)), see Resolve_Optional_Conversion, or
+      --  (_h => False, _v => <>), see Resolve_Optional_Null
+
+      if not Is_Optional_Aggregate (N)
+        or else List_Length (Component_Associations (N)) /= 2
+      then
+         return False;
+      end if;
+
+      Assoc := Next (First (Component_Associations (N)));
+      Val   := Expression (Assoc);
+
+      return Box_Present (Assoc)
+        or else (Present (Val) and then Is_OK_Static_Expression (Val));
+   end Is_Static_Optional_Aggregate;
 
    --------------------------
    -- Is_Volatile_Optional --
@@ -8263,6 +8543,100 @@ package body Optional_Objects is
       end case;
    end Is_User_Code_Node;
 
+   -------------------------------
+   -- Known_In_Optional_Subtype --
+   -------------------------------
+
+   function Known_In_Optional_Subtype
+     (N   : Node_Id;
+      Typ : Entity_Id) return Boolean
+   is
+      Alt : Node_Id;
+      Has : Node_Id;
+      Val : Node_Id;
+
+   begin
+      if No (Optional_Scalar_Subtype (Typ)) then
+         return True;
+
+      --  (_h => False, _v => <>) or (_h => True, _v => S'(V))
+
+      elsif Is_Optional_Aggregate (N) then
+         Has := Expression (First (Component_Associations (N)));
+         Val := Expression (Next (First (Component_Associations (N))));
+
+         return
+           (Is_Entity_Name (Has) and then Entity (Has) = Standard_False)
+             or else
+               (Present (Val)
+                 and then Present (Etype (Val))
+                 and then Is_Scalar_Type (Etype (Val))
+                 and then Subtypes_Statically_Compatible
+                            (Etype (Val), Optional_Scalar_Subtype (Typ)));
+      end if;
+
+      case Nkind (N) is
+         when N_Null
+            | N_Raise_Expression
+            | N_Raise_xxx_Error
+         =>
+            return True;
+
+         when N_Expanded_Name
+            | N_Identifier
+         =>
+            --  The subtype given in a renaming is not that of the object
+
+            if Present (Entity (N))
+              and then Is_Object (Entity (N))
+              and then Present (Renamed_Object (Entity (N)))
+            then
+               return
+                 Known_In_Optional_Subtype (Renamed_Object (Entity (N)), Typ);
+            else
+               return Optional_Subtype_Within (Etype (N), Typ);
+            end if;
+
+         --  Dereferences built by the compiler may designate the value of a
+         --  conditional expression
+
+         when N_Explicit_Dereference =>
+            return Comes_From_Source (N)
+              and then Optional_Subtype_Within (Etype (N), Typ);
+
+         when N_Function_Call
+            | N_Indexed_Component
+            | N_Qualified_Expression
+            | N_Selected_Component
+            | N_Type_Conversion
+         =>
+            return Optional_Subtype_Within (Etype (N), Typ);
+
+         when N_Expression_With_Actions =>
+            return Known_In_Optional_Subtype (Expression (N), Typ);
+
+         when N_If_Expression =>
+            Val := Next (First (Expressions (N)));
+            return Known_In_Optional_Subtype (Val, Typ)
+              and then Known_In_Optional_Subtype (Next (Val), Typ);
+
+         when N_Case_Expression =>
+            Alt := First (Alternatives (N));
+            while Present (Alt) loop
+               if not Known_In_Optional_Subtype (Expression (Alt), Typ) then
+                  return False;
+               end if;
+
+               Next (Alt);
+            end loop;
+
+            return True;
+
+         when others =>
+            return False;
+      end case;
+   end Known_In_Optional_Subtype;
+
    --------------------------
    -- Legal_Null_Inclusion --
    --------------------------
@@ -8278,6 +8652,51 @@ package body Optional_Objects is
 
       Inline_OK : Boolean := True;
       --  False for a formal type: its optional is boxed in the template
+
+      Scalar : Boolean := False;
+      --  True for a scalar subtype whose optional is held in line
+
+      function Names_Component (N : Node_Id) return Traverse_Result;
+      --  Context is a record type declaration. Abandon the traversal if N is
+      --  the name of a discriminant, or of a component declared before Ind.
+
+      ---------------------
+      -- Names_Component --
+      ---------------------
+
+      function Names_Component (N : Node_Id) return Traverse_Result is
+         Nam : Name_Id;
+
+         function Declares (D : Node_Id) return Traverse_Result is
+           (if Nkind (D) in N_Component_Declaration
+                          | N_Discriminant_Specification
+              and then Chars (Defining_Identifier (D)) = Nam
+              and then Sloc (D) < Loc
+            then Abandon
+            else OK);
+         --  Abandon the traversal at the declaration of a component Nam
+
+         function Find_Declaration is new Traverse_Func (Declares);
+
+      begin
+         if Nkind (N) = N_Identifier
+           and then not (Nkind (Parent (N)) in N_Selected_Component
+                                             | N_Expanded_Name
+                          and then Selector_Name (Parent (N)) = N)
+         then
+            Nam := Chars (N);
+
+            if Find_Declaration (Context) = Abandon then
+               return Abandon;
+            end if;
+         end if;
+
+         return OK;
+      end Names_Component;
+
+      function Has_Component_Name is new Traverse_Func (Names_Component);
+
+   --  Start of processing for Legal_Null_Inclusion
 
    begin
       --  Errors are posted with Error_Msg rather than Error_Msg_N, so that
@@ -8357,6 +8776,32 @@ package body Optional_Objects is
          Inline_OK :=
            Wrapped_Type (Typ) = Typ and then not Is_Generic_Actual_Type (Typ);
          Typ := Wrapped_Type (Typ);
+
+         --  null or S for a scalar subtype S is a subtype of the wrapper of
+         --  the first subtype, which is what is looked up below.
+
+         if Inline_OK and then Is_Inline_Candidate (Typ) then
+            Scalar := True;
+
+            if Nkind (Ind) /= N_Subtype_Indication
+              and then not Within_First_Subtype (Typ)
+            then
+               Error_Msg
+                 ("null inclusion is not supported for a subtype that may "
+                  & "have values outside of its first subtype", Loc);
+               return False;
+
+            elsif not In_Current_Unit (Typ, Ind)
+              and then Is_Ghost_Entity (Typ)
+            then
+               Error_Msg
+                 ("null inclusion is not yet supported for a Ghost type "
+                  & "declared in another unit", Loc);
+               return False;
+            end if;
+
+            Typ := First_Subtype (Typ);
+         end if;
       end if;
 
       if not Check_Wrapped_Type (Typ, Loc, Inline_OK) then
@@ -8400,9 +8845,29 @@ package body Optional_Objects is
          return False;
       end if;
 
+      --  A scalar subtype with a constraint is declared before the
+      --  declaration that contains the null inclusion (see Declare_
+      --  Constrained_Subtype), out of the scope of a record type.
+
+      if Scalar and then Nkind (Ind) = N_Subtype_Indication then
+         if No (Insertion_Point (Context)) then
+            Error_Msg ("null inclusion is not yet supported in this context",
+                       Loc);
+            return False;
+
+         elsif Nkind (Context) = N_Full_Type_Declaration
+           and then Has_Component_Name (Constraint (Ind)) = Abandon
+         then
+            Error_Msg
+              ("constraint of a scalar component cannot depend on a "
+               & "component or discriminant", Loc);
+            return False;
+         end if;
+      end if;
+
       --  Constraints (null or Rec (5), null or String (1 .. 3))
 
-      if Nkind (Ind) = N_Subtype_Indication then
+      if Nkind (Ind) = N_Subtype_Indication and then not Scalar then
          Error_Msg
            ("null inclusion of a constrained subtype is not yet supported",
             Loc);
@@ -8772,7 +9237,7 @@ package body Optional_Objects is
            Make_Object_Declaration (Loc,
              Defining_Identifier => Tmp,
              Constant_Present    => True,
-             Object_Definition   => New_Occurrence_Of (Typ, Loc),
+             Object_Definition   => New_Occurrence_Of (Base_Type (Typ), Loc),
              Expression          => New_Copy_Tree (Opnd)));
          return New_Occurrence_Of (Tmp, Loc);
       end Copy_Of;
@@ -8876,6 +9341,36 @@ package body Optional_Objects is
           Prefix        => Pref,
           Selector_Name => Make_Identifier (Sloc (Pref), Name_Find ("_h")));
    end Make_Inline_Has;
+
+   ------------------------------
+   -- Make_Inline_Subtype_Test --
+   ------------------------------
+
+   function Make_Inline_Subtype_Test
+     (Pref    : Node_Id;
+      S       : Entity_Id;
+      Null_In : Boolean) return Node_Id
+   is
+      Loc  : constant Source_Ptr := Sloc (Pref);
+      Has  : constant Node_Id    := Make_Inline_Has (New_Copy_Tree (Pref));
+      Test : constant Node_Id    :=
+        Make_In (Loc,
+          Left_Opnd  => Make_Inline_Value (Pref, Checked => False),
+          Right_Opnd => New_Occurrence_Of (S, Loc));
+
+   begin
+      if Null_In then
+         return
+           Make_Or_Else (Loc,
+             Left_Opnd  => Make_Op_Not (Loc, Right_Opnd => Has),
+             Right_Opnd => Test);
+      else
+         return
+           Make_And_Then (Loc,
+             Left_Opnd  => Has,
+             Right_Opnd => Test);
+      end if;
+   end Make_Inline_Subtype_Test;
 
    -----------------------
    -- Make_Inline_Value --
@@ -9002,6 +9497,7 @@ package body Optional_Objects is
       Decl   : Node_Id;
       Pushed : Boolean;
       Scop   : Entity_Id;
+      Sub    : Entity_Id := Empty;
       Typ    : Entity_Id;
       W      : Entity_Id;
 
@@ -9030,7 +9526,25 @@ package body Optional_Objects is
       if Present (Self_Typ) then
          Typ := Self_Typ;
       else
-         Typ := Wrapped_Type (Entity (Ind));
+         Typ :=
+           Wrapped_Type (Entity (if Nkind (Ind) = N_Subtype_Indication
+                                 then Subtype_Mark (Ind) else Ind));
+
+         --  For a scalar subtype, the wrapper is that of the first subtype
+
+         if Is_Scalar_Type (Typ) then
+            Sub := Typ;
+            Typ := First_Subtype (Typ);
+
+            if Nkind (Ind) = N_Subtype_Indication then
+               Sub := Declare_Constrained_Subtype (Ind, Context);
+
+               if No (Sub) then
+                  Rewrite (Ind, New_Occurrence_Of (Any_Type, Loc));
+                  return;
+               end if;
+            end if;
+         end if;
       end if;
 
       W := Existing_Wrapper (Typ);
@@ -9150,6 +9664,10 @@ package body Optional_Objects is
          end if;
       end if;
 
+      if Present (Sub) and then Sub /= Typ then
+         W := Make_Optional_Subtype (Sub, W);
+      end if;
+
       Rewrite (Ind, New_Occurrence_Of (W, Loc));
    end Make_Null_Inclusion;
 
@@ -9223,6 +9741,161 @@ package body Optional_Objects is
 
       return Checks;
    end Make_Optional_Null_Checks;
+
+   ---------------------------
+   -- Make_Optional_Subtype --
+   ---------------------------
+
+   function Make_Optional_Subtype (S, W : Entity_Id) return Entity_Id is
+      Sub : Entity_Id := Optional_Wrapper (S);
+
+   begin
+      --  The cached subtype is not used if W is not the same wrapper (see
+      --  Existing_Wrapper).
+
+      if Present (Sub)
+        and then Base_Type (Sub) = W
+        and then Optional_Scalar_Subtype (Sub) = S
+      then
+         return Sub;
+      end if;
+
+      Sub := Make_Temporary (Sloc (S), 'T');
+
+      --  As in Sem_Ch3.Analyze_Subtype_Declaration for "subtype Sub is W".
+      --  The scope is that of S: null or S is a type of a template if S is.
+
+      Mutate_Ekind (Sub, E_Record_Subtype);
+      Reinit_Size_Align              (Sub);
+      Set_Is_Internal                (Sub);
+      Set_Is_Itype                   (Sub);
+      Set_Associated_Node_For_Itype
+        (Sub, (if Is_Itype (S)
+               then Associated_Node_For_Itype (S)
+               else Parent (S)));
+      Set_Scope                      (Sub, Scope (S));
+      Set_Etype                      (Sub, W);
+      Set_Convention                 (Sub, Convention (W));
+      Set_Cloned_Subtype             (Sub, W);
+      Set_First_Entity               (Sub, First_Entity (W));
+      Set_Last_Entity                (Sub, Last_Entity (W));
+      Set_Is_Constrained             (Sub, Is_Constrained (W));
+      Set_Optional_Scalar_Subtype    (Sub, S);
+
+      --  No delayed freezing: for the back end, a use of Sub is a use of W,
+      --  and a freeze node of Sub could come after a use, Sub having been
+      --  made in another scope than that of S (in an instance, for example).
+
+      --  Its name is unique and denotes it (see Process_Null_Inclusion)
+
+      Set_Name_Entity_Id (Chars (Sub), Sub);
+
+      Set_Optional_Wrapper (S, Sub);
+      return Sub;
+   end Make_Optional_Subtype;
+
+   ----------------------------------
+   -- Make_Optional_Subtype_Checks --
+   ----------------------------------
+
+   function Make_Optional_Subtype_Checks
+     (Ref       : Node_Id;
+      Typ       : Entity_Id;
+      Predicate : Boolean := True) return List_Id
+   is
+      Checks : constant List_Id    := New_List;
+      Loc    : constant Source_Ptr := Sloc (Ref);
+      S      : constant Entity_Id  := Optional_Scalar_Subtype (Typ);
+
+      function Bound (Name : Name_Id) return Node_Id is
+        (Make_Attribute_Reference (Loc,
+           Prefix         => New_Occurrence_Of (S, Loc),
+           Attribute_Name => Name));
+      --  S'First or S'Last
+
+      Val : Node_Id;
+
+   begin
+      if No (S) then
+         return Checks;
+      end if;
+
+      --  Generate:
+      --    [constraint_error when Ref._h
+      --                       and then Ref._v not in S'First .. S'Last]
+
+      --  This is a membership test in a range and not in S, which would also
+      --  evaluate the predicate.
+
+      if Range_Check_Needed (Typ) then
+         Append_To (Checks,
+           Make_Raise_Constraint_Error (Loc,
+             Condition =>
+               Make_And_Then (Loc,
+                 Left_Opnd  => Make_Inline_Has (New_Copy_Tree (Ref)),
+                 Right_Opnd =>
+                   Make_Not_In (Loc,
+                     Left_Opnd  =>
+                       Make_Inline_Value
+                         (New_Copy_Tree (Ref), Checked => False),
+                     Right_Opnd =>
+                       Make_Range (Loc,
+                         Low_Bound  => Bound (Name_First),
+                         High_Bound => Bound (Name_Last)))),
+             Reason    => CE_Range_Check_Failed));
+      end if;
+
+      --  Generate:
+      --    if Ref._h then
+      --       pragma Check (Predicate, SPredicate (S (Ref._v)));
+      --    end if;
+
+      if Predicate and then Predicate_Enabled (S) then
+         Val := Make_Inline_Value (New_Copy_Tree (Ref), Checked => False);
+         Preserve_Comes_From_Source (Val, Ref);
+         Append_To (Checks,
+           Make_If_Statement (Loc,
+             Condition       => Make_Inline_Has (New_Copy_Tree (Ref)),
+             Then_Statements => New_List (Make_Predicate_Check (S, Val))));
+      end if;
+
+      return Checks;
+   end Make_Optional_Subtype_Checks;
+
+   ---------------------------------
+   -- Make_Optional_Subtype_Valid --
+   ---------------------------------
+
+   function Make_Optional_Subtype_Valid
+     (Pref : Node_Id;
+      Typ  : Entity_Id) return Node_Id
+   is
+      Loc : constant Source_Ptr := Sloc (Pref);
+
+   begin
+      Capture_Optional_Operand (Pref);
+
+      return
+        Make_Or_Else (Loc,
+          Left_Opnd  =>
+            Make_Op_Not (Loc,
+              Right_Opnd => Make_Inline_Has (New_Copy_Tree (Pref))),
+          Right_Opnd =>
+            Make_And_Then (Loc,
+              Left_Opnd  =>
+                Make_Attribute_Reference (Loc,
+                  Prefix         =>
+                    Make_Inline_Value
+                      (New_Copy_Tree (Pref), Checked => False),
+                  Attribute_Name => Name_Valid),
+              Right_Opnd =>
+                Make_In (Loc,
+                  Left_Opnd  =>
+                    Make_Inline_Value
+                      (New_Copy_Tree (Pref), Checked => False),
+                  Right_Opnd =>
+                    New_Occurrence_Of (Optional_Scalar_Subtype (Typ), Loc))));
+   end Make_Optional_Subtype_Valid;
 
    ------------------------
    -- Make_Release_Check --
@@ -10698,6 +11371,45 @@ package body Optional_Objects is
    end Optional_Conversion_OK;
 
    --------------------------
+   -- Optional_Copy_Needed --
+   --------------------------
+
+   function Optional_Copy_Needed
+     (Actual : Node_Id;
+      Formal : Entity_Id) return Boolean
+   is
+      A : Node_Id   := Actual;
+      T : Entity_Id := Etype (Formal);
+
+   begin
+      if not Is_Type (T) or else not Is_Inline_Optional (T) then
+         return False;
+
+      elsif Ekind (Formal) = E_In_Parameter then
+         return not Known_In_Optional_Subtype (A, T);
+      end if;
+
+      --  The actual is a name, possibly a view conversion, whose subtype is
+      --  then also taken by the value, in both directions for mode in out
+
+      loop
+         if (Ekind (Formal) = E_In_Out_Parameter
+              and then not Optional_Subtype_Within (Etype (A), T))
+           or else not Optional_Subtype_Within (T, Etype (A))
+         then
+            return True;
+         end if;
+
+         exit when Nkind (A) /= N_Type_Conversion;
+
+         T := Etype (A);
+         A := Expression (A);
+      end loop;
+
+      return False;
+   end Optional_Copy_Needed;
+
+   --------------------------
    -- Optional_Deref_Owner --
    --------------------------
 
@@ -10740,6 +11452,28 @@ package body Optional_Objects is
    begin
       return Designated_Type (Optional_Access_Type (W));
    end Optional_Designated_Type;
+
+   ----------------------------
+   -- Optional_Initial_Value --
+   ----------------------------
+
+   function Optional_Initial_Value
+     (Actual : Node_Id;
+      Formal : Entity_Id) return Node_Id
+   is
+      A : Node_Id := Actual;
+
+   begin
+      if Ekind (Formal) = E_Out_Parameter
+        and then Is_Inline_Optional (Etype (Formal))
+      then
+         while Nkind (A) = N_Type_Conversion loop
+            A := Expression (A);
+         end loop;
+      end if;
+
+      return A;
+   end Optional_Initial_Value;
 
    ---------------------------
    -- Optional_Objects_Used --
@@ -10856,6 +11590,18 @@ package body Optional_Objects is
       return Empty;
    end Optional_Rewritten_Operand;
 
+   -----------------------------
+   -- Optional_Subtype_Within --
+   -----------------------------
+
+   function Optional_Subtype_Within (Sub1, Sub2 : Entity_Id) return Boolean is
+   begin
+      return No (Optional_Scalar_Subtype (Sub2))
+        or else Optional_Scalar_Subtype (Sub1) = Optional_Scalar_Subtype (Sub2)
+        or else (Is_Inline_Optional (Sub1)
+                  and then Subtypes_Statically_Compatible (Sub1, Sub2));
+   end Optional_Subtype_Within;
+
    -------------------------------
    -- Optional_Types_Compatible --
    -------------------------------
@@ -10883,6 +11629,19 @@ package body Optional_Objects is
          return False;
       end if;
    end Optional_Types_Compatible;
+
+   ----------------------------
+   -- Optional_Value_Subtype --
+   ----------------------------
+
+   function Optional_Value_Subtype (W : Entity_Id) return Entity_Id is
+   begin
+      if Present (Optional_Scalar_Subtype (W)) then
+         return Optional_Scalar_Subtype (W);
+      else
+         return Optional_Value_Type (W);
+      end if;
+   end Optional_Value_Subtype;
 
    -------------------------
    -- Optional_Value_Type --
@@ -11537,7 +12296,21 @@ package body Optional_Objects is
         and then not Comes_From_Source (Ind)
         and then No (Entity (Ind))
       then
-         Find_Type (Ind);
+         --  The itype of null or S is not declared, but its name is unique
+
+         declare
+            E : constant Entity_Id := Get_Name_Entity_Id (Chars (Ind));
+         begin
+            if Present (E)
+              and then Is_Itype (E)
+              and then Present (Optional_Scalar_Subtype (E))
+            then
+               Set_Entity (Ind, E);
+               Set_Etype (Ind, E);
+            else
+               Find_Type (Ind);
+            end if;
+         end;
 
       --  In an instance, the copy of a reference of the template to the
       --  wrapper of a type declared outside of the generic unit: it is a
@@ -14497,6 +15270,17 @@ package body Optional_Objects is
       end if;
    end Recheck_Optional_Dereferences;
 
+   ------------------------
+   -- Range_Check_Needed --
+   ------------------------
+
+   function Range_Check_Needed (Typ : Entity_Id) return Boolean is
+      S : constant Entity_Id := Optional_Scalar_Subtype (Typ);
+   begin
+      return not Range_Checks_Suppressed (S)
+        and then not In_Subrange_Of (Optional_Value_Type (Typ), S);
+   end Range_Check_Needed;
+
    -----------------------------------
    -- Replace_Optional_Target_Names --
    -----------------------------------
@@ -14767,8 +15551,10 @@ package body Optional_Objects is
       Loc  : constant Source_Ptr := Sloc (N);
       Expr : Node_Id;
 
+      Source_Sub : Entity_Id := Empty;
       Source_Typ : Entity_Id;
-      --  The optional type that N is converted from, if Typ is not optional
+      --  The optional type that N is converted from, if Typ is not optional,
+      --  and its subtype
 
    begin
       --  The dependent expressions of a conditional expression are converted
@@ -14802,13 +15588,15 @@ package body Optional_Objects is
          Expr := Relocate_Node (N);
 
       elsif not Is_Overloaded (N) then
-         Source_Typ := Base_Type (Etype (N));
+         Source_Sub := Etype (N);
+         Source_Typ := Base_Type (Source_Sub);
          Expr       := Relocate_Node (N);
 
       --  The interpretation of N is chosen by a qualified expression
 
       else
          Source_Typ := Optional_Interp (Typ, N);
+         Source_Sub := Source_Typ;
          Expr       :=
            Make_Qualified_Expression (Loc,
              Subtype_Mark => New_Occurrence_Of (Source_Typ, Loc),
@@ -14819,6 +15607,16 @@ package body Optional_Objects is
       --    (_h => True, _v => T'(N))
 
       if Is_Inline_Optional (Typ) then
+
+         --  The default expression of a component: the predicate of S is only
+         --  checked for expressions from source (Predicate_Check_In_Scope).
+
+         if Inside_Init_Proc
+           and then Present (Optional_Scalar_Subtype (Typ))
+         then
+            Set_Comes_From_Source (Expr, True);
+         end if;
+
          Rewrite (N,
            Make_Aggregate (Loc,
              Component_Associations => New_List (
@@ -14832,7 +15630,7 @@ package body Optional_Objects is
                  Expression =>
                    Make_Qualified_Expression (Loc,
                      Subtype_Mark =>
-                       New_Occurrence_Of (Optional_Value_Type (Typ), Loc),
+                       New_Occurrence_Of (Optional_Value_Subtype (Typ), Loc),
                      Expression   => Expr)))));
 
       --  Generate:
@@ -14859,6 +15657,17 @@ package body Optional_Objects is
 
       elsif Is_Inline_Optional (Source_Typ) then
          Rewrite (N, Make_Inline_Value (Expr));
+         Analyze (N);
+
+         --  The value of null or S is of subtype S, whereas component _v is
+         --  of the first subtype
+
+         if Present (Optional_Scalar_Subtype (Source_Sub)) then
+            Set_Etype (N, Optional_Scalar_Subtype (Source_Sub));
+         end if;
+
+         Resolve (N, Typ);
+         return;
 
       --  Generate:
       --    N._p.all
@@ -15489,6 +16298,56 @@ package body Optional_Objects is
       Sub : Entity_Id;
       W   : Entity_Id;
 
+      procedure Rewrite_Test (S : Entity_Id; Null_In : Boolean);
+      --  L is a scalar optional: rewrite N as the test that the value of L
+      --  belongs to subtype S, or is null if Null_In.
+
+      ------------------
+      -- Rewrite_Test --
+      ------------------
+
+      procedure Rewrite_Test (S : Entity_Id; Null_In : Boolean) is
+         Actions : List_Id := No_List;
+         Ref     : Node_Id;
+         Test    : Node_Id;
+         Tmp     : Entity_Id;
+
+      begin
+         --  L is evaluated once. Generate:
+         --    do Tmp : constant W := L; in <test of Tmp> end
+
+         if Side_Effect_Free (L) then
+            Ref := New_Copy_Tree (L);
+         else
+            Tmp     := Make_Temporary (Loc, 'R', L);
+            Actions := New_List (
+              Make_Object_Declaration (Loc,
+                Defining_Identifier => Tmp,
+                Constant_Present    => True,
+                Object_Definition   => New_Occurrence_Of (W, Loc),
+                Expression          => Relocate_Node (L)));
+            Ref     := New_Occurrence_Of (Tmp, Loc);
+         end if;
+
+         Test := Make_Inline_Subtype_Test (Ref, S, Null_In);
+
+         if Nkind (N) = N_Not_In then
+            Test := Make_Op_Not (Loc, Right_Opnd => Test);
+         end if;
+
+         if Present (Actions) then
+            Test :=
+              Make_Expression_With_Actions (Loc,
+                Actions    => Actions,
+                Expression => Test);
+         end if;
+
+         Rewrite (N, Test);
+         Analyze (N);
+      end Rewrite_Test;
+
+   --  Start of processing for Rewrite_Optional_Membership
+
    begin
       if Is_Overloaded (L)
         or else No (Etype (L))
@@ -15501,17 +16360,29 @@ package body Optional_Objects is
       Des := Optional_Value_Type (W);
       Sub := Entity (R);
 
-      if Base_Type (Sub) /= Base_Type (Des) then
+      --  X in null or S
+
+      if Is_Inline_Optional (W) and then Base_Type (Sub) = W then
+         Rewrite_Test (Optional_Value_Subtype (Sub), Null_In => True);
+         return True;
+
+      elsif Base_Type (Sub) /= Base_Type (Des) then
          return False;
 
       --  A scalar subtype may add a constraint without being marked as
-      --  constrained: only the type itself yet
+      --  constrained: only the type itself yet, or the subtype of L. In an
+      --  instance, the test has been accepted in the template, where L may
+      --  have had another subtype.
 
       elsif (Is_Inline_Optional (W)
+                  and then not In_Instance
                   and then Sub /= Des
-                  and then Sub /= Base_Type (Des))
+                  and then Sub /= Base_Type (Des)
+                  and then not Subtypes_Statically_Match
+                                 (Sub, Optional_Value_Subtype (Etype (L))))
         or else (not Is_Inline_Optional (W) and then Has_Predicates (Sub))
-        or else (Sub /= Des
+        or else (not Is_Inline_Optional (W)
+                  and then Sub /= Des
                   and then Sub /= Base_Type (Des)
                   and then Is_Constrained (Sub)
                   and then not Is_Constrained (Des))
@@ -15520,6 +16391,11 @@ package body Optional_Objects is
            ("membership test of an optional object in subtype& is not yet "
             & "supported", N, Sub);
          Set_Etype (N, Standard_Boolean);
+         return True;
+      end if;
+
+      if Is_Inline_Optional (W) then
+         Rewrite_Test (Sub, Null_In => False);
          return True;
       end if;
 
@@ -15623,9 +16499,14 @@ package body Optional_Objects is
             if (not Is_Inline_Optional (W)
                  and then Has_Predicates (Entity (Alt)))
               or else (Is_Inline_Optional (W)
+                        and then not In_Instance
                         and then Entity (Alt) /= Des
-                        and then Entity (Alt) /= Base_Type (Des))
-              or else (Entity (Alt) /= Des
+                        and then Entity (Alt) /= Base_Type (Des)
+                        and then not Subtypes_Statically_Match
+                                       (Entity (Alt),
+                                        Optional_Value_Subtype (Etype (L))))
+              or else (not Is_Inline_Optional (W)
+                        and then Entity (Alt) /= Des
                         and then Entity (Alt) /= Base_Type (Des)
                         and then Is_Constrained (Entity (Alt))
                         and then not Is_Constrained (Des))
@@ -15637,10 +16518,16 @@ package body Optional_Objects is
                return True;
             end if;
 
-            Test :=
-              Make_Op_Ne (Loc,
-                Left_Opnd  => New_Copy_Tree (L),
-                Right_Opnd => Make_Null (Loc));
+            if Is_Inline_Optional (W) then
+               Test :=
+                 Make_Inline_Subtype_Test
+                   (New_Copy_Tree (L), Entity (Alt), Null_In => False);
+            else
+               Test :=
+                 Make_Op_Ne (Loc,
+                   Left_Opnd  => New_Copy_Tree (L),
+                   Right_Opnd => Make_Null (Loc));
+            end if;
 
          elsif Nkind (Alt) = N_Null then
             Test :=
@@ -21975,6 +22862,35 @@ package body Optional_Objects is
 
       return Component_Name;
    end Wrapper_Component_Name;
+
+   --------------------------
+   -- Within_First_Subtype --
+   --------------------------
+
+   function Within_First_Subtype (S : Entity_Id) return Boolean is
+      T : constant Entity_Id := First_Subtype (S);
+      A : Entity_Id          := S;
+
+   begin
+      --  Nothing outside of T: a base type, or a type without constraint
+
+      if T = Base_Type (T) then
+         return True;
+      end if;
+
+      --  S is T with other constraints, possibly in several steps, each of
+      --  which is checked when the subtype is declared.
+
+      while Present (A) loop
+         if A = T then
+            return True;
+         end if;
+
+         A := Ancestor_Subtype (A);
+      end loop;
+
+      return Subtypes_Statically_Compatible (S, T);
+   end Within_First_Subtype;
 
    ------------------
    -- Wrapped_Type --

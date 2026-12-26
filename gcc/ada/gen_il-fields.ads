@@ -862,6 +862,7 @@ package Gen_IL.Fields is
       OK_To_Rename,
       Optimize_Alignment_Space,
       Optimize_Alignment_Time,
+      Optional_Scalar_Subtype,
       Optional_Wrapper,
       Optional_Wrapper_Adjust,
       Optional_Wrapper_Equality,

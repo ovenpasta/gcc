@@ -10842,6 +10842,12 @@ package body Sem_Res is
                      Ent => Ctyp,
                      Typ => Ctyp);
                end if;
+
+            --  GNAT extension (AI22-0152-1): the operand is null or S1, and
+            --  becomes a component null or S2.
+
+            elsif Is_Inline_Optional (Etype (Arg)) then
+               Apply_Optional_Subtype_Check (Arg, Ctyp);
             end if;
 
             if Arg = Left_Opnd (N) then

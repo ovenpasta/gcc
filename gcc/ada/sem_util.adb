@@ -610,9 +610,14 @@ package body Sem_Util is
          Install_Null_Excluding_Check (Exp);
       end if;
 
+      --  GNAT extension (AI22-0152-1): null or S, where S is a scalar subtype
+
+      if Present (Optional_Scalar_Subtype (Check_Typ)) then
+         Apply_Optional_Subtype_Check (Exp, Check_Typ);
+
       --  First check if we have to insert discriminant checks
 
-      if Has_Discriminants (Exp_Typ) then
+      elsif Has_Discriminants (Exp_Typ) then
          Apply_Discriminant_Check (Exp, Check_Typ);
 
       --  Next emit length checks for array aggregates
@@ -30427,6 +30432,12 @@ package body Sem_Util is
       --  that might not be eliminated by the frontend.
 
       elsif Is_Array_Type (Typ) then
+         return Typ;
+
+      --  GNAT extension (AI22-0152-1): the scalar subtype S of null or S is
+      --  only known to the subtype.
+
+      elsif Present (Optional_Scalar_Subtype (Typ)) then
          return Typ;
 
       --  For other types, in particular for record subtypes, we switch to the

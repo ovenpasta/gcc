@@ -82,12 +82,19 @@
 --       _v : T;                   --  meaningful only if _h
 --    end record;
 
+--  For another subtype S of T ("null or Natural", "null or T range A .. B"),
+--  "null or S" is a subtype of the wrapper of T, an itype whose field
+--  Optional_Scalar_Subtype denotes S (Optional_Value_Subtype) and that is
+--  cached in the field Optional_Wrapper of S. The values of all these
+--  subtypes are assignable to each other: a value that is not null is checked
+--  wherever it takes subtype null or S (Apply_Optional_Subtype_Check).
+
 --  null is (_h => False, _v => <>), a T value V is (_h => True, _v => T'(V)),
 --  the value of a wrapper X is X._v, with a null check (Expand_Inline_Check),
 --  and equality is expanded in line (Make_Inline_Equality). Only name
 --  resolution and legality treat both forms alike (Is_Optional_Type).
 
---  Supported for now: scalar types, nonlimited record and array types,
+--  Supported for now: scalar subtypes, nonlimited record and array types,
 --  specific tagged types (not class-wide, interface or abstract types), and
 --  private types whose full view is not elementary where it is visible (where
 --  only the partial view is seen, the value is held in a block whatever the
@@ -163,6 +170,27 @@ package Optional_Objects is
    --  have been built. If Typ has an optional wrapper whose Adjust and
    --  Finalize bodies have not been built yet, append them to the freeze
    --  actions of Typ.
+
+   procedure Apply_Optional_Subtype_Check (N : Node_Id; Typ : Entity_Id);
+   --  Typ is a subtype "null or S" of an inline wrapper, and N an analyzed
+   --  expression of the type of this wrapper, whose value takes subtype Typ.
+   --  Unless this is known from the subtype of N, insert before N the checks
+   --  that its value, if not null, belongs to S:
+
+   --    [constraint_error when N._h and then N._v not in S'First .. S'Last]
+   --    if N._h then
+   --       pragma Check (Predicate, SPredicate (S (N._v)));
+   --    end if;
+
+   --  N being evaluated once. The first one depends on Range_Check, and the
+   --  second one on the policy that applies to the predicate, as for an
+   --  object of subtype S. The type of N does not tell its subtype to the
+   --  callers: the target subtype comes from the context. Called by Checks.
+   --  Apply_Constraint_Check (initializations, actuals, results, allocators,
+   --  qualified expressions), Sem_Util.Aggregate_Constraint_Checks (component
+   --  values), Exp_Ch5 (assignments) and Exp_Ch4 (conversions). No effect if
+   --  Typ is the wrapper itself: a T value is checked when it is converted
+   --  (T'(V), see Resolve_Optional_Conversion).
 
    function Capture_Assignment_Source (N : Node_Id) return Boolean;
    --  Called by Sem_Ch5.Analyze_Assignment for assignment statement N, before
@@ -562,6 +590,23 @@ package Optional_Objects is
    --  Wrapper) or inline (Is_Inline_Optional). Only name resolution and
    --  legality may treat both forms alike.
 
+   function Make_Optional_Subtype_Checks
+     (Ref       : Node_Id;
+      Typ       : Entity_Id;
+      Predicate : Boolean := True) return List_Id;
+   --  Return the checks described under Apply_Optional_Subtype_Check for Ref,
+   --  a name free of side effects, which is copied (an empty list if they
+   --  are all suppressed)
+   --  The predicate is left out if Predicate is False.
+
+   function Make_Optional_Subtype_Valid
+     (Pref : Node_Id;
+      Typ  : Entity_Id) return Node_Id;
+   --  Return the value of Pref'Valid_Scalars where Typ, the type of Pref, is
+   --  "null or S" with S a subtype other than the first subtype:
+
+   --    not Pref._h or else (Pref._v'Valid and then Pref._v in S)
+
    function Make_Inline_Equality
      (Typ       : Entity_Id;
       Lhs, Rhs  : Node_Id;
@@ -580,12 +625,41 @@ package Optional_Objects is
    --  with the user-defined primitive "=" of its type if there is one;
    --  otherwise (equality of an enclosing type) with the predefined one.
 
+   function Optional_Copy_Needed
+     (Actual : Node_Id;
+      Formal : Entity_Id) return Boolean;
+   --  True if Formal is of an inline wrapper type and passing Actual for it
+   --  needs a check, before the call or after it (of the value of an out or
+   --  in out formal against the subtype of the actual): Actual is then passed
+   --  by copy, so that a value that fails a check is never stored in it.
+   --  The value that an out formal gets from the actual is not checked, as for
+   --  an access type (RM 6.4.1(12)).
+
+   function Optional_Initial_Value
+     (Actual : Node_Id;
+      Formal : Entity_Id) return Node_Id;
+   --  The expression that gives its initial value to the copy of Actual that
+   --  is passed for Formal: Actual or, for an out formal of an inline wrapper
+   --  type, the operand of the view conversions, whose subtype is not checked
+   --  before the call.
+
+   function Optional_Value_Subtype (W : Entity_Id) return Entity_Id;
+   --  W is an optional wrapper of either form, or a subtype of it. Return the
+   --  subtype S of "null or S", to which the values that are not null belong.
+
    function Optional_Value_Type (W : Entity_Id) return Entity_Id;
-   --  The type T of optional wrapper W of either form ("null or T")
+   --  The type T of optional wrapper W of either form ("null or T"). For a
+   --  scalar optional, T is the first subtype, the type of component _v: null
+   --  or S, for another subtype S of T, is a subtype of null or T, see
+   --  Optional_Value_Subtype.
 
    function Is_Optional_Aggregate (N : Node_Id) return Boolean;
    --  True if N is an aggregate of an optional wrapper type built by the
    --  compiler, i.e. (_p => <expression>).
+
+   function Is_Static_Optional_Aggregate (N : Node_Id) return Boolean;
+   --  True if N is the aggregate built for the conversion of a static value,
+   --  or of null, to a scalar optional type
 
    function Is_Optional_Dereference (N : Node_Id) return Boolean;
    --  True if N is the dereference P._p.all of the value designated by P, an
@@ -616,7 +690,10 @@ package Optional_Objects is
    --  Ind and Context are as for Legal_Null_Inclusion, which must have
    --  returned True. Find or generate the optional wrapper of the type of Ind
    --  and rewrite Ind as a reference to the wrapper. If Self_Typ is present,
-   --  its incomplete view must have been declared already.
+   --  its incomplete view must have been declared already. If Ind has a
+   --  constraint (scalar types only), a subtype with this constraint is
+   --  declared before the declaration that contains Ind; Ind is rewritten as
+   --  Any_Type if this subtype is illegal or not supported.
 
    function Make_Optional_Equality_Call
      (W   : Entity_Id;

@@ -1830,6 +1830,23 @@ package body Exp_Ch6 is
       E_Actual : Entity_Id;
       E_Formal : Entity_Id;
 
+      Opt_Copy : Boolean;
+      --  GNAT extension (AI22-0152-1): the actual, of type null or S1, is
+      --  passed for an out or in out formal of type null or S2, S1 and S2
+      --  being scalar subtypes, and values must be checked in one direction
+      --  or in the other. See Optional_Objects.Optional_Copy_Needed.
+
+      Opt_Late : Boolean;
+      --  Likewise, but the actual cannot be passed by copy
+
+      function Is_Legal_Copy return Boolean;
+      --  Check that an actual can be copied before generating the temporary
+      --  to be used in the call. If the formal is of a by_reference type or
+      --  is aliased, then the program is illegal (this can only happen in
+      --  the presence of representation clauses that force a misalignment)
+      --  If the formal is a by_reference parameter imposed by a DEC pragma,
+      --  emit a warning that this might lead to unaligned arguments.
+
       procedure Add_Call_By_Copy_Code;
       --  For cases where the parameter must be passed by copy, this routine
       --  generates a temporary variable into which the actual is copied and
@@ -1858,14 +1875,6 @@ package body Exp_Ch6 is
       --  must be normalized because .TRUE. usually does not have the same
       --  representation as True. We assume that .FALSE. = False = 0.
       --  What about functions that return a logical type ???
-
-      function Is_Legal_Copy return Boolean;
-      --  Check that an actual can be copied before generating the temporary
-      --  to be used in the call. If the formal is of a by_reference type or
-      --  is aliased, then the program is illegal (this can only happen in
-      --  the presence of representation clauses that force a misalignment)
-      --  If the formal is a by_reference parameter imposed by a DEC pragma,
-      --  emit a warning that this might lead to unaligned arguments.
 
       function Make_Var (Actual : Node_Id) return Entity_Id;
       --  Returns an entity that refers to the given actual parameter, Actual
@@ -1985,8 +1994,27 @@ package body Exp_Ch6 is
          if Ekind (Formal) = E_In_Out_Parameter
            or else (Is_Array_Type (F_Typ) and then not Is_Constrained (F_Typ))
            or else Has_Discriminants (F_Typ)
+
+           or else Opt_Copy
          then
-            if Nkind (Actual) = N_Type_Conversion then
+            --  GNAT extension (AI22-0152-1): for mode out, the formal is
+            --  initialized from the value of the actual without a check, as
+            --  for an access type (RM 6.4.1(12)): the copy is of type null or
+            --  T, and the value is not converted to the subtype of a view.
+
+            if Opt_Copy and then Ekind (Formal) = E_Out_Parameter then
+               Indic := New_Occurrence_Of (Base_Type (F_Typ), Loc);
+               Init  := New_Occurrence_Of (Var, Loc);
+
+            --  For mode in out, the value is also converted to the subtype of
+            --  the view.
+
+            elsif Opt_Copy and then Nkind (Actual) = N_Type_Conversion then
+               Init :=
+                 Convert_To (F_Typ,
+                   Convert_To (Etype (Actual), New_Occurrence_Of (Var, Loc)));
+
+            elsif Nkind (Actual) = N_Type_Conversion then
                if Conversion_OK (Actual) then
                   Init := OK_Convert_To (F_Typ, New_Occurrence_Of (Var, Loc));
                else
@@ -2137,7 +2165,13 @@ package body Exp_Ch6 is
 
             --  If type conversion, use reverse conversion on exit
 
-            if Nkind (Actual) = N_Type_Conversion then
+            if Opt_Copy and then Nkind (Actual) = N_Type_Conversion then
+               Expr :=
+                 Convert_To (V_Typ,
+                   Convert_To
+                     (Etype (Actual), New_Occurrence_Of (Temp, Loc)));
+
+            elsif Nkind (Actual) = N_Type_Conversion then
                if Conversion_OK (Actual) then
                   Expr := OK_Convert_To (V_Typ, New_Occurrence_Of (Temp, Loc));
                else
@@ -2183,7 +2217,17 @@ package body Exp_Ch6 is
                --  released or replaced: evaluate its name again, with its
                --  checks, instead of using the renaming made before the call.
 
-               elsif Is_Object (Var)
+               --  This is not done for a scalar optional: the renaming then
+               --  pins the enclosing optional object during the call, exactly
+               --  as if the actual were passed without copy. The other
+               --  elementary types are always passed by copy, so that no
+               --  reference lives during the call: the callee may release the
+               --  object (Constraint_Error for the copy back) or replace it
+               --  (the copy back goes to the new one), whereas for a scalar
+               --  optional this would depend on whether a copy is needed.
+
+               elsif not Is_Inline_Optional (E_Formal)
+                 and then Is_Object (Var)
                  and then Present (Renamed_Object (Var))
                  and then Nkind (Renamed_Object (Var)) in N_Subexpr
                  and then Has_Optional_Dereference (Renamed_Object (Var))
@@ -2315,11 +2359,19 @@ package body Exp_Ch6 is
          Incod  := Relocate_Node (Actual);
          Outcod := New_Copy_Tree (Incod);
 
+         --  GNAT extension (AI22-0152-1): no check before the call for mode
+         --  out, as in Add_Call_By_Copy_Code.
+
+         if Opt_Copy and then Ekind (Formal) = E_Out_Parameter then
+            Indic := New_Occurrence_Of (Base_Type (F_Typ), Loc);
+            Incod := Optional_Initial_Value (Incod, Formal);
+         end if;
+
          --  Generate declaration of temporary variable, initializing it
          --  with the input parameter unless we have an OUT formal or
          --  this is an initialization call.
 
-         if Ekind (Formal) = E_Out_Parameter then
+         if Ekind (Formal) = E_Out_Parameter and then not Opt_Copy then
             Incod := Empty;
 
          elsif Inside_Init_Proc then
@@ -2427,7 +2479,11 @@ package body Exp_Ch6 is
               Make_Assignment_Statement (Loc,
                 Name       => Lhs,
                 Expression => Rhs));
-            Set_Suppress_Assignment_Checks (Last (Post_Call));
+
+            if not Opt_Copy then
+               Set_Suppress_Assignment_Checks (Last (Post_Call));
+            end if;
+
             Set_Assignment_OK (Name (Last (Post_Call)));
          end if;
       end Add_Simple_Call_By_Copy_Code;
@@ -2707,7 +2763,29 @@ package body Exp_Ch6 is
             E_Formal := Non_Limited_View (E_Formal);
          end if;
 
-         if Is_Scalar_Type (E_Formal)
+         --  GNAT extension (AI22-0152-1): the actual is of type null or S1,
+         --  passed for an out or in out formal of type null or S2. The checks
+         --  are made by the declaration of the copy, for mode in out, and by
+         --  the assignment that copies it back.
+
+         Opt_Copy := Ekind (Formal) /= E_In_Parameter
+           and then Optional_Copy_Needed (Actual, Formal);
+
+         --  For an entry, the parameter block does it: see Exp_Ch9
+
+         if Opt_Copy and then Is_Entry (Scope (Formal)) then
+            Opt_Copy := False;
+            Opt_Late := False;
+            goto Continue;
+         end if;
+
+         Opt_Late := Opt_Copy and then not Is_Legal_Copy;
+         Opt_Copy := Opt_Copy and then not Opt_Late;
+
+         if Opt_Copy then
+            null;
+
+         elsif Is_Scalar_Type (E_Formal)
            or else Nkind (Actual) = N_Slice
          then
             Check_Fortran_Logical;
@@ -2761,7 +2839,12 @@ package body Exp_Ch6 is
          --  RM 6.4.1 (13), but on return a null-excluding check may be
          --  required (see below).
 
-         elsif Is_Access_Type (E_Formal) then
+         --  GNAT extension (AI22-0152-1): likewise for null or S, where S is a
+         --  scalar subtype.
+
+         elsif Is_Access_Type (E_Formal)
+           or else Is_Inline_Optional (E_Formal)
+         then
             null;
 
          --  RM 6.4.1 (14)
@@ -2817,6 +2900,16 @@ package body Exp_Ch6 is
 
             elsif Is_Ref_To_Bit_Packed_Array (Actual) then
                Add_Simple_Call_By_Copy_Code (Force => True);
+
+            elsif Opt_Copy then
+               Add_Call_By_Copy_Code;
+
+            --  GNAT extension (AI22-0152-1): the call may have stored in the
+            --  actual a value that its subtype does not allow.
+
+            elsif Opt_Late then
+               Append_List_To (Post_Call,
+                 Make_Optional_Subtype_Checks (Actual, E_Actual));
 
             --  If the actual has a nonnative storage model, we need a copy
 
@@ -3135,6 +3228,7 @@ package body Exp_Ch6 is
             end Caller_Side_Invariant_Checks;
          end if;
 
+         <<Continue>>
          Next_Formal (Formal);
          Next_Actual (Actual);
       end loop;

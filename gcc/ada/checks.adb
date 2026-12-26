@@ -39,6 +39,7 @@ with Lib;            use Lib;
 with Nlists;         use Nlists;
 with Nmake;          use Nmake;
 with Opt;            use Opt;
+with Optional_Objects; use Optional_Objects;
 with Output;         use Output;
 with Restrict;       use Restrict;
 with Rident;         use Rident;
@@ -1333,6 +1334,11 @@ package body Checks is
 
       if Is_Scalar_Type (Typ) then
          Apply_Scalar_Range_Check (N, Typ);
+
+      --  GNAT extension (AI22-0152-1): null or S, where S is a scalar subtype
+
+      elsif Present (Optional_Scalar_Subtype (Typ)) then
+         Apply_Optional_Subtype_Check (N, Typ);
 
       elsif Is_Array_Type (Typ) then
 

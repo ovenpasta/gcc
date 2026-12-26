@@ -7230,6 +7230,12 @@ package body Freeze is
 
             <<No_Implicit_Packing>>
 
+            --  GNAT extension (AI22-0152-1): freezing null or S freezes S
+
+            if Present (Optional_Scalar_Subtype (E)) then
+               Freeze_And_Append (Optional_Scalar_Subtype (E), N, Result);
+            end if;
+
             --  If ancestor subtype present, freeze that first. Note that this
             --  will also get the base type frozen. Need RM reference ???
 

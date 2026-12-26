@@ -349,13 +349,17 @@ gnat_to_gnu_entity (Entity_Id gnat_entity, tree gnu_expr, bool definition)
   /* Since a use of an itype is a definition, process it as such if it is in
      the main unit, except for E_Access_Subtype because it's actually a use
      of its base type, and for E_Class_Wide_Subtype with an Equivalent_Type
-     because it's actually a use of the latter type.  */
+     because it's actually a use of the latter type.  Likewise for the GNAT
+     extension null or S, where S is a scalar subtype: it is a use of the
+     Cloned_Subtype null or T, and may come from any subprogram.  */
   if (!definition
       && is_type
       && Is_Itype (gnat_entity)
       && Ekind (gnat_entity) != E_Access_Subtype
       && !(Ekind (gnat_entity) == E_Class_Wide_Subtype
 	   && Present (Equivalent_Type (gnat_entity)))
+      && !(Is_Record_Type (gnat_entity)
+	   && Present (Optional_Scalar_Subtype (gnat_entity)))
       && !present_gnu_tree (gnat_entity)
       && In_Extended_Main_Code_Unit (gnat_entity))
     {

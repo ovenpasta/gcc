@@ -8626,6 +8626,13 @@ package body Exp_Ch3 is
                 and then not (Is_Constr_Array_Subt_With_Bounds (Typ)
                                and then Is_Constrained (Etype (Expr_Q)))
 
+                --  GNAT extension (AI22-0152-1): X would lose its subtype if
+                --  it is null or S and the expression null or another scalar
+                --  subtype.
+
+                and then not (Is_Inline_Optional (Typ)
+                               and then Etype (Expr_Q) /= Typ)
+
                 --  We may use a renaming if the initialization expression is a
                 --  captured function call that meets a few conditions.
 

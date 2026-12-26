@@ -33,6 +33,7 @@ with Lib;            use Lib;
 with Namet;          use Namet;
 with Nlists;         use Nlists;
 with Opt;            use Opt;
+with Optional_Objects; use Optional_Objects;
 with Sem;            use Sem;
 with Sem_Attr;       use Sem_Attr;
 with Sem_Aux;        use Sem_Aux;
@@ -353,6 +354,12 @@ package body Sem_Cat is
            and then Present (Expression (Component_Decl))
            and then Nkind (Expression (Component_Decl)) /= N_Null
            and then not Is_OK_Static_Expression (Expression (Component_Decl))
+
+           --  GNAT extension (AI22-0152-1): a static value converted to
+           --  null or T
+
+           and then not Is_Static_Optional_Aggregate
+                          (Expression (Component_Decl))
 
            --  If we're in a predefined unit, we can put whatever we like in a
            --  preelaborated package, and in fact in some cases it's necessary

@@ -2619,6 +2619,35 @@ package body Exp_Ch5 is
 
             Apply_Predicate_Check (Rhs, Typ);
 
+            --  GNAT extension (AI22-0152-1): null or S, where S is a scalar
+            --  subtype
+
+            if Is_Inline_Optional (Typ) then
+               Apply_Optional_Subtype_Check (Rhs, Typ);
+
+               --  The value is also converted to the subtype of the operand of
+               --  a view conversion.
+
+               declare
+                  View : Node_Id := Lhs;
+               begin
+                  loop
+                     if Is_Entity_Name (View)
+                       and then Is_Object (Entity (View))
+                       and then Present (Renamed_Object (Entity (View)))
+                     then
+                        View := Renamed_Object (Entity (View));
+                     elsif Nkind (View) = N_Type_Conversion then
+                        View := Expression (View);
+                     else
+                        exit;
+                     end if;
+
+                     Apply_Optional_Subtype_Check (Rhs, Etype (View));
+                  end loop;
+               end;
+            end if;
+
             --  If the generation of the check required capturing a function
             --  call to remove its side effects, and the assignment initially
             --  was to be done without controlled actions, then change it to

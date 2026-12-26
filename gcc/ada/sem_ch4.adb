@@ -7749,6 +7749,66 @@ package body Sem_Ch4 is
       R     : Node_Id;
       Op_Id : Entity_Id;
 
+      function Has_Type (Opnd : Node_Id; T : Entity_Id) return Boolean;
+      --  True if Opnd has an interpretation of type T
+
+      function Other_Type return Entity_Id;
+      --  Return a type that is not optional and is the type of an
+      --  interpretation of both operands, or Empty. Its equality is not
+      --  visible, since N has no interpretation.
+
+      --------------
+      -- Has_Type --
+      --------------
+
+      function Has_Type (Opnd : Node_Id; T : Entity_Id) return Boolean is
+         I  : Interp_Index;
+         It : Interp;
+
+      begin
+         if not Is_Overloaded (Opnd) then
+            return Base_Type (Etype (Opnd)) = Base_Type (T);
+         end if;
+
+         Get_First_Interp (Opnd, I, It);
+         while Present (It.Typ) loop
+            if Base_Type (It.Typ) = Base_Type (T) then
+               return True;
+            end if;
+
+            Get_Next_Interp (I, It);
+         end loop;
+
+         return False;
+      end Has_Type;
+
+      ----------------
+      -- Other_Type --
+      ----------------
+
+      function Other_Type return Entity_Id is
+         I  : Interp_Index;
+         It : Interp;
+
+      begin
+         if Is_Overloaded (L) and then Is_Overloaded (R) then
+            Get_First_Interp (L, I, It);
+            while Present (It.Typ) loop
+               if not Is_Optional_Type (It.Typ)
+                 and then Has_Type (R, It.Typ)
+               then
+                  return It.Typ;
+               end if;
+
+               Get_Next_Interp (I, It);
+            end loop;
+         end if;
+
+         return Empty;
+      end Other_Type;
+
+   --  Start of processing for Find_Optional_Equality
+
    begin
       if Is_Op then
          L := Left_Opnd (N);
@@ -7777,6 +7837,16 @@ package body Sem_Ch4 is
       if Present (Candidate_Type) and then Is_Optional_Type (Candidate_Type)
       then
          Candidate_Type := Empty;
+      end if;
+
+      --  A use clause for another type (possibly the T of null or T), whose
+      --  equality is preferred when it is visible, would silently change the
+      --  meaning of N: this is an error, as if there were no optional
+      --  interpretation.
+
+      if Present (Other_Type) then
+         Candidate_Type := Other_Type;
+         return;
       end if;
 
       Optional_Equality_Visible := True;
@@ -8071,6 +8141,19 @@ package body Sem_Ch4 is
    begin
       Remove_Abstract_Operations (N);
 
+      --  GNAT extension (AI22-0152-1): the equality of an optional type that
+      --  no use clause makes visible. This is tried before the equality of an
+      --  optional object and of a value (see below), which converts one of the
+      --  operands: O = F compares optional objects if a function F returns
+      --  one, whether or not the equality of the value is visible.
+
+      if Etype (N) = Any_Type
+        and then Optional_Objects_Used
+        and then Nkind (N) in N_Op_Eq | N_Op_Ne
+      then
+         Find_Optional_Equality (N);
+      end if;
+
       --  GNAT extension (AI22-0152-1): an operand that is an optional object
       --  (see Optional_Objects.Retry_Optional_Operator)
 
@@ -8079,16 +8162,6 @@ package body Sem_Ch4 is
         and then Retry_Optional_Operator (N)
       then
          return;
-      end if;
-
-      --  GNAT extension (AI22-0152-1): the equality of an optional type that
-      --  no use clause makes visible
-
-      if Etype (N) = Any_Type
-        and then Optional_Objects_Used
-        and then Nkind (N) in N_Op_Eq | N_Op_Ne
-      then
-         Find_Optional_Equality (N);
       end if;
 
       --  Test for case of no interpretation found for operator

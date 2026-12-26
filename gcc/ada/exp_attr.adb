@@ -8545,6 +8545,12 @@ package body Exp_Attr is
                     Loc),
                 Parameter_Associations => New_List (Pref));
 
+         --  GNAT extension (AI22-0152-1): null or S. The function built below
+         --  is that of the base type, null or T.
+
+         elsif Present (Optional_Scalar_Subtype (Val_Typ)) then
+            Expr := Make_Optional_Subtype_Valid (Pref, Val_Typ);
+
          --  Validate the scalar components, discriminants of a record type by
          --  examining the structure of a record type.
 

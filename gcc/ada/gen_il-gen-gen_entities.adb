@@ -529,6 +529,7 @@ begin -- Gen_IL.Gen.Gen_Entities
         Sm (Non_Binary_Modulus, Flag, Base_Type_Only),
         Sm (Optimize_Alignment_Space, Flag),
         Sm (Optimize_Alignment_Time, Flag),
+        Sm (Optional_Scalar_Subtype, Node_Id),
         Sm (Optional_Wrapper, Node_Id),
         Sm (Optional_Wrapper_Adjust, Node_Id, Base_Type_Only),
         Sm (Optional_Wrapper_Equality, Node_Id, Base_Type_Only),

@@ -12800,6 +12800,18 @@ package body Exp_Ch4 is
 
       elsif Is_Record_Type (Target_Type) then
 
+         --  GNAT extension (AI22-0152-1): conversion to null or S, where S
+         --  is a scalar subtype, except for a view conversion that is the
+         --  target of an assignment or an actual of mode out or in out, where
+         --  the value is checked when it is copied (see Exp_Ch6.Expand_
+         --  Actuals).
+
+         if Present (Optional_Scalar_Subtype (Target_Type))
+           and then not Known_To_Be_Assigned (N)
+         then
+            Apply_Optional_Subtype_Check (Operand, Target_Type);
+         end if;
+
          --  Ada 2005 (AI-216): Program_Error is raised when converting from
          --  a derived Unchecked_Union type to an unconstrained type that is
          --  not Unchecked_Union if the operand lacks inferable discriminants.

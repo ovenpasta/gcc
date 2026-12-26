@@ -6052,6 +6052,13 @@ package body Sem_Ch3 is
                   Set_Cloned_Subtype    (Id, T);
                end if;
 
+               --  GNAT extension (AI22-0152-1): a subtype of null or S
+
+               if Is_Inline_Optional (T) then
+                  Set_Optional_Scalar_Subtype
+                    (Id, Optional_Scalar_Subtype (T));
+               end if;
+
                Set_First_Entity         (Id, First_Entity       (T));
                Set_Last_Entity          (Id, Last_Entity        (T));
                Set_Has_Discriminants    (Id, Has_Discriminants  (T));
@@ -17967,6 +17974,17 @@ package body Sem_Ch3 is
 
    begin
       Parent_Type := Find_Type_Of_Subtype_Indic (Indic);
+
+      --  GNAT extension (AI22-0152-1): the derived type would lose the range
+      --  and the predicate of S.
+
+      if Present (Optional_Scalar_Subtype (Parent_Type)) then
+         Error_Msg_NE
+           ("derivation from & is not yet supported", Indic, Parent_Type);
+         Error_Msg_N
+           ("\the values would not be checked against its scalar subtype",
+            Indic);
+      end if;
 
       --  Ada 2005 (AI-251): In case of interface derivation check that the
       --  parent is also an interface.

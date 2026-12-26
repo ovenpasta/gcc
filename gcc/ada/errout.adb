@@ -4465,7 +4465,12 @@ package body Errout is
             Buffer_Remove ("subtype of ");
             Set_Msg_Str ("null or ");
 
-            if Is_Inline_Optional (Ent) then
+            --  The subtype S of null or S, if it is not a first subtype
+
+            if Present (Optional_Scalar_Subtype (Ent)) then
+               Ent := Optional_Scalar_Subtype (Ent);
+
+            elsif Is_Inline_Optional (Ent) then
                Ent :=
                  Etype (Next_Component (First_Component (Base_Type (Ent))));
             else

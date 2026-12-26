@@ -46,6 +46,7 @@ with Namet;          use Namet;
 with Nlists;         use Nlists;
 with Nmake;          use Nmake;
 with Opt;            use Opt;
+with Optional_Objects; use Optional_Objects;
 with Restrict;       use Restrict;
 with Rident;         use Rident;
 with Rtsfind;        use Rtsfind;
@@ -4103,7 +4104,9 @@ package body Exp_Ch9 is
                --  If it is a by-copy type, copy it to a new variable. The
                --  packaged record has a field that points to this variable.
 
-               if Is_By_Copy_Type (Etype (Actual)) then
+               if Is_By_Copy_Type (Etype (Actual))
+                 or else Optional_Copy_Needed (Actual, Formal)
+               then
                   N_Node :=
                     Make_Object_Declaration (Loc,
                       Defining_Identifier => Make_Temporary (Loc, 'J'),
@@ -4125,8 +4128,14 @@ package body Exp_Ch9 is
                   --  but no constraint, predicate, or null-exclusion check is
                   --  applied before the call.
 
+                  --  GNAT extension (AI22-0152-1): null or S, where S is a
+                  --  scalar subtype, is passed by copy if checks are needed,
+                  --  which are made by the assignments. The initial value of an
+                  --  out formal is not checked, as for an access type.
+
                   if Ekind (Formal) /= E_Out_Parameter
                     or else Is_Access_Type (Etype (Formal))
+                    or else Optional_Copy_Needed (Actual, Formal)
                     or else
                       (Is_Scalar_Type (Etype (Formal))
                         and then
@@ -4138,7 +4147,9 @@ package body Exp_Ch9 is
                      Append_To (Stats,
                        Make_Assignment_Statement (Loc,
                          Name       => N_Var,
-                         Expression => Relocate_Node (Actual)));
+                         Expression =>
+                           Optional_Initial_Value
+                             (Relocate_Node (Actual), Formal)));
 
                      --  Mark the object as internal, so we don't later reset
                      --  No_Initialization flag in Default_Initialize_Object,
@@ -4154,7 +4165,10 @@ package body Exp_Ch9 is
                      --  Suppress_Assignment_Checks on the generated statement
                      --  that assigns the actual to the parameter block.
 
-                     Set_Suppress_Assignment_Checks (Last (Stats));
+                     Set_Suppress_Assignment_Checks
+                       (Last (Stats),
+                        Ekind (Formal) = E_Out_Parameter
+                          or else not Optional_Copy_Needed (Actual, Formal));
                   end if;
 
                   Append (N_Node, Decls);
@@ -4319,7 +4333,8 @@ package body Exp_Ch9 is
 
             Set_Assignment_OK (Actual);
             while Present (Actual) loop
-               if Is_By_Copy_Type (Etype (Actual))
+               if (Is_By_Copy_Type (Etype (Actual))
+                    or else Optional_Copy_Needed (Actual, Formal))
                  and then Ekind (Formal) /= E_In_Parameter
                then
                   N_Node :=
@@ -14484,7 +14499,9 @@ package body Exp_Ch9 is
       Formal := Defining_Identifier (First (Formals));
       Params := New_List;
       while Present (Actual) loop
-         if Is_By_Copy_Type (Etype (Actual)) then
+         if Is_By_Copy_Type (Etype (Actual))
+           or else Optional_Copy_Needed (Actual, Formal)
+         then
             --  Generate:
             --    Jnn : aliased <formal-type>
 
@@ -14503,7 +14520,9 @@ package body Exp_Ch9 is
 
             Set_No_Initialization (Last (Decls));
 
-            if Ekind (Formal) /= E_Out_Parameter then
+            if Ekind (Formal) /= E_Out_Parameter
+              or else Optional_Copy_Needed (Actual, Formal)
+            then
 
                --  Generate:
                --    Jnn := <actual>
@@ -14516,7 +14535,14 @@ package body Exp_Ch9 is
                Append_To (Stmts,
                  Make_Assignment_Statement (Loc,
                    Name       => Temp_Asn,
-                   Expression => New_Copy_Tree (Actual)));
+                   Expression =>
+                     Optional_Initial_Value (New_Copy_Tree (Actual), Formal)));
+
+               --  (no check on an optional object for mode out)
+
+               if Ekind (Formal) = E_Out_Parameter then
+                  Set_Suppress_Assignment_Checks (Last (Stmts));
+               end if;
             end if;
 
             --  If the actual is not controlling, generate:
@@ -14592,7 +14618,8 @@ package body Exp_Ch9 is
       Actual := First (Actuals);
       Formal := Defining_Identifier (First (Formals));
       while Present (Actual) loop
-         if Is_By_Copy_Type (Etype (Actual))
+         if (Is_By_Copy_Type (Etype (Actual))
+              or else Optional_Copy_Needed (Actual, Formal))
            and then Ekind (Formal) /= E_In_Parameter
          then
             --  Generate:

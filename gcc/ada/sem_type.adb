@@ -3090,6 +3090,15 @@ package body Sem_Type is
       elsif Typ = Any_Composite or else Typ = Any_String then
          return True;
 
+      --  GNAT extension (AI22-0152-1): "null or T" is an anonymous type whose
+      --  place of declaration is internal, and that cannot be named in a use
+      --  type clause. The visibility of its equality must not depend on that
+      --  place: it is only considered when there is no other interpretation
+      --  (see Sem_Ch4.Find_Optional_Equality).
+
+      elsif Is_Optional_Type (Typ) then
+         return Optional_Equality_Visible;
+
       --  Within an instance, the predefined operators of the formal types are
       --  visible and, for the other types, the generic package declaration has
       --  already been successfully analyzed. Likewise for an inlined body.
@@ -3121,13 +3130,7 @@ package body Sem_Type is
          return Is_Potentially_Use_Visible (Typ)
            or else In_Use (Typ)
            or else (In_Use (Scope (Typ)) and then not Is_Hidden (Typ))
-           or else In_Open_Scopes (Scope (Typ))
-
-           --  GNAT extension (AI22-0152-1): "null or T" is an anonymous type
-           --  whose place of declaration is internal, and that cannot be
-           --  named in a use type clause (see Sem_Ch4.Find_Optional_Equality).
-
-           or else (Optional_Equality_Visible and then Is_Optional_Type (Typ));
+           or else In_Open_Scopes (Scope (Typ));
       end if;
    end Is_Visible_Operator;
 
