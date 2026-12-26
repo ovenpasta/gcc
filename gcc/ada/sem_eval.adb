@@ -3845,6 +3845,15 @@ package body Sem_Eval is
       Nam  : Name_Id;
 
    begin
+      --  GNAT extension (AI22-0152-1): the value of a scalar optional is not
+      --  static, even that of S'(1), S being null or T. The literal would be
+      --  static, and an out-of-range value then illegal in a conversion,
+      --  instead of raising Constraint_Error.
+
+      if Is_Inline_Value (N) then
+         return;
+      end if;
+
       --  If an attribute reference or a LHS, nothing to do.
       --  Also do not fold if N is an [in] out subprogram parameter.
       --  Fold will perform the other relevant tests.

@@ -338,6 +338,13 @@ package body Sem_Res is
    --  exists, replace literal with a call to the corresponding function and
    --  return True, return false otherwise.
 
+   procedure Prepare_Optional_Conversion (N : Node_Id);
+   --  N is a type conversion, about to be resolved. If its target type and its
+   --  operand are scalar optionals (null or T, a GNAT extension) or one is and
+   --  the other is scalar, select the interpretation of the operand, and make
+   --  the scalar conversion explicit (see Optional_Objects.Convert_Scalar_
+   --  Optional_Operand).
+
    function Unique_Fixed_Point_Type (N : Node_Id) return Entity_Id;
    --  A universal_fixed expression in an universal context is unambiguous if
    --  there is only one applicable fixed point type. Determining whether there
@@ -2085,6 +2092,53 @@ package body Sem_Res is
       end if;
    end Original_Implementation_Base_Type;
 
+   ---------------------------------
+   -- Prepare_Optional_Conversion --
+   ---------------------------------
+
+   procedure Prepare_Optional_Conversion (N : Node_Id) is
+      Operand : constant Node_Id   := Expression (N);
+      Typ     : constant Entity_Id := Etype (N);
+
+      Found : Boolean;
+      I     : Interp_Index;
+      It    : Interp;
+
+   begin
+      if Conversion_OK (N)
+        or else not (Is_Scalar_Type (Typ) or else Is_Inline_Optional (Typ))
+      then
+         return;
+      end if;
+
+      Check_Parameterless_Call (Operand);
+
+      --  As for any conversion, the context does not help to choose between
+      --  several interpretations of the operand.
+
+      if Is_Overloaded (Operand) then
+         Found := Is_Inline_Optional (Typ);
+
+         if not Found then
+            Get_First_Interp (Operand, I, It);
+            while Present (It.Typ) loop
+               if Is_Inline_Optional (It.Typ) then
+                  Found := True;
+                  exit;
+               end if;
+
+               Get_Next_Interp (I, It);
+            end loop;
+         end if;
+
+         if not Found or else Is_Ambiguous_Operand (Operand) then
+            return;
+         end if;
+      end if;
+
+      Convert_Scalar_Optional_Operand (N);
+   end Prepare_Optional_Conversion;
+
    ----------------------------
    -- Preanalyze_And_Resolve --
    ----------------------------
@@ -3582,6 +3636,14 @@ package body Sem_Res is
                Resolve_Target_Name               (N, Ctx_Type);
 
             when N_Type_Conversion =>
+
+               --  GNAT extension (AI22-0152-1): conversion from or to a scalar
+               --  optional
+
+               if Optional_Objects_Used then
+                  Prepare_Optional_Conversion (N);
+               end if;
+
                Resolve_Type_Conversion           (N, Ctx_Type);
 
             when N_Unchecked_Type_Conversion =>
@@ -4435,6 +4497,25 @@ package body Sem_Res is
               and then not Is_Class_Wide_Type (Etype (Expression (A)))
               and then not Is_Interface (Etype (A))
             then
+               --  GNAT extension (AI22-0152-1): conversion from or to a scalar
+               --  optional
+
+               if Optional_Objects_Used then
+                  Prepare_Optional_Conversion (A);
+
+                  --  The value of a view conversion is not a variable: the
+                  --  checks for its subtype would be missed in the copies.
+
+                  if Is_Inline_Optional (Etype (A))
+                    and then not Is_Inline_Optional (Etype (F))
+                    and then Is_Scalar_Type (Etype (F))
+                  then
+                     Error_Msg_NE
+                       ("view conversion to} cannot be an actual for a formal "
+                        & "whose type excludes null", A, Etype (A));
+                  end if;
+               end if;
+
                declare
                   Expr_Typ : constant Entity_Id := Etype (Expression (A));
 
@@ -12546,6 +12627,16 @@ package body Sem_Res is
 
       Resolve (Operand);
 
+      --  GNAT extension (AI22-0152-1): the evaluation and the checks apply to
+      --  the scalar operand of a conversion to null or S, which has already
+      --  been converted to S.
+
+      if Is_Inline_Optional (Target_Typ)
+        and then Is_Scalar_Type (Etype (Operand))
+      then
+         return;
+      end if;
+
       Analyze_Dimension (N);
 
       --  Note: we do the Eval_Type_Conversion call before applying the
@@ -14396,9 +14487,21 @@ package body Sem_Res is
 
       Inc_Ancestor := Get_Incomplete_View_Of_Ancestor (Opnd_Type);
 
+      --  GNAT extension (AI22-0152-1): conversion of a value, or of a scalar
+      --  optional, to a scalar optional of another type
+
+      if Is_Inline_Optional (Target_Type)
+        and then (Is_Scalar_Type (Opnd_Type)
+                   or else Is_Scalar_Optional_Conversion
+                             (Target_Type, Opnd_Type))
+      then
+         return
+           Valid_Scalar_Optional_Conversion
+             (N, Target, Operand, Report_Errs);
+
       --  Numeric types
 
-      if Is_Numeric_Type (Target_Type) then
+      elsif Is_Numeric_Type (Target_Type) then
 
          --  A universal fixed expression can be converted to any numeric type
 

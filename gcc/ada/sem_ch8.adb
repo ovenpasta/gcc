@@ -7994,7 +7994,13 @@ package body Sem_Ch8 is
             Btyp := Base_Type (Typ);
 
             if Nkind (Nam) /= N_Expanded_Name then
-               return (In_Open_Scopes (Scope (Btyp))
+
+               --  GNAT extension (AI22-0152-1): null or T cannot be named in
+               --  a use type clause, and the profile of the renaming leaves
+               --  no other interpretation (see Sem_Type.Is_Visible_Operator).
+
+               return (Is_Optional_Type (Btyp)
+                        or else In_Open_Scopes (Scope (Btyp))
                         or else Is_Potentially_Use_Visible (Btyp)
                         or else In_Use (Btyp)
                         or else In_Use (Scope (Btyp)));

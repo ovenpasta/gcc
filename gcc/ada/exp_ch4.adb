@@ -12237,6 +12237,15 @@ package body Exp_Ch4 is
          end if;
       end if;
 
+      --  GNAT extension (AI22-0152-1): conversion to a scalar optional from a
+      --  scalar type, or from another scalar optional
+
+      if Is_Inline_Optional (Target_Type)
+        and then Expand_Scalar_Optional_Conversion (N)
+      then
+         goto Done;
+      end if;
+
       --  Nothing at all to do if conversion is to the identical type so remove
       --  the conversion completely, it is useless, except that it may carry
       --  an Assignment_OK attribute, which must be propagated to the operand
@@ -12804,11 +12813,22 @@ package body Exp_Ch4 is
          --  is a scalar subtype, except for a view conversion that is the
          --  target of an assignment or an actual of mode out or in out, where
          --  the value is checked when it is copied (see Exp_Ch6.Expand_
-         --  Actuals).
+         --  Actuals). A conversion that is renamed denotes a value.
 
          if Present (Optional_Scalar_Subtype (Target_Type))
-           and then not Known_To_Be_Assigned (N)
+           and then (not Known_To_Be_Assigned (N)
+                      or else Nkind (Parent (N)) =
+                                N_Object_Renaming_Declaration)
          then
+            --  The operand is of a type derived from the wrapper: the check
+            --  applies to an operand of type null or T.
+
+            if not Is_Inline_Optional (Operand_Type) then
+               Convert_To_And_Rewrite (Base_Type (Target_Type), Operand);
+               Analyze_And_Resolve (Operand, Base_Type (Target_Type));
+               Operand_Type := Etype (Operand);
+            end if;
+
             Apply_Optional_Subtype_Check (Operand, Target_Type);
          end if;
 

@@ -1839,6 +1839,10 @@ package body Exp_Ch6 is
       Opt_Late : Boolean;
       --  Likewise, but the actual cannot be passed by copy
 
+      Vol_Copy : List_Id;
+      --  GNAT extension (AI22-0152-1): the assignment to a volatile object, a
+      --  part of a copy of which is the actual, to be made after the call
+
       function Is_Legal_Copy return Boolean;
       --  Check that an actual can be copied before generating the temporary
       --  to be used in the call. If the formal is of a by_reference type or
@@ -2005,6 +2009,14 @@ package body Exp_Ch6 is
             if Opt_Copy and then Ekind (Formal) = E_Out_Parameter then
                Indic := New_Occurrence_Of (Base_Type (F_Typ), Loc);
                Init  := New_Occurrence_Of (Var, Loc);
+
+               --  The value of an actual of another type (a view conversion)
+               --  is converted. This cannot fail: see Optional_Objects.
+               --  Valid_Scalar_Optional_Conversion.
+
+               if Base_Type (V_Typ) /= Base_Type (F_Typ) then
+                  Init := Convert_To (Base_Type (F_Typ), Init);
+               end if;
 
             --  For mode in out, the value is also converted to the subtype of
             --  the view.
@@ -2864,6 +2876,14 @@ package body Exp_Ch6 is
 
          if Ekind (Formal) /= E_In_Parameter then
 
+            --  GNAT extension (AI22-0152-1): the value of a volatile scalar
+            --  optional. For an entry, Exp_Ch9 does it.
+
+            Vol_Copy :=
+              (if Optional_Objects_Used
+               then Volatile_Copy_Back (Actual, Validated => True)
+               else No_List);
+
             --  For type conversions of arrays, apply length/range checks
 
             if Is_Array_Type (E_Formal)
@@ -3011,6 +3031,16 @@ package body Exp_Ch6 is
 
             elsif Is_Validation_Variable_Reference (Actual) then
                Add_Validation_Call_By_Copy_Code (Actual);
+            end if;
+
+            --  The volatile object is written after its copy, unless this is
+            --  left to Exp_Ch9 (the actual of an entry is still the copy).
+
+            if Present (Vol_Copy)
+              and then not (Is_Entry (Scope (Formal))
+                             and then Present (Volatile_Copy_Back (Actual)))
+            then
+               Append_List_To (Post_Call, Vol_Copy);
             end if;
 
             --  RM 3.2.4 (23/3): A predicate is checked on in-out and out

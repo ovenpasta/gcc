@@ -36,9 +36,11 @@ with Namet;          use Namet;
 with Nmake;          use Nmake;
 with Nlists;         use Nlists;
 with Opt;            use Opt;
+with Optional_Objects; use Optional_Objects;
 with Sem;            use Sem;
 with Sem_Aux;        use Sem_Aux;
 with Sem_Ch8;        use Sem_Ch8;
+with Sem_Res;        use Sem_Res;
 with Sem_Util;       use Sem_Util;
 with Sinfo.Nodes;    use Sinfo.Nodes;
 with Sinfo.Utils;    use Sinfo.Utils;
@@ -167,6 +169,23 @@ package body Exp_Ch8 is
    --  Start of processing for Expand_N_Object_Renaming_Declaration
 
    begin
+      --  GNAT extension (AI22-0152-1): the conversion of a scalar to null or T
+      --  has been expanded into an aggregate, a conditional expression or the
+      --  dereference of a temporary. Gigi only accepts the renaming of these
+      --  in a qualified expression.
+
+      if Is_Inline_Optional (T)
+        and then Nkind (Original_Node (Nam)) = N_Type_Conversion
+        and then Nkind (Nam) not in N_Qualified_Expression
+                                  | N_Type_Conversion
+      then
+         Rewrite (Nam,
+           Make_Qualified_Expression (Sloc (Nam),
+             Subtype_Mark => New_Occurrence_Of (T, Sloc (Nam)),
+             Expression   => Relocate_Node (Nam)));
+         Analyze_And_Resolve (Nam, T);
+      end if;
+
       --  Perform name evaluation if required
 
       if Evaluation_Required (Nam) then

@@ -66,6 +66,7 @@ with Tbuild;         use Tbuild;
 with Ttypes;         use Ttypes;
 with Uintp;          use Uintp;
 with Uname;          use Uname;
+with Urealp;         use Urealp;
 
 package body Optional_Objects is
 
@@ -121,6 +122,10 @@ package body Optional_Objects is
    --  inclusion in Context. Declare a subtype with it before the declaration
    --  that contains Context, and return it, or Empty after an error.
 
+   function Is_Convertible_Value (T2, T1 : Entity_Id) return Boolean;
+   --  True if a value of the scalar type T1 can be converted to the scalar
+   --  type T2 (RM 4.6): both are numeric, or derived from the same type
+
    function Is_Converted_From_Subtype
      (N   : Node_Id;
       Typ : Entity_Id) return Boolean;
@@ -128,6 +133,12 @@ package body Optional_Objects is
    --  conversion of a scalar value (see Resolve_Optional_Conversion), or its
    --  capture by Remove_Side_Effects, S being compatible with the scalar
    --  subtype of Typ: S'(V) has already checked the predicate.
+
+   function Is_Part_Of_Out_Formal (N : Node_Id) return Boolean;
+   --  True if name N denotes a formal parameter of mode out, or a part of one,
+   --  possibly through renamings: before the body assigns it, a scalar
+   --  optional object has the value of the actual, passed without check, so
+   --  that the subtype of N proves nothing about its value.
 
    function Known_In_Optional_Subtype
      (N   : Node_Id;
@@ -156,6 +167,9 @@ package body Optional_Objects is
    --  S is a scalar subtype. True if its values are known to belong to the
    --  first subtype T of its type: not for T'Base range A .. B in general.
 
+   function Make_Inline_Aggregate (Val : Node_Id) return Node_Id;
+   --  Return (_h => True, _v => Val)
+
    function Make_Inline_Has (Pref : Node_Id) return Node_Id;
    --  Build Pref._h
 
@@ -174,6 +188,22 @@ package body Optional_Objects is
       Checked : Boolean := True) return Node_Id;
    --  Build Pref._v. If not Checked, the selection is under a test of
    --  Pref._h and gets no null check (see Expand_Inline_Check).
+
+   function Is_Out_Actual_Value (N : Node_Id) return Boolean;
+   --  True if N, the value of a scalar optional, is an actual parameter of
+   --  mode out or in out, possibly in view conversions
+
+   procedure Capture_Volatile_Actual (Opt : Node_Id);
+   --  Opt is a volatile scalar optional whose value is an actual of mode out
+   --  or in out. Replace Opt with a variable that holds a copy of it: the
+   --  object is read once. It is written once, as a whole, after the call (see
+   --  Volatile_Copy_Back).
+
+   procedure Check_Out_Formal_Value (N, Opt : Node_Id; Typ : Entity_Id);
+   --  N is the value of Opt, converted to Typ, and an actual of mode in out.
+   --  If Opt is part of a formal of mode out, whose subtype proves nothing,
+   --  check the range of Typ on the way in: Expand_Actuals relies on the
+   --  subtype of N, which is that of Opt, also needed for the copy back.
 
    procedure Capture_Optional_Operand (Opt : Node_Id);
    --  Make Opt, an optional object that is read, a name or an expression that
@@ -644,6 +674,11 @@ package body Optional_Objects is
    Component_Name : Name_Id := No_Name;
    --  Cache for Wrapper_Component_Name
 
+   Volatile_Copies : Elist_Id := No_Elist;
+   --  Triples of a variable made by Capture_Volatile_Actual, the entity of the
+   --  volatile object it is a copy of, and an expression with actions whose
+   --  actions are the checks to be made before the variable is copied back
+
    Copy_In_Renamings : Elist_Id := No_Elist;
    --  The renamings noted by Note_Copy_In_Renaming
 
@@ -994,9 +1029,12 @@ package body Optional_Objects is
 
       --  N is evaluated once, for the checks and as the value. The subtype
       --  that N got from its context is not known to hold yet: a copy must
-      --  not be declared with it, as it would then be checked itself.
+      --  not be declared with it, as it would then be checked itself. An
+      --  entity (a formal of mode out) is not copied, and keeps its subtype.
 
-      if not Known_In_Optional_Subtype (N, Etype (N)) then
+      if not Is_Entity_Name (N)
+        and then not Known_In_Optional_Subtype (N, Etype (N))
+      then
          Set_Etype (N, Base_Type (Typ));
       end if;
 
@@ -2714,6 +2752,55 @@ package body Optional_Objects is
    end Capture_Optional_Operand;
 
    -----------------------------
+   -- Capture_Volatile_Actual --
+   -----------------------------
+
+   procedure Capture_Volatile_Actual (Opt : Node_Id) is
+      Loc : constant Source_Ptr := Sloc (Opt);
+      Typ : constant Entity_Id  := Etype (Opt);
+      Obj : Entity_Id;
+      Tmp : Entity_Id;
+
+   begin
+      --  The name of the object is evaluated once, before the call
+
+      if Is_Entity_Name (Opt) then
+         Obj := Entity (Opt);
+      else
+         Obj := Make_Temporary (Loc, 'T', Opt);
+         Insert_Action (Opt,
+           Make_Object_Renaming_Declaration (Loc,
+             Defining_Identifier => Obj,
+             Subtype_Mark        => New_Occurrence_Of (Typ, Loc),
+             Name                => Relocate_Node (Opt)));
+      end if;
+
+      Tmp := Make_Temporary (Loc, 'R');
+      Insert_Action (Opt,
+        Make_Object_Declaration (Loc,
+          Defining_Identifier => Tmp,
+          Object_Definition   => New_Occurrence_Of (Base_Type (Typ), Loc),
+          Expression          => New_Occurrence_Of (Obj, Loc)));
+      Set_Is_True_Constant (Tmp, False);
+      Set_Never_Set_In_Source (Tmp, False);
+
+      --  The checks are built now because the actions made for some calls are
+      --  analyzed with checks suppressed (Exp_Disp.Expand_Dispatching_Call)
+
+      Append_New_Elmt (Tmp, Volatile_Copies);
+      Append_Elmt (Obj, Volatile_Copies);
+      Append_Elmt
+        (Make_Expression_With_Actions (Loc,
+           Actions    =>
+             Make_Optional_Subtype_Checks (New_Occurrence_Of (Tmp, Loc), Typ),
+           Expression => Make_Null (Loc)),
+         Volatile_Copies);
+
+      Rewrite (Opt, New_Occurrence_Of (Tmp, Loc));
+      Analyze (Opt);
+   end Capture_Volatile_Actual;
+
+   -----------------------------
    -- Check_Abstract_Equality --
    -----------------------------
 
@@ -3643,6 +3730,48 @@ package body Optional_Objects is
       return False;
    end Check_Optional_Short_Circuit;
 
+   ----------------------------
+   -- Check_Out_Formal_Value --
+   ----------------------------
+
+   procedure Check_Out_Formal_Value (N, Opt : Node_Id; Typ : Entity_Id) is
+      Loc : constant Source_Ptr := Sloc (N);
+
+   begin
+      if not Expander_Active
+        or else not Is_Actual_In_Out_Parameter (N)
+        or else not Is_Part_Of_Out_Formal (Opt)
+        or else Range_Checks_Suppressed (Typ)
+      then
+         return;
+      end if;
+
+      Insert_Action (N,
+        Make_Raise_Constraint_Error (Loc,
+          Condition =>
+            Make_And_Then (Loc,
+              Left_Opnd  => Make_Inline_Has (New_Copy_Tree (Opt)),
+              Right_Opnd =>
+                Make_Not_In (Loc,
+                  Left_Opnd  =>
+                    Make_Type_Conversion (Loc,
+                      Subtype_Mark => New_Occurrence_Of (Base_Type (Typ), Loc),
+                      Expression   =>
+                        Make_Inline_Value
+                          (New_Copy_Tree (Opt), Checked => False)),
+                  Right_Opnd =>
+                    Make_Range (Loc,
+                      Low_Bound  =>
+                        Make_Attribute_Reference (Loc,
+                          Prefix         => New_Occurrence_Of (Typ, Loc),
+                          Attribute_Name => Name_First),
+                      High_Bound =>
+                        Make_Attribute_Reference (Loc,
+                          Prefix         => New_Occurrence_Of (Typ, Loc),
+                          Attribute_Name => Name_Last)))),
+          Reason    => CE_Range_Check_Failed));
+   end Check_Out_Formal_Value;
+
    ------------------------
    -- Check_Wrapped_Type --
    ------------------------
@@ -4052,6 +4181,100 @@ package body Optional_Objects is
          Set_Declarations (Aux_Decls_Node (Body_Cunit), No_List);
       end if;
    end Detach_Instance_Declarations;
+
+   -------------------------------------
+   -- Convert_Scalar_Optional_Operand --
+   -------------------------------------
+
+   procedure Convert_Scalar_Optional_Operand (N : Node_Id) is
+      Expr : constant Node_Id    := Expression (N);
+      Typ  : constant Entity_Id  := Etype (N);
+      From : constant Entity_Id  := Etype (Expr);
+      Loc  : constant Source_Ptr := Sloc (Expr);
+      Conv : Node_Id;
+      S    : Entity_Id;
+
+   begin
+      if No (From) or else From = Any_Type then
+         return;
+
+      --  T2 (X)  ==>  T2 (X._v)
+
+      elsif Is_Scalar_Type (Typ) then
+         if Is_Inline_Optional (From)
+           and then Is_Convertible_Value (Typ, Optional_Value_Type (From))
+         then
+            Check_Out_Formal_Value (N, Expr, Typ);
+            Conv := Make_Inline_Value (Expr);
+            Set_Expression (N, Conv);
+            Analyze (Conv);
+
+            --  The value of null or S is of subtype S, whereas component _v
+            --  is of the first subtype. For an actual of mode out or in out,
+            --  this is also the subtype that the value takes after the call.
+
+            if Present (Optional_Scalar_Subtype (From))
+              and then (Is_Actual_Out_Or_In_Out_Parameter (N)
+                         or else not Is_Part_Of_Out_Formal (Expr))
+            then
+               Set_Etype (Conv, Optional_Scalar_Subtype (From));
+            end if;
+         end if;
+
+      --  <null or S2> (X)  ==>  <null or S2> (S2 (X))
+
+      elsif Is_Inline_Optional (Typ) and then Is_Scalar_Type (From) then
+         S := Optional_Value_Subtype (Typ);
+
+         --  Nothing to do if X is already S2 (Y), in particular if N is the
+         --  copy of a default expression that has been resolved.
+
+         if Nkind (Expr) in N_Qualified_Expression | N_Type_Conversion
+           and then Is_Entity_Name (Subtype_Mark (Expr))
+           and then Entity (Subtype_Mark (Expr)) = S
+         then
+            return;
+         end if;
+
+         if not Is_Fixed_Point_Type (From) then
+            Resolve (Expr);
+         end if;
+
+         --  <null or S2> (-1) is not a static expression: a value outside of
+         --  S2 is not an error, but raises Constraint_Error. This is what a
+         --  conversion that does not come from the source does (see Sem_Eval.
+         --  Out_Of_Range), but it does not check the predicate of S2.
+
+         if Is_OK_Static_Expression (Expr) then
+            Conv :=
+              Make_Type_Conversion (Loc,
+                Subtype_Mark =>
+                  New_Occurrence_Of
+                    ((if Has_Predicates (S) then Base_Type (S) else S), Loc),
+                Expression   => Expr);
+
+            if Has_Predicates (S) then
+               Conv :=
+                 Make_Qualified_Expression (Loc,
+                   Subtype_Mark => New_Occurrence_Of (S, Loc),
+                   Expression   => Conv);
+            end if;
+
+         --  It counts as a conversion from the source if N does, so that the
+         --  predicate of S2 is checked.
+
+         else
+            Conv :=
+              Make_Type_Conversion (Loc,
+                Subtype_Mark => New_Occurrence_Of (S, Loc),
+                Expression   => Expr);
+            Preserve_Comes_From_Source (Conv, N);
+         end if;
+
+         Set_Expression (N, Conv);
+         Analyze (Conv);
+      end if;
+   end Convert_Scalar_Optional_Operand;
 
    ---------------------------------
    -- Declare_Constrained_Subtype --
@@ -5283,6 +5506,12 @@ package body Optional_Objects is
 
       Pref := Prefix (N);
 
+      --  An atomic or volatile object is written as a whole after the call
+
+      if Is_Volatile_Optional (Pref) and then Is_Out_Actual_Value (N) then
+         Capture_Volatile_Actual (Pref);
+      end if;
+
       if Access_Checks_Suppressed
            (if Is_Entity_Name (Pref) then Entity (Pref) else Etype (Pref))
       then
@@ -5918,6 +6147,85 @@ package body Optional_Objects is
 
       Analyze (N);
    end Expand_Owned_Source_Assignment;
+
+   ---------------------------------------
+   -- Expand_Scalar_Optional_Conversion --
+   ---------------------------------------
+
+   function Expand_Scalar_Optional_Conversion (N : Node_Id) return Boolean is
+      Loc     : constant Source_Ptr := Sloc (N);
+      Operand : constant Node_Id    := Expression (N);
+      Typ     : constant Entity_Id  := Etype (N);
+
+      Conv : Node_Id;
+      Res  : Entity_Id;
+      S    : Entity_Id;
+      Val  : Entity_Id;
+
+   begin
+      if not Is_Inline_Optional (Typ) then
+         return False;
+
+      elsif Is_Scalar_Type (Etype (Operand)) then
+         Rewrite (N, Make_Inline_Aggregate (Relocate_Node (Operand)));
+         Analyze_And_Resolve (N, Typ);
+         return True;
+
+      elsif not Is_Scalar_Optional_Conversion (Typ, Etype (Operand)) then
+         return False;
+
+      --  A view conversion is handled with the call (Exp_Ch6.Expand_Actuals).
+      --  In any other context, for example an object renaming, a conversion
+      --  denotes a value.
+
+      elsif Is_Actual_Out_Or_In_Out_Parameter (N) then
+         return True;
+      end if;
+
+      --  The operand is always copied, even if it is a variable: the predicate
+      --  of the target could change it between the check and the assignment.
+
+      S   := Optional_Value_Subtype (Typ);
+      Val := Make_Temporary (Loc, 'R', Operand);
+      Res := Make_Temporary (Loc, 'C');
+
+      --  This conversion does not come from the source and does not check the
+      --  predicate of S, nor the range of S if the representation of an
+      --  enumeration type changes. The assignment does, once and also where
+      --  the check of a conversion would be omitted (for example in an
+      --  initialization procedure).
+
+      Conv :=
+        Make_Type_Conversion (Loc,
+          Subtype_Mark => New_Occurrence_Of (S, Loc),
+          Expression   =>
+            Make_Inline_Value
+              (New_Occurrence_Of (Val, Loc), Checked => False));
+
+      Insert_Actions (N, New_List (
+        Make_Object_Declaration (Loc,
+          Defining_Identifier => Val,
+          Constant_Present    => True,
+          Object_Definition   =>
+            New_Occurrence_Of (Base_Type (Etype (Operand)), Loc),
+          Expression          => Relocate_Node (Operand)),
+
+        Make_Object_Declaration (Loc,
+          Defining_Identifier => Res,
+          Object_Definition   => New_Occurrence_Of (Typ, Loc),
+          Expression          => Make_Null (Loc)),
+
+        Make_If_Statement (Loc,
+          Condition       => Make_Inline_Has (New_Occurrence_Of (Val, Loc)),
+          Then_Statements => New_List (
+            Make_Assignment_Statement (Loc,
+              Name       => New_Occurrence_Of (Res, Loc),
+              Expression => Make_Inline_Aggregate (Conv))))));
+
+      Rewrite (N, New_Occurrence_Of (Res, Loc));
+      Analyze_And_Resolve (N, Typ);
+      return True;
+   end Expand_Scalar_Optional_Conversion;
 
    ---------------------------
    -- Has_Abstract_Equality --
@@ -6808,6 +7116,16 @@ package body Optional_Objects is
       return Found;
    end Is_Child_Of;
 
+   --------------------------
+   -- Is_Convertible_Value --
+   --------------------------
+
+   function Is_Convertible_Value (T2, T1 : Entity_Id) return Boolean is
+   begin
+      return (Is_Numeric_Type (T2) and then Is_Numeric_Type (T1))
+        or else Root_Type (Base_Type (T2)) = Root_Type (Base_Type (T1));
+   end Is_Convertible_Value;
+
    -------------------------------
    -- Is_Converted_From_Subtype --
    -------------------------------
@@ -6853,9 +7171,22 @@ package body Optional_Objects is
         and then Is_Scalar_Type (Etype (Val))
         and then Base_Type (Etype (Expression (Val))) =
                    Base_Type (Etype (Val))
+        and then not Comes_From_Source (Val)
       loop
          Val := Expression (Val);
       end loop;
+
+      --  The predicate of S has been evaluated for a conversion S (V) of the
+      --  program, or that counts as such (see Convert_Scalar_Optional_Operand)
+
+      if Present (Val)
+        and then Nkind (Val) = N_Type_Conversion
+        and then Comes_From_Source (Val)
+      then
+         return not Inside_Init_Proc
+           and then Subtypes_Statically_Compatible
+                      (Etype (Val), Optional_Scalar_Subtype (Typ));
+      end if;
 
       --  S'(V) does not always evaluate the predicate: not in other generated
       --  subprograms, nor for a formal outside of the body (see
@@ -7545,6 +7876,87 @@ package body Optional_Objects is
         and then Is_Optional_Type (Entity (N));
    end Is_Optional_Wrapper_Reference;
 
+   -------------------------
+   -- Is_Out_Actual_Value --
+   -------------------------
+
+   function Is_Out_Actual_Value (N : Node_Id) return Boolean is
+      P : Node_Id := N;
+
+   begin
+      while Nkind (Parent (P)) in N_Type_Conversion
+                                | N_Unchecked_Type_Conversion
+      loop
+         P := Parent (P);
+      end loop;
+
+      return Is_Actual_Out_Or_In_Out_Parameter (P);
+   end Is_Out_Actual_Value;
+
+   ---------------------------
+   -- Is_Part_Of_Out_Formal --
+   ---------------------------
+
+   function Is_Part_Of_Out_Formal (N : Node_Id) return Boolean is
+      P : Node_Id := N;
+
+   begin
+      loop
+         --  In the body of an entry, the formal has possibly been replaced by
+         --  a component of the parameter block.
+
+         if Is_Rewrite_Substitution (P)
+           and then Is_Entity_Name (Original_Node (P))
+           and then Present (Entity (Original_Node (P)))
+           and then Ekind (Entity (Original_Node (P))) = E_Out_Parameter
+         then
+            return True;
+
+         elsif Is_Entity_Name (P) then
+            if No (Entity (P)) then
+               return False;
+
+            elsif Is_Object (Entity (P))
+              and then Present (Renamed_Object (Entity (P)))
+            then
+               P := Renamed_Object (Entity (P));
+
+            else
+               return Ekind (Entity (P)) = E_Out_Parameter;
+            end if;
+
+         elsif Nkind (P) in N_Indexed_Component
+                          | N_Selected_Component
+                          | N_Slice
+         then
+            P := Prefix (P);
+
+         elsif Nkind (P) in N_Qualified_Expression
+                          | N_Type_Conversion
+                          | N_Unchecked_Type_Conversion
+         then
+            P := Expression (P);
+
+         else
+            return False;
+         end if;
+      end loop;
+   end Is_Part_Of_Out_Formal;
+
+   -----------------------------------
+   -- Is_Scalar_Optional_Conversion --
+   -----------------------------------
+
+   function Is_Scalar_Optional_Conversion
+     (Target_Typ  : Entity_Id;
+      Operand_Typ : Entity_Id) return Boolean
+   is
+   begin
+      return Is_Inline_Optional (Target_Typ)
+        and then Is_Inline_Optional (Operand_Typ)
+        and then Base_Type (Target_Typ) /= Base_Type (Operand_Typ);
+   end Is_Scalar_Optional_Conversion;
+
    ----------------------------------
    -- Is_Static_Optional_Aggregate --
    ----------------------------------
@@ -7565,6 +7977,18 @@ package body Optional_Objects is
 
       Assoc := Next (First (Component_Associations (N)));
       Val   := Expression (Assoc);
+
+      --  S'(V) is not static if S has a dynamic predicate. The qualification
+      --  is not in the source: what counts is V, as for a component of type S.
+
+      if Present (Val)
+        and then Nkind (Val) = N_Qualified_Expression
+        and then not Comes_From_Source (Val)
+        and then not Raises_Constraint_Error (Val)
+        and then Is_OK_Static_Expression (Expression (Val))
+      then
+         return True;
+      end if;
 
       return Box_Present (Assoc)
         or else (Present (Val) and then Is_OK_Static_Expression (Val));
@@ -8597,6 +9021,11 @@ package body Optional_Objects is
       if No (Optional_Scalar_Subtype (Typ)) then
          return True;
 
+      --  The old value of the actual, passed without check
+
+      elsif Is_Part_Of_Out_Formal (N) then
+         return False;
+
       --  (_h => False, _v => <>) or (_h => True, _v => S'(V))
 
       elsif Is_Optional_Aggregate (N) then
@@ -9240,6 +9669,27 @@ package body Optional_Objects is
 
       return Result;
    end Make_Group_Pins;
+
+   ---------------------------
+   -- Make_Inline_Aggregate --
+   ---------------------------
+
+   function Make_Inline_Aggregate (Val : Node_Id) return Node_Id is
+      Loc : constant Source_Ptr := Sloc (Val);
+
+   begin
+      return
+        Make_Aggregate (Loc,
+          Component_Associations => New_List (
+            Make_Component_Association (Loc,
+              Choices    => New_List (
+                Make_Identifier (Loc, Name_Find ("_h"))),
+              Expression => New_Occurrence_Of (Standard_True, Loc)),
+            Make_Component_Association (Loc,
+              Choices    => New_List (
+                Make_Identifier (Loc, Name_Find ("_v"))),
+              Expression => Val)));
+   end Make_Inline_Aggregate;
 
    --------------------------
    -- Make_Inline_Equality --
@@ -11450,9 +11900,18 @@ package body Optional_Objects is
 
          T := Etype (A);
          A := Expression (A);
+
+         --  A view conversion that changes the representation of the value
+
+         if Is_Scalar_Optional_Conversion (T, Etype (A)) then
+            return True;
+         end if;
       end loop;
 
-      return False;
+      --  The value of a formal of mode out passed on for mode in out
+
+      return Ekind (Formal) = E_In_Out_Parameter
+        and then not Known_In_Optional_Subtype (A, Etype (Formal));
    end Optional_Copy_Needed;
 
    --------------------------
@@ -12611,6 +13070,17 @@ package body Optional_Objects is
       --  (Results of composite types are not included: a result built in place
       --  or returned by reference, or with access parts, may designate a part
       --  of an actual.)
+
+      function Is_Copied_Declaration return Boolean;
+      --  N is a renaming or the declaration of an object of an access type:
+      --  True if it is the expansion of the declaration of an object that is
+      --  a copy of its initial value and that holds no access value, so that
+      --  the pins can be removed after it. GNAT turns the declaration of a
+      --  String initialized with a concatenation, for example, into a renaming
+      --  of the temporary that holds the result (Exp_Ch3.Expand_N_Object_
+      --  Declaration). This is a short list on purpose: a pin removed too
+      --  late raises Program_Error, one removed too early leaves references
+      --  to a released block.
 
       function Flows_Into_Object (L : Elist_Id) return Boolean;
       --  N is a renaming or the declaration of an object of an access type:
@@ -13930,6 +14400,45 @@ package body Optional_Objects is
          return False;
       end Flows_Into_Object;
 
+      ---------------------------
+      -- Is_Copied_Declaration --
+      ---------------------------
+
+      function Is_Copied_Declaration return Boolean is
+         Decl : constant Node_Id   := Original_Node (N);
+         Id   : constant Entity_Id := Defining_Identifier (N);
+         Typ  : Entity_Id;
+
+      begin
+         --  A renaming in the source is not in the list: it does not copy
+
+         if Nkind (Decl) /= N_Object_Declaration
+           or else not Comes_From_Source (Decl)
+           or else Aliased_Present (Decl)
+           or else No (Etype (Id))
+         then
+            return False;
+         end if;
+
+         --  An address clause may give the object the storage of a part of the
+         --  optional object
+
+         if Present (Address_Clause (Id))
+           or else Has_Aspect (Id, Aspect_Address)
+           or else Present (Following_Address_Clause (N))
+         then
+            return False;
+         end if;
+
+         Typ := Etype (Id);
+
+         if Is_Array_Type (Typ) then
+            Typ := Component_Type (Typ);
+         end if;
+
+         return Is_Scalar_Type (Typ);
+      end Is_Copied_Declaration;
+
       -------------
       -- Pin_All --
       -------------
@@ -14426,6 +14935,7 @@ package body Optional_Objects is
                       and then Is_Access_Type
                                  (Etype (Defining_Identifier (N)))))
               and then Flows_Into_Object (L)
+              and then not Is_Copied_Declaration
             then
                null;
 
@@ -15702,13 +16212,18 @@ package body Optional_Objects is
       --    N._v
 
       elsif Is_Inline_Optional (Source_Typ) then
+         Check_Out_Formal_Value
+           (N, Expr, Optional_Value_Subtype (Source_Sub));
          Rewrite (N, Make_Inline_Value (Expr));
          Analyze (N);
 
          --  The value of null or S is of subtype S, whereas component _v is
-         --  of the first subtype
+         --  of the first subtype. This is not known for a formal of mode out.
 
-         if Present (Optional_Scalar_Subtype (Source_Sub)) then
+         if Present (Optional_Scalar_Subtype (Source_Sub))
+           and then (Is_Actual_Out_Or_In_Out_Parameter (N)
+                      or else not Is_Part_Of_Out_Formal (Expr))
+         then
             Set_Etype (N, Optional_Scalar_Subtype (Source_Sub));
          end if;
 
@@ -16844,6 +17359,143 @@ package body Optional_Objects is
         and then Has_Default_Optional_Part
                    (T, Get_Attribute_Id (Attribute_Name (N)));
    end Unsupported_Optional_Attribute;
+
+   --------------------------------------
+   -- Valid_Scalar_Optional_Conversion --
+   --------------------------------------
+
+   function Valid_Scalar_Optional_Conversion
+     (N           : Node_Id;
+      Target      : Entity_Id;
+      Operand     : Node_Id;
+      Report_Errs : Boolean) return Boolean
+   is
+      From : constant Entity_Id := Etype (Operand);
+      T2   : constant Entity_Id := Optional_Value_Type (Target);
+      T1   : constant Entity_Id :=
+        (if Is_Inline_Optional (From) then Optional_Value_Type (From)
+         else Base_Type (From));
+
+      function Error (Msg : String) return Boolean;
+      --  Post Msg about the conversion to Target, and return False
+
+      function Never_Fails return Boolean;
+      --  True if every value of T1 can be converted to T2 and back, without
+      --  any check nor loss of precision
+
+      -----------
+      -- Error --
+      -----------
+
+      function Error (Msg : String) return Boolean is
+      begin
+         if Report_Errs then
+            Error_Msg_NE (Msg, N, Target);
+         end if;
+
+         return False;
+      end Error;
+
+      -----------------
+      -- Never_Fails --
+      -----------------
+
+      function Never_Fails return Boolean is
+      begin
+         if Root_Type (Base_Type (T1)) /= Root_Type (Base_Type (T2))
+           or else Has_Predicates (T2)
+         then
+            return False;
+
+         elsif Is_Fixed_Point_Type (T2) then
+            return Small_Value (T1) = Small_Value (T2)
+              and then In_Subrange_Of (T1, T2, Fixed_Int => True);
+
+         else
+            return In_Subrange_Of (T1, T2);
+         end if;
+      end Never_Fails;
+
+      --  Local variables
+
+      Call   : Node_Id;
+      Formal : Entity_Id;
+      Opnd   : Node_Id := Operand;
+      Outer  : Node_Id := N;
+
+   --  Start of processing for Valid_Scalar_Optional_Conversion
+
+   begin
+      if not Is_Convertible_Value (T2, T1) then
+         return Error ("illegal operand for conversion to}");
+
+      elsif Nkind (N) /= N_Type_Conversion then
+         return True;
+      end if;
+
+      --  Find the actual parameter that N, or its value, is a view of
+
+      while Nkind (Parent (Outer)) = N_Type_Conversion
+        or else (Is_Inline_Value (Parent (Outer))
+                  and then Prefix (Parent (Outer)) = Outer)
+      loop
+         Outer := Parent (Outer);
+      end loop;
+
+      Find_Actual (Outer, Formal, Call);
+
+      if No (Formal) or else Ekind (Formal) = E_In_Parameter then
+         return True;
+      end if;
+
+      --  For <null or S2> (S2 (X)), see Convert_Scalar_Optional_Operand
+
+      if not Is_Inline_Optional (From) then
+         return Error
+           ("view conversion of a scalar object to} is not yet supported");
+      end if;
+
+      --  Exp_Ch6.Expand_Actuals only deals with one conversion
+
+      while Is_Inline_Value (Opnd) loop
+         Opnd := Prefix (Opnd);
+      end loop;
+
+      if Outer /= N or else Nkind (Opnd) = N_Type_Conversion then
+         return Error ("nested view conversion to} is not yet supported");
+
+      elsif Is_Entry (Scope (Formal)) then
+         return Error
+           ("view conversion to} is not yet supported in an entry call");
+
+      --  No copy is possible: see Exp_Ch6.Expand_Actuals.Is_Legal_Copy
+
+      elsif Is_Aliased (Formal)
+        or else Is_By_Reference_Type (Etype (Formal))
+        or else Mechanism (Formal) = By_Reference
+      then
+         return Error
+           ("view conversion to} is not supported for a parameter that is "
+            & "passed by reference");
+
+      --  An out formal of an optional subtype has the value of the actual at
+      --  the start of the call, as for an access type (RM 6.4.1(12)), without
+      --  a check. The value must be representable.
+
+      elsif Ekind (Formal) = E_Out_Parameter and then not Never_Fails then
+         if Root_Type (Base_Type (T1)) /= Root_Type (Base_Type (T2)) then
+            return Error
+              ("view conversion to} is not yet supported for an out "
+               & "parameter: the types are not derived from the same type");
+         else
+            return Error
+              ("view conversion to} is not supported for an out parameter: "
+               & "its initial value could be out of range");
+         end if;
+      end if;
+
+      return True;
+   end Valid_Scalar_Optional_Conversion;
 
    -----------------
    -- Verify_Pins --
@@ -23014,5 +23666,64 @@ package body Optional_Objects is
 
       return S;
    end Wrapper_Scope;
+
+   ------------------------
+   -- Volatile_Copy_Back --
+   ------------------------
+
+   function Volatile_Copy_Back
+     (Actual    : Node_Id;
+      Validated : Boolean := False) return List_Id
+   is
+      Loc : constant Source_Ptr := Sloc (Actual);
+      A   : Node_Id := Actual;
+      Asn : Node_Id;
+      Elm : Elmt_Id;
+      Res : List_Id;
+      Tmp : Entity_Id;
+
+   begin
+      if No (Volatile_Copies) then
+         return No_List;
+      end if;
+
+      if Validated and then Is_Validation_Variable_Reference (A) then
+         A := Validated_Object (Entity (Unqual_Conv (A)));
+      end if;
+
+      while Nkind (A) in N_Type_Conversion | N_Unchecked_Type_Conversion loop
+         A := Expression (A);
+      end loop;
+
+      if Nkind (A) /= N_Selected_Component
+        or else not Is_Entity_Name (Prefix (A))
+      then
+         return No_List;
+      end if;
+
+      Tmp := Entity (Prefix (A));
+      Elm := First_Elmt (Volatile_Copies);
+      while Present (Elm) loop
+         if Node (Elm) = Tmp then
+            Res :=
+              New_Copy_List_Tree
+                (Actions (Node (Next_Elmt (Next_Elmt (Elm)))));
+
+            Asn :=
+              Make_Assignment_Statement (Loc,
+                Name       =>
+                  New_Occurrence_Of (Node (Next_Elmt (Elm)), Loc),
+                Expression => New_Occurrence_Of (Tmp, Loc));
+            Set_Assignment_OK (Name (Asn));
+            Set_Suppress_Assignment_Checks (Asn);
+            Append_To (Res, Asn);
+            return Res;
+         end if;
+
+         Elm := Next_Elmt (Next_Elmt (Next_Elmt (Elm)));
+      end loop;
+
+      return No_List;
+   end Volatile_Copy_Back;
 
 end Optional_Objects;

@@ -216,6 +216,21 @@ package Optional_Objects is
    --  rather than a copy), analyze it and return True. Otherwise return
    --  False.
 
+   procedure Convert_Scalar_Optional_Operand (N : Node_Id);
+   --  Called by Sem_Res for type conversion N before its resolution, its
+   --  operand X being analyzed and no longer overloaded. If X is a scalar
+   --  optional and the target type T2 is scalar, X is replaced by its value,
+   --  with a null check; if the target is null or S2 and X is of a scalar
+   --  type, X is replaced by its conversion to S2:
+
+   --    T2 (X)              ==>   T2 (X._v)
+   --    <null or S2> (X)    ==>   <null or S2> (S2 (X))
+
+   --  The scalar conversion is thus resolved and checked as any other one. X
+   --  is not copied, so that the references that it contains are saved as
+   --  usual in a generic template. No effect in the other cases, in which the
+   --  conversion is legal as it is, or else rejected by Valid_Conversion.
+
    procedure Check_Abstract_Equality (N : Node_Id);
    --  Called by Sem_Res.Resolve after the resolution of equality operator N.
    --  Report an error if N compares an optional object with another one or
@@ -422,6 +437,23 @@ package Optional_Objects is
    --  X being evaluated once, unless access checks are suppressed. No check
    --  is made for the selections built under a test of X._h (equality).
 
+   function Expand_Scalar_Optional_Conversion (N : Node_Id) return Boolean;
+   --  Called by Exp_Ch4.Expand_N_Type_Conversion. If N converts a scalar value
+   --  to null or S2 (see Convert_Scalar_Optional_Operand), rewrite it as an
+   --  aggregate; if it converts a scalar optional X to null or S2, where the
+   --  two wrappers are distinct types, insert before N
+
+   --    R : constant <null or T1> := X;
+   --    C : <null or S2> := null;
+   --    if R._h then
+   --       C := (_h => True, _v => S2 (R._v));
+   --    end if;
+
+   --  and rewrite N as C, so that the value is only read and checked if there
+   --  is one. Return True in both cases, otherwise return False. A view
+   --  conversion that is an actual of mode out or in out is left as is: see
+   --  Exp_Ch6.Expand_Actuals, which converts the value in both directions.
+
    procedure Expand_Inline_Null_Assignment (N : Node_Id);
    --  Expand assignment statement N, "X := null" where X is of an inline
    --  wrapper type, as X._h := False.
@@ -584,6 +616,14 @@ package Optional_Objects is
 
    function Is_Inline_Value (N : Node_Id) return Boolean;
    --  True if N is the selection X._v of the value of a scalar optional X
+
+   function Is_Scalar_Optional_Conversion
+     (Target_Typ  : Entity_Id;
+      Operand_Typ : Entity_Id) return Boolean;
+   --  True if the two types are null or S2 and null or S1, scalar optionals
+   --  whose wrappers are distinct types: a conversion between them applies to
+   --  the value, whereas two subtypes of the same wrapper have the same
+   --  representation, and only need a check.
 
    function Is_Optional_Type (T : Entity_Id) return Boolean;
    --  True if T is an optional wrapper of either form: boxed (Is_Optional_
@@ -1038,6 +1078,19 @@ package Optional_Objects is
    --  supported (see Check_Optional_Attribute). In an instance, it is then
    --  expanded as raising Program_Error.
 
+   function Valid_Scalar_Optional_Conversion
+     (N           : Node_Id;
+      Target      : Entity_Id;
+      Operand     : Node_Id;
+      Report_Errs : Boolean) return Boolean;
+   --  Called by Sem_Res.Valid_Conversion where Target is a scalar optional
+   --  and the type of Operand is a scalar type, or a scalar optional with
+   --  another wrapper. Return True if the conversion N is legal, i.e. if the
+   --  same conversion between the types of the values is, and supported.
+   --  Otherwise report an error if Report_Errs is True, and return False. An
+   --  actual of mode out or in out is converted by a copy in each direction:
+   --  the cases where this is not possible are rejected.
+
    procedure Verify_Pins;
    --  The verifier of the interference check, called after the expansion of
    --  the main unit (with its spec and subunits), if it uses null
@@ -1089,5 +1142,18 @@ package Optional_Objects is
    function Wrapper_Component_Name return Name_Id;
    --  Return the name of the component of optional wrappers ("_p"), which
    --  cannot be written in the source.
+
+   function Volatile_Copy_Back
+     (Actual    : Node_Id;
+      Validated : Boolean := False) return List_Id;
+   --  Actual is an actual of mode out or in out, after its expansion. If it is
+   --  the value of an atomic or volatile scalar optional, it denotes a part of
+   --  a copy of this object: return the statements to be executed after the
+   --  call, and after the copy back to Actual if there is one, which make the
+   --  checks of the subtype of the object and write it as a whole. Otherwise
+   --  return No_List.
+   --  If Validated, Actual may also be the variable made for a validity check
+   --  of the value (Checks.Insert_Valid_Check), whose copy back to the copy of
+   --  the object is made by Exp_Ch6.Expand_Actuals.
 
 end Optional_Objects;

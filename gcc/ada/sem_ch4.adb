@@ -32,6 +32,7 @@ with Elists;         use Elists;
 with Errid;          use Errid;
 with Errout;         use Errout;
 with Exp_Util;       use Exp_Util;
+with Expander;       use Expander;
 with Itypes;         use Itypes;
 with Lib;            use Lib;
 with Lib.Xref;       use Lib.Xref;
@@ -208,6 +209,10 @@ package body Sem_Ch4 is
       Op_Id : Entity_Id;
       N     : Node_Id);
    --  For the four varieties of concatenation
+
+   function Is_Equality_Call (N : Node_Id) return Boolean;
+   --  True if N is a call of "=" or "/=" in functional notation, in a program
+   --  that uses optional objects (GNAT extension, AI22-0152-1)
 
    procedure Find_Optional_Equality (N : Node_Id);
    --  GNAT extension (AI22-0152-1): N is an operator node or a function call
@@ -1492,7 +1497,8 @@ package body Sem_Ch4 is
          if Optional_Objects_Used
            and then Etype (N) = Any_Type
            and then Is_Entity_Name (Nam)
-           and then not Is_Rewrite_Substitution (N)
+           and then (not Is_Rewrite_Substitution (N)
+                      or else Is_Equality_Call (N))
          then
             Get_First_Interp (Nam, X, It);
             while Present (It.Nam) loop
@@ -4228,9 +4234,14 @@ package body Sem_Ch4 is
                --  formal of type "null or T" of mode in, or the reverse. The
                --  actual is converted when it is resolved (Sem_Res.Resolve).
 
-               elsif Optional_Conversion_OK
-                       (Etype (Formal), Actual,
-                        Overloaded_Val => Report or else Retry)
+               --  For an equality, one that needs no conversion is preferred,
+               --  as in infix notation: see Find_Optional_Equality.
+
+               elsif (Report or else Retry or else not Is_Equality_Call (N))
+                 and then
+                   Optional_Conversion_OK
+                     (Etype (Formal), Actual,
+                      Overloaded_Val => Report or else Retry)
                  and then (Ekind (Formal) = E_In_Parameter
                             or else not Is_Optional_Type (Etype (Formal)))
                then
@@ -6215,14 +6226,31 @@ package body Sem_Ch4 is
                --  about to be reanalyzed.
 
                declare
-                  Par : constant Node_Id := New_Copy_Tree (Parent (N));
+                  Conflict : Boolean;
+                  No_Exp   : constant Boolean := Optional_Objects_Used;
+                  Par      : constant Node_Id := New_Copy_Tree (Parent (N));
 
                begin
                   Set_Parent (Par, Parent (Parent (N)));
 
-                  if Try_Object_Operation
-                       (Sinfo.Nodes.Name (Par), CW_Test_Only => True)
-                  then
+                  --  GNAT extension (AI22-0152-1): do not expand the copy of
+                  --  an actual that is a part of an optional object: the copy
+                  --  is not used, so that the transient scope opened for its
+                  --  pin would never be closed.
+
+                  if No_Exp then
+                     Expander_Mode_Save_And_Set (False);
+                  end if;
+
+                  Conflict :=
+                    Try_Object_Operation
+                      (Sinfo.Nodes.Name (Par), CW_Test_Only => True);
+
+                  if No_Exp then
+                     Expander_Mode_Restore;
+                  end if;
+
+                  if Conflict then
                      return;
                   end if;
                end;
@@ -7749,13 +7777,50 @@ package body Sem_Ch4 is
       R     : Node_Id;
       Op_Id : Entity_Id;
 
+      function Has_Equality (T : Entity_Id) return Boolean;
+      --  False if T is a limited type without any equality, predefined or
+      --  declared for it: no use clause could make one visible.
+
       function Has_Type (Opnd : Node_Id; T : Entity_Id) return Boolean;
-      --  True if Opnd has an interpretation of type T
+      --  True if Opnd has an interpretation of type T, or is an aggregate or
+      --  a literal that may be of type T
 
       function Other_Type return Entity_Id;
-      --  Return a type that is not optional and is the type of an
-      --  interpretation of both operands, or Empty. Its equality is not
+      --  Return a type with an equality that is not optional and is the type
+      --  of an interpretation of both operands, or Empty. Its equality is not
       --  visible, since N has no interpretation.
+
+      function Other_Type_Of (Opnd, Other : Node_Id) return Entity_Id;
+      --  The same, for the interpretations of the overloaded operand Opnd
+
+      ------------------
+      -- Has_Equality --
+      ------------------
+
+      function Has_Equality (T : Entity_Id) return Boolean is
+         E : Entity_Id;
+
+      begin
+         if not Is_Limited_Type (T) then
+            return True;
+         end if;
+
+         E := Get_Name_Entity_Id (Name_Op_Eq);
+         while Present (E) loop
+            if Ekind (E) = E_Function
+              and then not Is_Hidden (E)
+              and then not Is_Abstract_Subprogram (E)
+              and then Present (First_Formal (E))
+              and then Base_Type (Etype (First_Formal (E))) = Base_Type (T)
+            then
+               return True;
+            end if;
+
+            E := Homonym (E);
+         end loop;
+
+         return False;
+      end Has_Equality;
 
       --------------
       -- Has_Type --
@@ -7766,7 +7831,16 @@ package body Sem_Ch4 is
          It : Interp;
 
       begin
-         if not Is_Overloaded (Opnd) then
+         if Nkind (Opnd) in N_Aggregate
+                          | N_Character_Literal
+                          | N_Extension_Aggregate
+                          | N_Integer_Literal
+                          | N_Real_Literal
+                          | N_String_Literal
+         then
+            return Has_Compatible_Type (Opnd, T);
+
+         elsif not Is_Overloaded (Opnd) then
             return Base_Type (Etype (Opnd)) = Base_Type (T);
          end if;
 
@@ -7787,25 +7861,43 @@ package body Sem_Ch4 is
       ----------------
 
       function Other_Type return Entity_Id is
+         Result : Entity_Id := Empty;
+
+      begin
+         if Is_Overloaded (L) then
+            Result := Other_Type_Of (L, R);
+         end if;
+
+         if No (Result) and then Is_Overloaded (R) then
+            Result := Other_Type_Of (R, L);
+         end if;
+
+         return Result;
+      end Other_Type;
+
+      -------------------
+      -- Other_Type_Of --
+      -------------------
+
+      function Other_Type_Of (Opnd, Other : Node_Id) return Entity_Id is
          I  : Interp_Index;
          It : Interp;
 
       begin
-         if Is_Overloaded (L) and then Is_Overloaded (R) then
-            Get_First_Interp (L, I, It);
-            while Present (It.Typ) loop
-               if not Is_Optional_Type (It.Typ)
-                 and then Has_Type (R, It.Typ)
-               then
-                  return It.Typ;
-               end if;
+         Get_First_Interp (Opnd, I, It);
+         while Present (It.Typ) loop
+            if not Is_Optional_Type (It.Typ)
+              and then Has_Type (Other, It.Typ)
+              and then Has_Equality (It.Typ)
+            then
+               return It.Typ;
+            end if;
 
-               Get_Next_Interp (I, It);
-            end loop;
-         end if;
+            Get_Next_Interp (I, It);
+         end loop;
 
          return Empty;
-      end Other_Type;
+      end Other_Type_Of;
 
    --  Start of processing for Find_Optional_Equality
 
@@ -7844,7 +7936,11 @@ package body Sem_Ch4 is
       --  meaning of N: this is an error, as if there were no optional
       --  interpretation.
 
-      if Present (Other_Type) then
+      --  (Not if the name of the operator is an expanded name, which no use
+      --  clause concerns: the equality of the other type is not in the package
+      --  that it names, since there is no other interpretation.)
+
+      if Nkind (Op) /= N_Expanded_Name and then Present (Other_Type) then
          Candidate_Type := Other_Type;
          return;
       end if;
@@ -8050,6 +8146,18 @@ package body Sem_Ch4 is
          end loop;
       end if;
    end Find_Unary_Types;
+
+   ----------------------
+   -- Is_Equality_Call --
+   ----------------------
+
+   function Is_Equality_Call (N : Node_Id) return Boolean is
+   begin
+      return Optional_Objects_Used
+        and then Nkind (N) = N_Function_Call
+        and then Is_Entity_Name (Name (N))
+        and then Chars (Name (N)) in Name_Op_Eq | Name_Op_Ne;
+   end Is_Equality_Call;
 
    ------------------
    -- Junk_Operand --
