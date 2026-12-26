@@ -158,11 +158,14 @@ package body Sem_Ch4 is
       Nam        : Entity_Id;
       Report     : Boolean;
       Success    : out Boolean;
-      Skip_First : Boolean := False);
+      Skip_First : Boolean := False;
+      Retry      : Boolean := False);
    --  Check one interpretation of an overloaded subprogram name for
    --  compatibility with the types of the actuals in a call. If there is a
    --  single interpretation which does not match, post error if Report is
-   --  set to True.
+   --  set to True. Retry is True if no interpretation matches: an overloaded
+   --  actual that returns an optional object is then accepted for a formal
+   --  that is not optional (GNAT extension, AI22-0152-1).
    --
    --  Nam is the entity that provides the formals against which the actuals
    --  are checked. Nam is either the name of a subprogram, or the internal
@@ -205,6 +208,14 @@ package body Sem_Ch4 is
       Op_Id : Entity_Id;
       N     : Node_Id);
    --  For the four varieties of concatenation
+
+   procedure Find_Optional_Equality (N : Node_Id);
+   --  GNAT extension (AI22-0152-1): N is an operator node or a function call
+   --  without interpretation. If it is an equality, find its interpretations
+   --  for optional types that are not visible through a use clause. This is
+   --  only tried here so that they do not make an equality ambiguous that has
+   --  a directly visible interpretation (Q.F = Q.F, where one of the functions
+   --  F returns an optional object).
 
    procedure Find_Boolean_Types
      (L, R  : Node_Id;
@@ -1463,6 +1474,39 @@ package body Sem_Ch4 is
 
          if Nkind (Nam) = N_Function_Call then
             Insert_Explicit_Dereference (Nam);
+         end if;
+
+         --  GNAT extension (AI22-0152-1): equality of optional objects in
+         --  functional notation
+
+         if Optional_Objects_Used
+           and then Etype (N) = Any_Type
+           and then Nkind (N) = N_Function_Call
+         then
+            Find_Optional_Equality (N);
+         end if;
+
+         --  GNAT extension (AI22-0152-1): actuals that are overloaded calls
+         --  returning optional objects, for formals that are not optional
+
+         if Optional_Objects_Used
+           and then Etype (N) = Any_Type
+           and then Is_Entity_Name (Nam)
+           and then not Is_Rewrite_Substitution (N)
+         then
+            Get_First_Interp (Nam, X, It);
+            while Present (It.Nam) loop
+               if Is_Overloadable (It.Nam) then
+                  Analyze_One_Call
+                    (N, It.Nam, False, Success, Retry => True);
+
+                  if Success then
+                     Set_Etype (Nam, It.Typ);
+                  end if;
+               end if;
+
+               Get_Next_Interp (X, It);
+            end loop;
          end if;
 
          if Etype (N) = Any_Type then
@@ -3758,7 +3802,8 @@ package body Sem_Ch4 is
       Nam        : Entity_Id;
       Report     : Boolean;
       Success    : out Boolean;
-      Skip_First : Boolean := False)
+      Skip_First : Boolean := False;
+      Retry      : Boolean := False)
    is
       Actuals : constant List_Id   := Parameter_Associations (N);
       Prev_T  : constant Entity_Id := Etype (N);
@@ -4099,6 +4144,16 @@ package body Sem_Ch4 is
 
          Analyze_Operator_Call (N, Nam);
 
+         --  GNAT extension (AI22-0152-1), see also Analyze_Call for a name
+         --  that is overloaded.
+
+         if Optional_Objects_Used
+           and then Report
+           and then Etype (N) = Any_Type
+         then
+            Find_Optional_Equality (N);
+         end if;
+
          if Etype (N) /= Prev_T then
 
             --  Check that operator is not hidden by a function interpretation
@@ -4173,7 +4228,9 @@ package body Sem_Ch4 is
                --  formal of type "null or T" of mode in, or the reverse. The
                --  actual is converted when it is resolved (Sem_Res.Resolve).
 
-               elsif Optional_Conversion_OK (Etype (Formal), Actual)
+               elsif Optional_Conversion_OK
+                       (Etype (Formal), Actual,
+                        Overloaded_Val => Report or else Retry)
                  and then (Ekind (Formal) = E_In_Parameter
                             or else not Is_Optional_Type (Etype (Formal)))
                then
@@ -7681,6 +7738,68 @@ package body Sem_Ch4 is
       end if;
    end Find_Comparison_Equality_Types;
 
+   ----------------------------
+   -- Find_Optional_Equality --
+   ----------------------------
+
+   procedure Find_Optional_Equality (N : Node_Id) is
+      Is_Op : constant Boolean := Nkind (N) in N_Op;
+      Op    : constant Node_Id := (if Is_Op then N else Name (N));
+      L     : Node_Id;
+      R     : Node_Id;
+      Op_Id : Entity_Id;
+
+   begin
+      if Is_Op then
+         L := Left_Opnd (N);
+         R := Right_Opnd (N);
+
+      elsif Nkind (Op) not in N_Has_Entity
+        or else Chars (Op) not in Name_Op_Eq | Name_Op_Ne
+      then
+         return;
+
+      else
+         L := First_Actual (N);
+         R := (if Present (L) then Next_Actual (L) else Empty);
+      end if;
+
+      if No (R)
+        or else (not Is_Op and then Present (Next_Actual (R)))
+        or else Etype (L) = Any_Type
+        or else Etype (R) = Any_Type
+      then
+         return;
+      end if;
+
+      --  The error message, if any, is about the other types
+
+      if Present (Candidate_Type) and then Is_Optional_Type (Candidate_Type)
+      then
+         Candidate_Type := Empty;
+      end if;
+
+      Optional_Equality_Visible := True;
+
+      Op_Id := Get_Name_Entity_Id (Chars (Op));
+      while Present (Op_Id) loop
+         if Ekind (Op_Id) = E_Operator then
+            Find_Comparison_Equality_Types (L, R, Op_Id, N);
+
+            --  As in Analyze_One_Call
+
+            if not Is_Op and then Etype (N) /= Any_Type then
+               Set_Entity (Op, Op_Id);
+               Set_Etype  (Op, Etype (N));
+            end if;
+         end if;
+
+         Op_Id := Homonym (Op_Id);
+      end loop;
+
+      Optional_Equality_Visible := False;
+   end Find_Optional_Equality;
+
    ------------------------------
    -- Find_Concatenation_Types --
    ------------------------------
@@ -7960,6 +8079,16 @@ package body Sem_Ch4 is
         and then Retry_Optional_Operator (N)
       then
          return;
+      end if;
+
+      --  GNAT extension (AI22-0152-1): the equality of an optional type that
+      --  no use clause makes visible
+
+      if Etype (N) = Any_Type
+        and then Optional_Objects_Used
+        and then Nkind (N) in N_Op_Eq | N_Op_Ne
+      then
+         Find_Optional_Equality (N);
       end if;
 
       --  Test for case of no interpretation found for operator

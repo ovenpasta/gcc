@@ -879,6 +879,7 @@ package body Sem_Res is
    begin
       if Comes_From_Source (N)
         and then not Is_Visible_Operator (Original_Node (N), T)
+        and then not Is_Optional_Type (T)
         and then not Error_Posted (N)
       then
          Error_Msg_NE -- CODEFIX
@@ -3167,7 +3168,9 @@ package body Sem_Res is
             --  the interpretations have failed, so that the resolution of
             --  other expressions is not affected.
 
-            if not Found and then Optional_Conversion_OK (Typ, N) then
+            if not Found
+              and then Optional_Conversion_OK (Typ, N, Overloaded_Val => True)
+            then
                Resolve_Optional_Conversion (N, Typ);
                return;
             end if;

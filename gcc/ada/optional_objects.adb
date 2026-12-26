@@ -123,6 +123,21 @@ package body Optional_Objects is
    --  Build Pref._v. If not Checked, the selection is under a test of
    --  Pref._h and gets no null check (see Expand_Inline_Check).
 
+   procedure Capture_Optional_Operand (Opt : Node_Id);
+   --  Make Opt, an optional object that is read, a name or an expression that
+   --  can be evaluated several times: remove its side effects, or copy it as
+   --  a whole if it is a scalar optional that is volatile, whose components
+   --  must come from the same read.
+
+   function Optional_Interp (Typ : Entity_Id; N : Node_Id) return Entity_Id;
+   --  N is overloaded, and Typ is not an optional type. Return the optional
+   --  type of the interpretations of N that can be converted to Typ, or Empty
+   --  if there is none or if there are several such types.
+
+   function Is_Volatile_Optional (Opt : Node_Id) return Boolean;
+   --  True if Opt denotes a scalar optional that is volatile (or atomic),
+   --  because of its declaration or as a part of a volatile object
+
    function Has_Abstract_Equality (Typ : Entity_Id) return Boolean;
    --  True if the primitive equality of Typ is abstract
 
@@ -2509,6 +2524,38 @@ package body Optional_Objects is
       Analyze (N);
       return True;
    end Capture_Assignment_Source;
+
+   ------------------------------
+   -- Capture_Optional_Operand --
+   ------------------------------
+
+   procedure Capture_Optional_Operand (Opt : Node_Id) is
+      Loc : constant Source_Ptr := Sloc (Opt);
+      Typ : constant Entity_Id  := Etype (Opt);
+      Tmp : Entity_Id;
+
+   begin
+      if not Is_Volatile_Optional (Opt) then
+         Remove_Side_Effects (Opt);
+
+      --  Generate:
+      --    Tmp : constant TNI := Opt;
+
+      --  Remove_Side_Effects only makes a copy of a small record, and not of
+      --  a name built by the compiler.
+
+      elsif Expander_Active then
+         Tmp := Make_Temporary (Loc, 'R', Opt);
+         Insert_Action (Opt,
+           Make_Object_Declaration (Loc,
+             Defining_Identifier => Tmp,
+             Constant_Present    => True,
+             Object_Definition   => New_Occurrence_Of (Typ, Loc),
+             Expression          => Relocate_Node (Opt)));
+         Rewrite (Opt, New_Occurrence_Of (Tmp, Loc));
+         Analyze_And_Resolve (Opt, Typ);
+      end if;
+   end Capture_Optional_Operand;
 
    -----------------------------
    -- Check_Abstract_Equality --
@@ -5024,13 +5071,11 @@ package body Optional_Objects is
       --  The prefix is evaluated once, for the check and for the value (as
       --  in Checks.Generate_Discriminant_Check)
 
-      if Is_Entity_Name (Pref) then
-         if Treat_As_Volatile (Entity (Pref)) then
-            Force_Evaluation (Pref, Name_Req => True);
-         end if;
+      if Is_Volatile_Optional (Pref) then
+         Capture_Optional_Operand (Pref);
 
-      elsif Treat_As_Volatile (Etype (Pref)) then
-         Force_Evaluation (Pref, Name_Req => True);
+      elsif Is_Entity_Name (Pref) then
+         null;
 
       elsif Nkind (Pref) /= N_Selected_Component
         or else not Is_Entity_Name (Prefix (Pref))
@@ -5053,14 +5098,40 @@ package body Optional_Objects is
 
    procedure Expand_Inline_Null_Assignment (N : Node_Id) is
       Loc : constant Source_Ptr := Sloc (N);
-      Lhs : constant Node_Id    := Make_Inline_Has (Relocate_Node (Name (N)));
+      Lhs : Node_Id;
+      Rhs : Node_Id;
+      Tmp : Entity_Id;
 
    begin
+      --  An atomic or volatile object is written as a whole. Generate:
+      --    Tmp : constant TNI := (_h => False, _v => <>);
+      --    X := Tmp;
+
+      if Is_Volatile_Optional (Name (N)) then
+         Tmp := Make_Temporary (Loc, 'T');
+         Insert_Action (N,
+           Make_Object_Declaration (Loc,
+             Defining_Identifier => Tmp,
+             Constant_Present    => True,
+             Object_Definition   =>
+               New_Occurrence_Of (Etype (Name (N)), Loc),
+             Expression          => Make_Null (Loc)));
+         Lhs := Relocate_Node (Name (N));
+         Rhs := New_Occurrence_Of (Tmp, Loc);
+
+      --  Generate:
+      --    X._h := False;
+
+      else
+         Lhs := Make_Inline_Has (Relocate_Node (Name (N)));
+         Rhs := New_Occurrence_Of (Standard_False, Loc);
+      end if;
+
       Set_Assignment_OK (Lhs);
       Rewrite (N,
         Make_Assignment_Statement (Loc,
           Name       => Lhs,
-          Expression => New_Occurrence_Of (Standard_False, Loc)));
+          Expression => Rhs));
       Analyze (N);
    end Expand_Inline_Null_Assignment;
 
@@ -5082,8 +5153,14 @@ package body Optional_Objects is
       --  evaluation of the operands of an equality is arbitrary)
 
       Mixed_Operands (N, Opt, Val);
-      Remove_Side_Effects (Opt);
-      Remove_Side_Effects (Val);
+
+      if Opt = Left_Opnd (N) then
+         Capture_Optional_Operand (Opt);
+         Remove_Side_Effects (Val);
+      else
+         Remove_Side_Effects (Val);
+         Capture_Optional_Operand (Opt);
+      end if;
 
       Rewrite (N, Make_Mixed_Equality (N));
       Analyze_And_Resolve (N, Typ);
@@ -5493,9 +5570,11 @@ package body Optional_Objects is
                 Right_Opnd => Make_Inline_Has (Relocate_Node (R))));
 
          else
-            Remove_Side_Effects (L);
-            Remove_Side_Effects (R);
-            Rewrite (N, Make_Inline_Equality (L, R, Primitive => True));
+            Capture_Optional_Operand (L);
+            Capture_Optional_Operand (R);
+            Rewrite (N,
+              Make_Inline_Equality
+                (Base_Type (Etype (L)), L, R, Primitive => True));
          end if;
 
       --  Generate:
@@ -7173,6 +7252,20 @@ package body Optional_Objects is
         and then Is_Optional_Type (Entity (N));
    end Is_Optional_Wrapper_Reference;
 
+   --------------------------
+   -- Is_Volatile_Optional --
+   --------------------------
+
+   function Is_Volatile_Optional (Opt : Node_Id) return Boolean is
+   begin
+      return Present (Etype (Opt))
+        and then Is_Inline_Optional (Base_Type (Etype (Opt)))
+        and then (Is_Volatile_Object_Ref (Opt)
+                   or else (Is_Entity_Name (Opt)
+                             and then Is_Object (Entity (Opt))
+                             and then Treat_As_Volatile (Entity (Opt))));
+   end Is_Volatile_Optional;
+
    ----------------------------------
    -- Is_Inline_Discriminant_Check --
    ----------------------------------
@@ -8642,12 +8735,113 @@ package body Optional_Objects is
    --------------------------
 
    function Make_Inline_Equality
-     (Lhs, Rhs  : Node_Id;
-      Primitive : Boolean := False) return Node_Id
+     (Typ       : Entity_Id;
+      Lhs, Rhs  : Node_Id;
+      Primitive : Boolean   := False;
+      Outer     : Entity_Id := Empty) return Node_Id
    is
       Loc : constant Source_Ptr := Sloc (Lhs);
 
+      function Copy_Of (Opnd : Node_Id; Decls : List_Id) return Node_Id;
+      --  Append to Decls the declaration of a constant initialized with
+      --  Opnd, and return a reference to it.
+
+      function Is_Vol (T : Entity_Id) return Boolean is
+        (Present (T)
+          and then (Treat_As_Volatile (T)
+                     or else Has_Volatile_Components (T)
+                     or else (Is_Access_Type (T)
+                               and then Is_Vol (Designated_Type (T)))));
+      --  True if type T is volatile, or has volatile components, or is an
+      --  access type (whose values are dereferenced implicitly) designating
+      --  such a type
+
+      function Is_Volatile_Part (Opnd : Node_Id) return Boolean;
+      --  True if name Opnd goes through something volatile. The nodes built
+      --  for the components of a record or of an array have no type yet.
+
+      -------------
+      -- Copy_Of --
+      -------------
+
+      function Copy_Of (Opnd : Node_Id; Decls : List_Id) return Node_Id is
+         Tmp : constant Entity_Id := Make_Temporary (Loc, 'R');
+
+      begin
+         Append_To (Decls,
+           Make_Object_Declaration (Loc,
+             Defining_Identifier => Tmp,
+             Constant_Present    => True,
+             Object_Definition   => New_Occurrence_Of (Typ, Loc),
+             Expression          => New_Copy_Tree (Opnd)));
+         return New_Occurrence_Of (Tmp, Loc);
+      end Copy_Of;
+
+      ----------------------
+      -- Is_Volatile_Part --
+      ----------------------
+
+      function Is_Volatile_Part (Opnd : Node_Id) return Boolean is
+      begin
+         if Nkind (Opnd) in N_Has_Etype and then Is_Vol (Etype (Opnd)) then
+            return True;
+         end if;
+
+         case Nkind (Opnd) is
+            when N_Expanded_Name | N_Identifier =>
+               return Present (Entity (Opnd))
+                 and then Is_Object (Entity (Opnd))
+                 and then (Treat_As_Volatile (Entity (Opnd))
+                            or else Has_Volatile_Components (Entity (Opnd))
+                            or else Is_Vol (Etype (Entity (Opnd))));
+
+            when N_Selected_Component =>
+               return Is_Volatile_Part (Selector_Name (Opnd))
+                 or else Is_Volatile_Part (Prefix (Opnd));
+
+            when N_Explicit_Dereference
+               | N_Indexed_Component
+            =>
+               return Is_Volatile_Part (Prefix (Opnd));
+
+            when N_Type_Conversion
+               | N_Unchecked_Type_Conversion
+            =>
+               return Is_Volatile_Part (Expression (Opnd));
+
+            when others =>
+               return False;
+         end case;
+      end Is_Volatile_Part;
+
+   --  Start of processing for Make_Inline_Equality
+
    begin
+      --  The operands that have not been captured are the components of the
+      --  enclosing objects that are compared. Generate:
+
+      --    do
+      --       L : constant TNI := Lhs;
+      --       R : constant TNI := Rhs;
+      --    in <equality of L and R>
+
+      if Is_Vol (Outer)
+        or else Is_Volatile_Part (Lhs)
+        or else Is_Volatile_Part (Rhs)
+      then
+         declare
+            Decls : constant List_Id := New_List;
+            L     : constant Node_Id := Copy_Of (Lhs, Decls);
+            R     : constant Node_Id := Copy_Of (Rhs, Decls);
+
+         begin
+            return
+              Make_Expression_With_Actions (Loc,
+                Actions    => Decls,
+                Expression => Make_Inline_Equality (Typ, L, R, Primitive));
+         end;
+      end if;
+
       return
         Make_And_Then (Loc,
           Left_Opnd  =>
@@ -8661,7 +8855,7 @@ package body Optional_Objects is
                   Right_Opnd => Make_Inline_Has (New_Copy_Tree (Lhs))),
               Right_Opnd =>
                 Make_Value_Equality
-                  (Typ       => Optional_Value_Type (Etype (Lhs)),
+                  (Typ       => Optional_Value_Type (Typ),
                    Lhs       =>
                      Make_Inline_Value
                        (New_Copy_Tree (Lhs), Checked => False),
@@ -8711,17 +8905,25 @@ package body Optional_Objects is
    function Make_Mixed_Equality (N : Node_Id) return Node_Id is
       Loc : constant Source_Ptr := Sloc (N);
 
-      Opt      : Node_Id;
-      Typ      : Entity_Id;
-      Val      : Node_Id;
-      Value_Eq : Node_Id;
+      Left_Is_Opt : Boolean;
+      Opt         : Node_Id;
+      Opt_Val     : Node_Id;
+      Typ         : Entity_Id;
+      Val         : Node_Id;
+      Value_Eq    : Node_Id;
 
    begin
       Mixed_Operands (N, Opt, Val);
 
+      --  The operands of a user-defined equality are passed in the order of
+      --  the source: it may not be symmetric.
+
+      Left_Is_Opt := Opt = Left_Opnd (N);
+
       --  A scalar optional: Opt._h and then Opt._v = Val
 
       if Is_Inline_Optional (Base_Type (Etype (Opt))) then
+         Opt_Val := Make_Inline_Value (New_Copy_Tree (Opt), Checked => False);
          Value_Eq :=
            Make_And_Then (Loc,
              Left_Opnd  => Make_Inline_Has (New_Copy_Tree (Opt)),
@@ -8729,9 +8931,9 @@ package body Optional_Objects is
                Make_Value_Equality
                  (Typ       => Optional_Value_Type (Etype (Opt)),
                   Lhs       =>
-                    Make_Inline_Value
-                      (New_Copy_Tree (Opt), Checked => False),
-                  Rhs       => New_Copy_Tree (Val),
+                    (if Left_Is_Opt then Opt_Val else New_Copy_Tree (Val)),
+                  Rhs       =>
+                    (if Left_Is_Opt then New_Copy_Tree (Val) else Opt_Val),
                   Primitive => True));
 
          if Nkind (N) = N_Op_Ne then
@@ -8747,19 +8949,22 @@ package body Optional_Objects is
 
       --  As in Expand_Optional_Equality
 
+      Opt_Val := Make_Designated_Ref (New_Copy_Tree (Opt));
+
       if not (Is_Array_Type (Typ) and then Has_Abstract_Equality (Typ)) then
          Value_Eq :=
-           Build_Eq_Call
-             (Typ, Loc,
-              Make_Designated_Ref (New_Copy_Tree (Opt)),
-              New_Copy_Tree (Val));
+           (if Left_Is_Opt
+            then Build_Eq_Call (Typ, Loc, Opt_Val, New_Copy_Tree (Val))
+            else Build_Eq_Call (Typ, Loc, New_Copy_Tree (Val), Opt_Val));
       end if;
 
       if No (Value_Eq) then
          Value_Eq :=
            Make_Op_Eq (Loc,
-             Left_Opnd  => Make_Designated_Ref (New_Copy_Tree (Opt)),
-             Right_Opnd => New_Copy_Tree (Val));
+             Left_Opnd  =>
+               (if Left_Is_Opt then Opt_Val else New_Copy_Tree (Val)),
+             Right_Opnd =>
+               (if Left_Is_Opt then New_Copy_Tree (Val) else Opt_Val));
       end if;
 
       if Nkind (N) = N_Op_Ne then
@@ -10245,7 +10450,12 @@ package body Optional_Objects is
 
    procedure Mixed_Operands (N : Node_Id; Opt, Val : out Node_Id) is
    begin
-      if Is_Optional_Type (Etype (Left_Opnd (N))) then
+      --  An operand that is still overloaded is not the optional object (see
+      --  Retry_Optional_Operator), whatever its current type.
+
+      if not Is_Overloaded (Left_Opnd (N))
+        and then Is_Optional_Type (Etype (Left_Opnd (N)))
+      then
          Opt := Left_Opnd (N);
          Val := Right_Opnd (N);
       else
@@ -10434,8 +10644,10 @@ package body Optional_Objects is
    -- Optional_Conversion_OK --
    ----------------------------
 
-   function Optional_Conversion_OK (Typ : Entity_Id; N : Node_Id)
-     return Boolean
+   function Optional_Conversion_OK
+     (Typ            : Entity_Id;
+      N              : Node_Id;
+      Overloaded_Val : Boolean := False) return Boolean
    is
       I  : Interp_Index;
       It : Interp;
@@ -10477,6 +10689,9 @@ package body Optional_Objects is
 
             Get_Next_Interp (I, It);
          end loop;
+
+      elsif Overloaded_Val then
+         return Present (Optional_Interp (Typ, N));
       end if;
 
       return False;
@@ -10535,11 +10750,53 @@ package body Optional_Objects is
       return Null_Inclusions_Used;
    end Optional_Objects_Used;
 
+   ---------------------
+   -- Optional_Interp --
+   ---------------------
+
+   function Optional_Interp (Typ : Entity_Id; N : Node_Id) return Entity_Id
+   is
+      I      : Interp_Index;
+      It     : Interp;
+      Result : Entity_Id := Empty;
+
+   begin
+      if No (Typ) or else Is_Optional_Type (Typ) then
+         return Empty;
+      end if;
+
+      Get_First_Interp (N, I, It);
+      while Present (It.Typ) loop
+         if Is_Optional_Type (Base_Type (It.Typ))
+           and then Optional_Types_Compatible (Typ, It.Typ)
+         then
+            if No (Result) then
+               Result := Base_Type (It.Typ);
+            elsif Result /= Base_Type (It.Typ) then
+               return Empty;
+            end if;
+         end if;
+
+         Get_Next_Interp (I, It);
+      end loop;
+
+      return Result;
+   end Optional_Interp;
+
    --------------------------------
    -- Optional_Rewritten_Operand --
    --------------------------------
 
    function Optional_Rewritten_Operand (N : Node_Id) return Node_Id is
+      function Source_Operand (E : Node_Id) return Node_Id is
+        (if Nkind (E) = N_Qualified_Expression
+           and then not Comes_From_Source (E)
+           and then Original_Node (E) = E
+         then Expression (E)
+         else E);
+      --  Skip the qualification of an overloaded operand by its optional type
+      --  (see Resolve_Optional_Conversion).
+
       Alloc : Node_Id;
 
    begin
@@ -10549,7 +10806,7 @@ package body Optional_Objects is
       --  E._p.all
 
       elsif Is_Optional_Dereference (N) then
-         return Prefix (Prefix (N));
+         return Source_Operand (Prefix (Prefix (N)));
 
       --  T'(E), an operand of an operator (see Retry_Optional_Operator)
 
@@ -10568,7 +10825,7 @@ package body Optional_Objects is
       --  E._v
 
       elsif Is_Inline_Value (N) then
-         return Prefix (N);
+         return Source_Operand (Prefix (N));
 
       --  (_h => True, _v => T'(E))
 
@@ -14510,37 +14767,8 @@ package body Optional_Objects is
       Loc  : constant Source_Ptr := Sloc (N);
       Expr : Node_Id;
 
-      function Is_Inline_Source return Boolean;
-      --  True if N is converted from a scalar optional
-
-      ----------------------
-      -- Is_Inline_Source --
-      ----------------------
-
-      function Is_Inline_Source return Boolean is
-         I  : Interp_Index;
-         It : Interp;
-
-      begin
-         if not Is_Overloaded (N) then
-            return Is_Inline_Optional (Base_Type (Etype (N)));
-         end if;
-
-         Get_First_Interp (N, I, It);
-         while Present (It.Typ) loop
-            if Is_Inline_Optional (Base_Type (It.Typ))
-              and then Optional_Types_Compatible (Typ, It.Typ)
-            then
-               return True;
-            end if;
-
-            Get_Next_Interp (I, It);
-         end loop;
-
-         return False;
-      end Is_Inline_Source;
-
-      Inline_Source : Boolean;
+      Source_Typ : Entity_Id;
+      --  The optional type that N is converted from, if Typ is not optional
 
    begin
       --  The dependent expressions of a conditional expression are converted
@@ -14570,9 +14798,22 @@ package body Optional_Objects is
          Set_Etype (N, Etype (Expression (N)));
       end if;
 
-      Inline_Source :=
-        not Is_Optional_Type (Typ) and then Is_Inline_Source;
-      Expr := Relocate_Node (N);
+      if Is_Optional_Type (Typ) then
+         Expr := Relocate_Node (N);
+
+      elsif not Is_Overloaded (N) then
+         Source_Typ := Base_Type (Etype (N));
+         Expr       := Relocate_Node (N);
+
+      --  The interpretation of N is chosen by a qualified expression
+
+      else
+         Source_Typ := Optional_Interp (Typ, N);
+         Expr       :=
+           Make_Qualified_Expression (Loc,
+             Subtype_Mark => New_Occurrence_Of (Source_Typ, Loc),
+             Expression   => Relocate_Node (N));
+      end if;
 
       --  Generate:
       --    (_h => True, _v => T'(N))
@@ -14616,7 +14857,7 @@ package body Optional_Objects is
       --  Generate:
       --    N._v
 
-      elsif Inline_Source then
+      elsif Is_Inline_Optional (Source_Typ) then
          Rewrite (N, Make_Inline_Value (Expr));
 
       --  Generate:
@@ -14718,7 +14959,17 @@ package body Optional_Objects is
 
       Mixed_Operands (N, Opt, Val);
       Resolve (Opt, Etype (Opt));
-      Resolve (Val, Optional_Value_Type (Etype (Opt)));
+
+      --  The operands of the predefined equality are of the base type of a
+      --  scalar type: a value outside of T is different from all those of T,
+      --  it does not fail a check.
+
+      if Is_Inline_Optional (Base_Type (Etype (Opt))) then
+         Resolve (Val, Base_Type (Optional_Value_Type (Etype (Opt))));
+      else
+         Resolve (Val, Optional_Value_Type (Etype (Opt)));
+      end if;
+
       Set_Etype (N, Base_Type (Typ));
 
       --  The operator is left in the tree and expanded later (see Expand_

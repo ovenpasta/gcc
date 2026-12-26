@@ -43,6 +43,7 @@ with Namet.Sp;       use Namet.Sp;
 with Nmake;          use Nmake;
 with Nlists;         use Nlists;
 with Opt;            use Opt;
+with Optional_Objects; use Optional_Objects;
 with Restrict;       use Restrict;
 with Rident;         use Rident;
 with Sem;            use Sem;
@@ -1209,8 +1210,13 @@ package body Sem_Aggr is
             when N_Assignment_Statement =>
                Typ := Etype (Name (Par));
 
+               --  GNAT extension (AI22-0152-1): likewise for a volatile object
+               --  that is a scalar optional, whose flag and value go together
+
                if not Is_Full_Access (Typ)
                  and then not Is_Full_Access_Object (Name (Par))
+                 and then not (Is_Inline_Optional (Base_Type (Typ))
+                                and then Is_Volatile_Object_Ref (Name (Par)))
                then
                   return False;
                end if;

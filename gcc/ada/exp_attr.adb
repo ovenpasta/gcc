@@ -773,6 +773,7 @@ package body Exp_Attr is
          Field_Nam : constant Name_Id   := Chars (Field_Id);
          Field_Typ : constant Entity_Id := Validated_View (Etype (Field_Id));
          Attr_Nam  : Name_Id;
+         Test      : Node_Id;
 
       begin
          --  Do not process internally-generated fields. Note that checking for
@@ -801,7 +802,7 @@ package body Exp_Attr is
                Attr_Nam := Name_Valid_Scalars;
             end if;
 
-            Evolve_Or_Else (Cond,
+            Test :=
               Make_Op_Not (Loc,
                 Right_Opnd =>
                   Make_Attribute_Reference (Loc,
@@ -811,7 +812,29 @@ package body Exp_Attr is
                           Unchecked_Convert_To (Rec_Typ,
                             New_Occurrence_Of (Obj_Id, Loc)),
                         Selector_Name => Make_Identifier (Loc, Field_Nam)),
-                    Attribute_Name => Attr_Nam)));
+                    Attribute_Name => Attr_Nam));
+
+            --  GNAT extension (AI22-0152-1): the value of a scalar optional
+            --  is meaningful only if its flag, the first component, is set.
+            --  Generate:
+
+            --    or else (Obj_Id._h and then not Obj_Id._v'Valid)
+
+            if Is_Inline_Optional (Base_Type (Rec_Typ))
+              and then Present (Cond)
+            then
+               Test :=
+                 Make_And_Then (Loc,
+                   Left_Opnd  =>
+                     Make_Selected_Component (Loc,
+                       Prefix        => New_Occurrence_Of (Obj_Id, Loc),
+                       Selector_Name =>
+                         Make_Identifier (Loc,
+                           Chars (First_Component (Base_Type (Rec_Typ))))),
+                   Right_Opnd => Test);
+            end if;
+
+            Evolve_Or_Else (Cond, Test);
          end if;
       end Validate_Field;
 

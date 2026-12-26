@@ -3125,9 +3125,9 @@ package body Sem_Type is
 
            --  GNAT extension (AI22-0152-1): "null or T" is an anonymous type
            --  whose place of declaration is internal, and that cannot be
-           --  named in a use type clause.
+           --  named in a use type clause (see Sem_Ch4.Find_Optional_Equality).
 
-           or else Is_Optional_Type (Typ);
+           or else (Optional_Equality_Visible and then Is_Optional_Type (Typ));
       end if;
    end Is_Visible_Operator;
 

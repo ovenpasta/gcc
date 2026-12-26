@@ -2421,7 +2421,8 @@ package body Exp_Ch4 is
       --  scalar types (no equality function) or deep
 
       if Is_Inline_Optional (Base_Type (Full_Type)) then
-         return Make_Inline_Equality (Lhs, Rhs);
+         return
+           Make_Inline_Equality (Full_Type, Lhs, Rhs, Outer => Outer_Type);
 
       elsif Is_Optional_Wrapper (Full_Type) then
          return Make_Optional_Equality_Call (Full_Type, Lhs, Rhs);

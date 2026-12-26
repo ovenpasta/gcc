@@ -136,6 +136,11 @@ with Types; use Types;
 
 package Optional_Objects is
 
+   Optional_Equality_Visible : Boolean := False;
+   --  True while an equality that has no other interpretation is analyzed
+   --  with the operators of all the optional types visible, whatever the use
+   --  clauses (see Sem_Ch4.Find_Optional_Equality)
+
    function Analyze_Move_Attribute (N : Node_Id) return Boolean;
    --  Called by Sem_Attr.Analyze_Attribute for N, a reference to attribute
    --  Move (AI22-0164-3) without expressions, whose prefix has been
@@ -558,12 +563,18 @@ package Optional_Objects is
    --  legality may treat both forms alike.
 
    function Make_Inline_Equality
-     (Lhs, Rhs  : Node_Id;
-      Primitive : Boolean := False) return Node_Id;
-   --  Build the equality of Lhs and Rhs, of an inline wrapper type, which
-   --  must be free of side effects (they are copied):
+     (Typ       : Entity_Id;
+      Lhs, Rhs  : Node_Id;
+      Primitive : Boolean   := False;
+      Outer     : Entity_Id := Empty) return Node_Id;
+   --  Build the equality of Lhs and Rhs, of the inline wrapper type Typ, which
+   --  must be free of side effects (they are copied) and may not have been
+   --  analyzed yet:
 
    --    Lhs._h = Rhs._h and then (not Lhs._h or else Lhs._v = Rhs._v)
+
+   --  A volatile operand is read once, into a constant. Outer is the type of
+   --  the enclosing objects if Lhs and Rhs are components of them.
 
    --  If Primitive (a direct comparison of two optionals), _v is compared
    --  with the user-defined primitive "=" of its type if there is one;
@@ -655,12 +666,19 @@ package Optional_Objects is
    --  Given an optional wrapper type W, return the type designated by its
    --  component (the full view if available).
 
-   function Optional_Conversion_OK (Typ : Entity_Id; N : Node_Id)
-     return Boolean;
+   function Optional_Conversion_OK
+     (Typ            : Entity_Id;
+      N              : Node_Id;
+      Overloaded_Val : Boolean := False) return Boolean;
    --  True if expression N, which has been analyzed and could not be resolved
    --  with type Typ, can be converted to Typ by Resolve_Optional_Conversion:
    --  Typ is an optional wrapper type and N is of its designated type, or
-   --  the reverse. If N is overloaded, one of its interpretations must be.
+   --  the reverse. If N is overloaded and Typ is an optional wrapper type,
+   --  one of its interpretations must be. If N is overloaded and Typ is not an
+   --  optional wrapper type, return False unless Overloaded_Val is True (it
+   --  is when there is no other possibility, so that no call that is legal
+   --  otherwise becomes ambiguous), and exactly one of the optional types of N
+   --  must be convertible to Typ.
 
    function Optional_Rewritten_Operand (N : Node_Id) return Node_Id;
    --  If N is the result of the rewriting of an expression E during its
