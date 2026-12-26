@@ -4486,6 +4486,58 @@ package body Optional_Objects is
       end loop;
    end Finalize_Declare_Expression_Objects;
 
+   ----------------------------
+   -- Evaluate_Optional_Name --
+   ----------------------------
+
+   procedure Evaluate_Optional_Name (N : Node_Id) is
+      Expr : Node_Id;
+
+   begin
+      case Nkind (N) is
+         when N_Explicit_Dereference =>
+            if Is_Optional_Dereference (N) then
+               Evaluate_Optional_Name (Prefix (N));
+            else
+               Force_Evaluation (Prefix (N));
+            end if;
+
+         when N_Indexed_Component =>
+            Evaluate_Optional_Name (Prefix (N));
+            Expr := First (Expressions (N));
+            while Present (Expr) loop
+               Force_Evaluation (Expr);
+               Next (Expr);
+            end loop;
+
+         when N_Slice =>
+            Evaluate_Optional_Name (Prefix (N));
+            Expr := Discrete_Range (N);
+
+            if Nkind (Expr) = N_Subtype_Indication then
+               Expr := Range_Expression (Constraint (Expr));
+            end if;
+
+            if Nkind (Expr) = N_Range then
+               Force_Evaluation (Low_Bound  (Expr));
+               Force_Evaluation (High_Bound (Expr));
+            end if;
+
+         when N_Selected_Component =>
+            Evaluate_Optional_Name (Prefix (N));
+
+         when N_Expression_With_Actions
+            | N_Qualified_Expression
+            | N_Type_Conversion
+            | N_Unchecked_Type_Conversion
+         =>
+            Evaluate_Optional_Name (Expression (N));
+
+         when others =>
+            null;
+      end case;
+   end Evaluate_Optional_Name;
+
    ----------------------
    -- Existing_Wrapper --
    ----------------------
