@@ -4584,6 +4584,10 @@ package body Sem_Ch8 is
       end if;
       E := Base_Type (Entity (Id));
 
+      --  GNAT extension (AI22-0152-1)
+
+      Add_Optional_Use_Clause (N);
+
       --  There are many cases where a use_type_clause may be reanalyzed due to
       --  manipulation of the scope stack so we much guard against those cases
       --  here, otherwise, we must add the new use_type_clause to the previous
@@ -10437,6 +10441,7 @@ package body Sem_Ch8 is
             if Check_Unreferenced
               and then Comes_From_Source (Curr)
               and then not Is_Effective_Use_Clause (Curr)
+              and then not Has_Effective_Optional_Use (Curr)
               and then not In_Instance
               and then not In_Inlined_Body
             then
@@ -11152,18 +11157,6 @@ package body Sem_Ch8 is
       if Ekind (T) = E_Incomplete_Type then
          Error_Msg_N ("premature usage of incomplete type", Id);
 
-      --  GNAT extension (AI22-0152-1): the operators of the hidden type of
-      --  the values of T would remain invisible (they are those of a subtype
-      --  "not null T", which is accepted).
-
-      elsif Is_Inline_Optional (T)
-        and then Present (Declared_Optional_Type (T))
-        and then not In_Instance
-      then
-         Error_Msg_N
-           ("use type clause is not yet supported for a type that includes "
-            & "null", Id);
-
       elsif In_Open_Scopes (Scope (T)) then
          null;
 
@@ -11269,6 +11262,11 @@ package body Sem_Ch8 is
         and then not Spec_Reloaded_For_Body
         and then not In_Instance
         and then not In_Inlined_Body
+
+        --  Nor for a clause made by Add_Optional_Use_Clause
+
+        and then (Comes_From_Source (Parent (Id))
+                   or else not Optional_Objects_Used)
       then
          --  The type already has a use clause
 

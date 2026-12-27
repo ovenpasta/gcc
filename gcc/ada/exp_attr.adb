@@ -2525,7 +2525,13 @@ package body Exp_Attr is
       --  (see Optional_Objects.Check_Optional_Attribute), raise Program_Error
       --  in instances.
 
-      if Unsupported_Optional_Attribute (N) then
+      if Is_Optional_Image_Or_Value (N)
+        and then Id not in Attribute_Wide_Value | Attribute_Wide_Wide_Value
+      then
+         Expand_Optional_Image_Or_Value (N);
+         return;
+
+      elsif Unsupported_Optional_Attribute (N) then
          if Is_Procedure_Attribute_Name (Attribute_Name (N)) then
             Rewrite (N,
               Make_Raise_Statement (Loc,
@@ -8662,7 +8668,10 @@ package body Exp_Attr is
                Make_Function_Call (Loc,
                  Name =>
                    New_Occurrence_Of
-                     (RTE (if Is_User_Defined_Enumeration_Type (Typ)
+                     (RTE (if Is_User_Defined_Enumeration_Type
+                                (if Is_Optional_Image_Or_Value (N)
+                                 then Optional_Value_Type (Typ)
+                                 else Typ)
                            then RE_Enum_Wide_String_To_String
                            else RE_Wide_String_To_String), Loc),
 
@@ -8696,7 +8705,10 @@ package body Exp_Attr is
                Make_Function_Call (Loc,
                  Name                   =>
                    New_Occurrence_Of
-                     (RTE (if Is_User_Defined_Enumeration_Type (Typ)
+                     (RTE (if Is_User_Defined_Enumeration_Type
+                                (if Is_Optional_Image_Or_Value (N)
+                                 then Optional_Value_Type (Typ)
+                                 else Typ)
                            then RE_Enum_Wide_Wide_String_To_String
                            else RE_Wide_Wide_String_To_String), Loc),
 

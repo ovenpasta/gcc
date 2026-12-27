@@ -115,9 +115,13 @@
 --  Optional_Wrapper denotes T): "not null T" is TNV, and "null or (subtype of
 --  TNV)" is a subtype of T, with all that is said above. The enumeration
 --  literals belong to TNV. The user must never see TNV (see Errout), nor lose
---  what is specified for T: aspects, representation clauses, pragmas, use type
---  clauses and most attributes are rejected. Sem_Aux.Declared_Optional_Type
---  returns T for a subtype of T or of TNV.
+--  what is specified for T: aspects, representation clauses, pragmas and some
+--  attributes are rejected. Sem_Aux.Declared_Optional_Type returns T for a
+--  subtype of T or of TNV.
+
+--  The attributes of a subtype null or V that concern its values, such as
+--  First or Succ, are those of V (Use_Optional_Value_Prefix), and a use type
+--  clause for it also applies to V (Add_Optional_Use_Clause).
 
 --  Supported for now: scalar subtypes, nonlimited record and array types,
 --  specific tagged types (not class-wide, interface or abstract types), and
@@ -172,6 +176,15 @@ package Optional_Objects is
    --  True while an equality that has no other interpretation is analyzed
    --  with the operators of all the optional types visible, whatever the use
    --  clauses (see Sem_Ch4.Find_Optional_Equality)
+
+   procedure Add_Optional_Use_Clause (N : Node_Id);
+   --  Called by Sem_Ch8.Analyze_Use_Type for use type clause N, whose subtype
+   --  mark has been analyzed. For the user, "null or V" and V are subtypes of
+   --  the same type, and so are T and "not null T" if T is declared with a null
+   --  inclusion. If the mark denotes null or V, insert after N the same clause
+   --  for V, which the caller of Analyze_Use_Type then analyzes, and if it
+   --  denotes "not null T", the same clause for T. (The equality of null or V,
+   --  V being declared without a null inclusion, needs no use clause.)
 
    function Analyze_Move_Attribute (N : Node_Id) return Boolean;
    --  Called by Sem_Attr.Analyze_Attribute for N, a reference to attribute
@@ -679,6 +692,12 @@ package Optional_Objects is
    --       Lhs := Tmp;                    --  standard protocol
    --    end;                              --  Tmp is finalized
 
+   procedure Expand_Optional_Image_Or_Value (N : Node_Id);
+   --  Expand attribute reference N, for which Is_Optional_Image_Or_Value is
+   --  True, and which is not Wide_Value nor Wide_Wide_Value (which are first
+   --  expanded into Value by Exp_Attr). The image of null is "NULL", and null
+   --  is the value of the strings that match "null", ignoring the case.
+
    procedure Expand_Optional_Equality (N : Node_Id);
    --  Expand node N, an equality operator whose operands are of an optional
    --  wrapper type, possibly with one null operand.
@@ -707,6 +726,10 @@ package Optional_Objects is
    --  form, an if or case expression or an expression with actions), where
    --  the expansion (for example the regions of the interference check) may
    --  have moved calls
+
+   function Has_Effective_Optional_Use (N : Node_Id) return Boolean;
+   --  True if the use clause that Add_Optional_Use_Clause has inserted after
+   --  use clause N is effective: N has an effect, although it is not marked
 
    function Has_Inherited_Optional (Subp : Entity_Id) return Boolean;
    --  True if Subp is inherited and its result or one of its formals is of the
@@ -842,6 +865,14 @@ package Optional_Objects is
    function Is_Deferred_Derivation (Derived_Type : Entity_Id) return Boolean;
    --  True if the derivation of the subprograms of Derived_Type has been
    --  deferred and has begun (see Defer_Derivation).
+
+   function Is_Optional_Image_Or_Value (N : Node_Id) return Boolean;
+   --  True if N is a reference to an image or value attribute (Image, Value and
+   --  their wide variants) whose prefix denotes an inline optional subtype,
+   --  without predicate of its own. The prefix is not replaced by the subtype
+   --  of the values (see Use_Optional_Value_Prefix), as null is a value too.
+   --  False for the actual of a generic formal type, whose image attributes
+   --  are not supported yet (see Unsupported_Optional_Attribute).
 
    function Is_Optional_Primitive_Of
      (T    : Entity_Id;
@@ -1470,5 +1501,14 @@ package Optional_Objects is
    --  If Validated, Actual may also be the variable made for a validity check
    --  of the value (Checks.Insert_Valid_Check), whose copy back to the copy of
    --  the object is made by Exp_Ch6.Expand_Actuals.
+
+   function Use_Optional_Value_Prefix (N : Node_Id) return Boolean;
+   --  Called by Sem_Attr.Analyze_Attribute for attribute reference N, whose
+   --  prefix and expressions have been analyzed. If the prefix denotes a scalar
+   --  optional subtype "null or V", and the attribute describes or operates on
+   --  the values of V (First, Succ, Pos..., also Base in T'Base'First), make
+   --  the prefix denote V and return True. N is then processed as V'Attr (X): a
+   --  null check applies to X, and N is static if V'Attr (X) is. Otherwise, or
+   --  if the subtype has a predicate of its own, return False.
 
 end Optional_Objects;
