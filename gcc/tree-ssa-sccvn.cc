@@ -2630,6 +2630,7 @@ vn_nary_build_or_lookup_1 (gimple_match_op *res_op, bool insert,
 	  /* Also do not link it into the undo chain.  */
 	  last_inserted_nary = vno1->next;
 	  vno1->next = (vn_nary_op_t)(void *)-1;
+	  vno1->unwind_to = NULL;
 	}
       if (dump_file && (dump_flags & TDF_DETAILS))
 	{
@@ -8722,8 +8723,12 @@ do_unwind (unwind_state *to, rpo_elim &avail)
       vn_nary_op_t *slot;
       slot = valid_info->nary->find_slot_with_hash
 	(last_inserted_nary, last_inserted_nary->hashcode, NO_INSERT);
+      /* A value that was inserted by vn_nary_build_or_lookup_1 over this
+	 predicated entry is not in the undo chain and stays.  */
+      if (*slot != last_inserted_nary)
+	;
       /* Predication causes the need to restore previous state.  */
-      if ((*slot)->unwind_to)
+      else if ((*slot)->unwind_to)
 	*slot = (*slot)->unwind_to;
       else
 	valid_info->nary->clear_slot (slot);
