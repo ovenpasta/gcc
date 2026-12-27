@@ -1407,6 +1407,17 @@ package body Exp_Aggr is
                then
                   null;
 
+               --  GNAT extension (AI22-0152-1): a value or null converted to
+               --  an optional subtype with a predicate. The assignment to the
+               --  component analyzes and checks it, as for an iterated
+               --  component association: it would not be checked if it was
+               --  built in place.
+
+               elsif Is_Optional_Wrapper (Comp_Typ)
+                 and then Predicate_Enabled (Comp_Typ)
+               then
+                  null;
+
                --  For mutably tagged class-wide type components that have an
                --  initializing qualified expression, the expression must be
                --  analyzed and resolved using the type of the qualified
@@ -9370,6 +9381,16 @@ package body Exp_Aggr is
 
       else
          Aggr_Code := Build_Record_Aggr_Code (N, Typ, Target);
+      end if;
+
+      --  GNAT extension (AI22-0152-1): the default value of a component of an
+      --  optional subtype with a predicate
+
+      if Is_Optional_Wrapper (Typ)
+        and then Predicate_Enabled (Typ)
+        and then Inside_Init_Proc
+      then
+         Append_To (Aggr_Code, Make_Default_Predicate_Check (Target, Typ));
       end if;
 
       --  Save the last assignment statement associated with the aggregate

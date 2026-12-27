@@ -835,6 +835,15 @@ package Optional_Objects is
    --  Wrapper) or inline (Is_Inline_Optional). Only name resolution and
    --  legality may treat both forms alike.
 
+   function Make_Default_Predicate_Check
+     (Target : Node_Id;
+      Typ    : Entity_Id) return Node_Id;
+   --  Target denotes a component whose value, of optional subtype Typ held in
+   --  a block, has just been built in place by an initialization procedure.
+   --  Return the check of the predicate of Typ. If it fails, the value is
+   --  released, as the initialization procedure does not finalize the
+   --  component yet.
+
    function Make_Inherited_Actual_Checks
      (Ref  : Node_Id;
       Typ  : Entity_Id;
