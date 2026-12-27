@@ -1093,6 +1093,13 @@ package body Optional_Objects is
    ----------------------------------
 
    procedure Build_Pending_Wrapper_Bodies (Typ : Entity_Id) is
+      procedure Append_Invariant_Bodies;
+      --  Move the bodies of the invariant procedures of Typ to the end of its
+      --  freeze actions. They have been appended at the end of the package
+      --  specification, but may pass the object for a parameter null or Typ:
+      --  the wrapper must be frozen, and have its Finalize_Address procedure,
+      --  when they are analyzed.
+
       function Is_Last_View return Boolean;
       --  Return False if Typ is a private type whose full view is frozen by
       --  another freeze node: the bodies are built there. Otherwise no view
@@ -1100,6 +1107,40 @@ package body Optional_Objects is
       --  from a private type may share the freeze node of Typ, be only an
       --  underlying full view, or not exist at all (if the full view of the
       --  parent is tagged, see Sem_Ch3.Build_Derived_Private_Type).
+
+      -----------------------------
+      -- Append_Invariant_Bodies --
+      -----------------------------
+
+      procedure Append_Invariant_Bodies is
+         Acts   : constant List_Id := Actions (Freeze_Node (Typ));
+         Act    : Node_Id := First (Acts);
+         Bodies : constant List_Id := New_List;
+         Next_N : Node_Id;
+         Spec   : Entity_Id;
+
+      begin
+         while Present (Act) loop
+            Next_N := Next (Act);
+
+            if Nkind (Act) = N_Subprogram_Body then
+               Spec := Corresponding_Spec (Act);
+
+               if Present (Spec)
+                 and then Ekind (Spec) = E_Procedure
+                 and then (Is_Invariant_Procedure (Spec)
+                            or else Is_Partial_Invariant_Procedure (Spec))
+               then
+                  Remove (Act);
+                  Append (Act, Bodies);
+               end if;
+            end if;
+
+            Act := Next_N;
+         end loop;
+
+         Append_List (Bodies, Acts);
+      end Append_Invariant_Bodies;
 
       ------------------
       -- Is_Last_View --
@@ -1157,6 +1198,7 @@ package body Optional_Objects is
         and then not In_Ignored_Ghost_Scope (W)
       then
          Append_Freeze_Actions (Typ, Make_Wrapper_Bodies (W));
+         Append_Invariant_Bodies;
       end if;
 
       --  Typ is an optional wrapper whose bodies are not built yet (they
