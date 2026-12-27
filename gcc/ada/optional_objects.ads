@@ -642,6 +642,10 @@ package Optional_Objects is
    --  object, i.e. one of its prefixes (or N itself) is the dereference
    --  P._p.all of an optional object P (see Is_Optional_Dereference).
 
+   function Has_Optional_Invariants (Typ : Entity_Id) return Boolean;
+   --  True if Typ is an optional type null or T and T has invariants (also
+   --  through its components, once it is frozen).
+
    procedure Hoist_Optional_Indexes (N : Node_Id);
    --  N is an indexed component whose prefix and index expressions have been
    --  resolved, or a slice whose prefix and range have been analyzed but not
@@ -707,6 +711,15 @@ package Optional_Objects is
    --  the call, with the pins that protect the actual, would end with the
    --  renaming, before the body runs. (Back-end inlining is not affected:
    --  the call and its region remain in the expanded code.)
+
+   function Is_Component_Invariant_Type (Typ : Entity_Id) return Boolean;
+   --  Typ is the full view of a private type that has invariants, at the end
+   --  of the private part of its package. Return True if it only has them
+   --  through its components and is not frozen yet (see Propagate_Optional_
+   --  Invariants). There is no expression to be resolved then, and the body of
+   --  the invariant procedure must be built when Typ is frozen, after the
+   --  types of its components: it is only known then which ones have
+   --  invariants.
 
    function Is_Distributed_Assignment (N : Node_Id) return Boolean;
    --  True if assignment statement N is one of the assignments of the
@@ -779,6 +792,18 @@ package Optional_Objects is
    --  that comes from a subprogram of the ancestor. Return the statements that
    --  check, if the value is not null, that it belongs to D (its range and
    --  predicate). Copies of Ref are used.
+
+   function Make_Optional_Invariant_Check
+     (Ref : Node_Id;
+      Typ : Entity_Id) return Node_Id;
+   --  Called by Exp_Util.Build_Invariant_Procedure_Body. Ref denotes, without
+   --  side effects, a component of type Typ of the object whose invariants
+   --  are checked, and Has_Optional_Invariants (Typ) is True. Return the check
+   --  of the invariants of its value, or Empty if they are ignored:
+
+   --    if Ref._p /= null then     --  Ref._h for an inline wrapper
+   --       <T>Invariant (Ref._p.all);
+   --    end if;
 
    function Make_Optional_Subtype_Checks
      (Ref       : Node_Id;
@@ -1012,6 +1037,15 @@ package Optional_Objects is
    --  Process subtype indication Ind, preceded by "null or", in Context (see
    --  Legal_Null_Inclusion): unless already done, check its legality and on
    --  success rewrite it as a reference to the optional wrapper of its type.
+
+   function Propagate_Optional_Invariants (Typ : Entity_Id) return Boolean;
+   --  Called by Freeze for the type Typ of a component of a record or array
+   --  type that is being frozen. If Typ is null or T, return True if T has
+   --  invariants, which are then part of those of the enclosing type, as for a
+   --  component of type T. The latter would be frozen first, whereas T may
+   --  not be frozen yet if the component is optional (for example mutually
+   --  recursive types): T is then given in advance the flag and the
+   --  declaration of the invariant procedure that its components call for.
 
    function Pin_Adjusted_Parts
      (Typ   : Entity_Id;

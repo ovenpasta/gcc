@@ -490,6 +490,10 @@ package body Optional_Objects is
    --  units of the library (see Is_Safe_Run_Time_Entity), and by Type_May_
    --  Run_User_Code.
 
+   function Invariant_Value_Type (W : Entity_Id) return Entity_Id;
+   --  The base type of the values of optional type W, whose invariants are to
+   --  be checked: its full view for an incomplete type.
+
    function Is_Passed_By_Copy (F : Entity_Id) return Boolean;
    --  True if formal F is of mode in, of an elementary type, and is known to
    --  be passed by copy: its value is then read before the call, and no
@@ -7369,6 +7373,17 @@ package body Optional_Objects is
       end loop;
    end Has_Optional_Dereference;
 
+   -----------------------------
+   -- Has_Optional_Invariants --
+   -----------------------------
+
+   function Has_Optional_Invariants (Typ : Entity_Id) return Boolean is
+   begin
+      return Null_Inclusions_Used
+        and then Is_Optional_Type (Typ)
+        and then Has_Invariants (Invariant_Value_Type (Typ));
+   end Has_Optional_Invariants;
+
    -------------------
    -- Has_Pin_Shape --
    -------------------
@@ -8115,6 +8130,33 @@ package body Optional_Objects is
       Search (Par);
       return Found;
    end Is_Child_Of;
+
+   --------------------------
+   -- Invariant_Value_Type --
+   --------------------------
+
+   function Invariant_Value_Type (W : Entity_Id) return Entity_Id is
+      T : constant Entity_Id := Base_Type (Optional_Value_Type (W));
+
+   begin
+      if Is_Incomplete_Type (T) and then Present (Full_View (T)) then
+         return Base_Type (Full_View (T));
+      else
+         return T;
+      end if;
+   end Invariant_Value_Type;
+
+   ---------------------------------
+   -- Is_Component_Invariant_Type --
+   ---------------------------------
+
+   function Is_Component_Invariant_Type (Typ : Entity_Id) return Boolean is
+   begin
+      return Null_Inclusions_Used
+        and then not Is_Frozen (Typ)
+        and then not Has_Inherited_Invariants (Typ)
+        and then No (Get_Pragma (Typ, Pragma_Invariant));
+   end Is_Component_Invariant_Type;
 
    --------------------------
    -- Is_Convertible_Value --
@@ -11334,6 +11376,50 @@ package body Optional_Objects is
           Parameter_Associations => New_List (Lhs, Rhs));
    end Make_Optional_Equality_Call;
 
+   -----------------------------------
+   -- Make_Optional_Invariant_Check --
+   -----------------------------------
+
+   function Make_Optional_Invariant_Check
+     (Ref : Node_Id;
+      Typ : Entity_Id) return Node_Id
+   is
+      Loc     : constant Source_Ptr := Sloc (Ref);
+      Proc_Id : constant Entity_Id  :=
+                  Invariant_Procedure (Invariant_Value_Type (Typ));
+      Cond    : Node_Id;
+      Val     : Node_Id;
+
+   begin
+      --  As for a component of type T, the procedure does not exist if the
+      --  expander is not active, and has a null body if the invariants are
+      --  ignored.
+
+      if No (Proc_Id) or else Has_Null_Body (Proc_Id) then
+         return Empty;
+      end if;
+
+      if Is_Inline_Optional (Typ) then
+         Cond := Make_Inline_Has (New_Copy_Tree (Ref));
+         Val  := Make_Inline_Value (Ref, Checked => False);
+
+      else
+         Cond :=
+           Make_Op_Ne (Loc,
+             Left_Opnd  => Make_Component_Ref (New_Copy_Tree (Ref)),
+             Right_Opnd => Make_Null (Loc));
+         Val  := Make_Designated_Ref (Ref);
+      end if;
+
+      return
+        Make_If_Statement (Loc,
+          Condition       => Cond,
+          Then_Statements => New_List (
+            Make_Procedure_Call_Statement (Loc,
+              Name                   => New_Occurrence_Of (Proc_Id, Loc),
+              Parameter_Associations => New_List (Val))));
+   end Make_Optional_Invariant_Check;
+
    -------------------------------
    -- Make_Optional_Null_Checks --
    -------------------------------
@@ -13604,6 +13690,133 @@ package body Optional_Objects is
          Hoisted := True;
       end if;
    end Order_Optional_Default;
+
+   -----------------------------------
+   -- Propagate_Optional_Invariants --
+   -----------------------------------
+
+   function Propagate_Optional_Invariants (Typ : Entity_Id) return Boolean is
+      Visited : Elist_Id := No_Elist;
+      --  The types whose components have been examined
+
+      function Checked_Type (Comp_Typ : Entity_Id) return Entity_Id is
+        (if Is_Optional_Type (Comp_Typ) then Invariant_Value_Type (Comp_Typ)
+         else Base_Type (Comp_Typ));
+      --  The base type whose invariants are checked for a component of type
+      --  Comp_Typ.
+
+      function Freezing_Done (T : Entity_Id) return Boolean;
+      --  True if the freeze node of T has been expanded, or if T is frozen and
+      --  has none: the body of an invariant procedure would not be built any
+      --  more, so that the invariant flag of T is final. This is not the case
+      --  yet for a type that is frozen after its components, which may well be
+      --  those that are being frozen now, although Is_Frozen is already set.
+
+      function Reaches (T : Entity_Id) return Boolean;
+      --  True if base type T has invariants, or if its freezing is not done
+      --  yet and it will have some because of its components.
+
+      -------------------
+      -- Freezing_Done --
+      -------------------
+
+      function Freezing_Done (T : Entity_Id) return Boolean is
+        (Is_Frozen (T)
+          and then (not Has_Delayed_Freeze (T)
+                     or else (Present (Freeze_Node (T))
+                               and then Analyzed (Freeze_Node (T)))));
+
+      -------------
+      -- Reaches --
+      -------------
+
+      function Reaches (T : Entity_Id) return Boolean is
+         Comp : Entity_Id;
+         U    : constant Entity_Id := Underlying_Type (T);
+
+      begin
+         if Has_Invariants (T) then
+            return True;
+
+         elsif No (U) then
+            return False;
+
+         elsif Has_Invariants (U) then
+            return True;
+
+         elsif Freezing_Done (U)
+           or else (Present (Visited) and then Contains (Visited, U))
+         then
+            return False;
+         end if;
+
+         Append_New_Elmt (U, To => Visited);
+
+         if Is_Array_Type (U) then
+            return Reaches (Checked_Type (Component_Type (U)));
+
+         elsif Is_Record_Type (U) then
+
+            --  The same components as in Freeze.Freeze_Record_Type
+
+            Comp := First_Component (U);
+            while Present (Comp) loop
+               if Comes_From_Source (Comp)
+                 and then Reaches (Checked_Type (Etype (Comp)))
+               then
+                  return True;
+               end if;
+
+               Next_Component (Comp);
+            end loop;
+         end if;
+
+         return False;
+      end Reaches;
+
+      --  Local variables
+
+      T : Entity_Id;
+
+   --  Start of processing for Propagate_Optional_Invariants
+
+   begin
+      if not Null_Inclusions_Used
+        or else GNATprove_Mode
+        or else not Is_Optional_Type (Typ)
+      then
+         return False;
+      end if;
+
+      T := Invariant_Value_Type (Typ);
+
+      if Has_Invariants (T) then
+         return True;
+
+      elsif not Expander_Active
+        or else Inside_A_Generic
+        or else not Reaches (T)
+      then
+         return False;
+      end if;
+
+      --  T may be private. Its invariant procedure is called by that of the
+      --  enclosing type, whose body may be built before T is frozen.
+
+      T := Base_Type (Underlying_Type (T));
+
+      if not Has_Invariants (T) then
+         Set_Has_Own_Invariants (T);
+      end if;
+
+      if No (Invariant_Procedure (T)) then
+         Push_Scope (Scope (T));
+         Build_Invariant_Procedure_Declaration (T);
+         Pop_Scope;
+      end if;
+
+      return True;
+   end Propagate_Optional_Invariants;
 
    ---------------------
    -- Pin_Dereference --

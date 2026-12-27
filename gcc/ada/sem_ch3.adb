@@ -2463,6 +2463,12 @@ package body Sem_Ch3 is
                        or else Present (Underlying_Full_View (Typ)))
                     and then Has_Private_Declaration (Typ)
                     and then Has_Invariants (Typ)
+
+                    --  GNAT extension (AI22-0152-1): not for a type that is
+                    --  given invariants by its components before its freezing
+
+                    and then not (Optional_Objects_Used
+                                   and then Is_Component_Invariant_Type (Typ))
                   then
                      Build_Invariant_Procedure_Body (Typ);
                   end if;

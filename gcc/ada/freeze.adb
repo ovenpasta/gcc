@@ -45,6 +45,7 @@ with Namet;          use Namet;
 with Nlists;         use Nlists;
 with Nmake;          use Nmake;
 with Opt;            use Opt;
+with Optional_Objects; use Optional_Objects;
 with Restrict;       use Restrict;
 with Rident;         use Rident;
 with Rtsfind;        use Rtsfind;
@@ -3692,7 +3693,12 @@ package body Freeze is
             --  that the procedure can be used to check the array type
             --  invariants if any.
 
-            if Has_Invariants (Ctyp)
+            --  GNAT extension (AI22-0152-1): likewise for the values of
+            --  optional components.
+
+            if (Has_Invariants (Ctyp)
+                 or else (Optional_Objects_Used
+                           and then Propagate_Optional_Invariants (Ctyp)))
               and then not GNATprove_Mode
             then
                Set_Has_Own_Invariants (Arr);
@@ -5976,9 +5982,15 @@ package body Freeze is
                --  invariant procedure, so that the procedure can be used to
                --  check the recordy type invariants if any.
 
+               --  GNAT extension (AI22-0152-1): likewise for the value of an
+               --  optional component.
+
                if Comes_From_Source (Comp)
-                 and then Has_Invariants (Etype (Comp))
-                   and then not GNATprove_Mode
+                 and then (Has_Invariants (Etype (Comp))
+                            or else (Optional_Objects_Used
+                                      and then Propagate_Optional_Invariants
+                                                 (Etype (Comp))))
+                 and then not GNATprove_Mode
                then
                   Set_Has_Own_Invariants (Rec);
                end if;
