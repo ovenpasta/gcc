@@ -12749,6 +12749,12 @@ package body Sem_Prag is
          return;
       end if;
 
+      --  GNAT extension (AI22-0152-1)
+
+      if Unsupported_Optional_Pragma (N) then
+         return;
+      end if;
+
       --  Here to start processing for recognized pragma
 
       Pname := Original_Aspect_Pragma_Name (N);

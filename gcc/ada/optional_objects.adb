@@ -110,6 +110,15 @@ package body Optional_Objects is
    --  type Typ, named Nam, and return it. There are no subprograms: the type
    --  is a plain record, not controlled.
 
+   function Make_Inline_Definition
+     (Typ : Entity_Id;
+      Loc : Source_Ptr) return Node_Id;
+   --  Return the type definition of the inline wrapper of Typ:
+   --    record
+   --       _h : Boolean := False;
+   --       _v : Typ;
+   --    end record
+
    function Is_Inline_Candidate (Typ : Entity_Id) return Boolean;
    --  True if null or Typ is represented by an inline wrapper, i.e. Typ is a
    --  scalar type for every unit that can see it. A private type whose full
@@ -1764,57 +1773,12 @@ package body Optional_Objects is
       Loc  : Source_Ptr) return Entity_Id
    is
       W_Id   : constant Entity_Id := Make_Defining_Identifier (Loc, Nam);
-      W_Decl : Node_Id;
-
-      function Component
-        (Name    : String;
-         Subtyp  : Entity_Id;
-         Default : Node_Id) return Node_Id;
-      --  Build the declaration of a component
-
-      ---------------
-      -- Component --
-      ---------------
-
-      function Component
-        (Name    : String;
-         Subtyp  : Entity_Id;
-         Default : Node_Id) return Node_Id
-      is
-      begin
-         return
-           Make_Component_Declaration (Loc,
-             Defining_Identifier  =>
-               Make_Defining_Identifier (Loc, Name_Find (Name)),
-             Component_Definition =>
-               Make_Component_Definition (Loc,
-                 Aliased_Present    => False,
-                 Subtype_Indication => New_Occurrence_Of (Subtyp, Loc)),
-             Expression           => Default);
-      end Component;
-
-   --  Start of processing for Build_Inline_Wrapper
-
-   begin
-      --  Generate:
-      --    type TNI is record
-      --       _h : Boolean := False;
-      --       _v : T;
-      --    end record;
-
-      W_Decl :=
+      W_Decl : constant Node_Id :=
         Make_Full_Type_Declaration (Loc,
           Defining_Identifier => W_Id,
-          Type_Definition     =>
-            Make_Record_Definition (Loc,
-              Component_List =>
-                Make_Component_List (Loc,
-                  Component_Items => New_List (
-                    Component
-                      ("_h", Standard_Boolean,
-                       New_Occurrence_Of (Standard_False, Loc)),
-                    Component ("_v", Typ, Empty)))));
+          Type_Definition     => Make_Inline_Definition (Typ, Loc));
 
+   begin
       Insert_Before (Decl, W_Decl);
       Analyze (W_Decl);
 
@@ -3947,6 +3911,28 @@ package body Optional_Objects is
          return True;
       end if;
 
+      --  A type declared with a null inclusion: most attributes are those of
+      --  the type of its values.
+
+      if Is_Entity_Name (Prefix (N))
+        and then Present (Entity (Prefix (N)))
+        and then Is_Type (Entity (Prefix (N)))
+        and then Is_Inline_Optional (Entity (Prefix (N)))
+        and then Present (Declared_Optional_Type (Entity (Prefix (N))))
+        and then not In_Instance
+        and then Attr not in Attribute_Alignment
+                           | Attribute_Max_Size_In_Storage_Elements
+                           | Attribute_Object_Size
+                           | Attribute_Size
+                           | Attribute_Value_Size
+      then
+         Error_Msg_Name_1 := Attribute_Name (N);
+         Error_Msg_N
+           ("attribute % is not yet supported for a type that includes null",
+            N);
+         return False;
+      end if;
+
       case Attr is
          when Attribute_Access
             | Attribute_Unchecked_Access
@@ -4750,6 +4736,24 @@ package body Optional_Objects is
          end case;
       end loop;
    end Collect_Dependent_Names;
+
+   ----------------------------------------
+   -- Complete_Optional_Type_Declaration --
+   ----------------------------------------
+
+   procedure Complete_Optional_Type_Declaration (T : Entity_Id) is
+      V : Entity_Id;
+
+   begin
+      Set_Is_Inline_Optional (T);
+      V := Optional_Value_Type (T);
+
+      --  Any_Type after an error in the type definition
+
+      if V /= Any_Type then
+         Set_Optional_Wrapper (V, T);
+      end if;
+   end Complete_Optional_Type_Declaration;
 
    -------------------------------
    -- Complete_Optional_Wrapper --
@@ -11478,6 +11482,41 @@ package body Optional_Objects is
               Expression => Val)));
    end Make_Inline_Aggregate;
 
+   ----------------------------
+   -- Make_Inline_Definition --
+   ----------------------------
+
+   function Make_Inline_Definition
+     (Typ : Entity_Id;
+      Loc : Source_Ptr) return Node_Id
+   is
+      function Component
+        (Name    : String;
+         Subtyp  : Entity_Id;
+         Default : Node_Id) return Node_Id
+      is
+        (Make_Component_Declaration (Loc,
+           Defining_Identifier  =>
+             Make_Defining_Identifier (Loc, Name_Find (Name)),
+           Component_Definition =>
+             Make_Component_Definition (Loc,
+               Aliased_Present    => False,
+               Subtype_Indication => New_Occurrence_Of (Subtyp, Loc)),
+           Expression           => Default));
+      --  Build the declaration of a component
+
+   begin
+      return
+        Make_Record_Definition (Loc,
+          Component_List =>
+            Make_Component_List (Loc,
+              Component_Items => New_List (
+                Component
+                  ("_h", Standard_Boolean,
+                   New_Occurrence_Of (Standard_False, Loc)),
+                Component ("_v", Typ, Empty))));
+   end Make_Inline_Definition;
+
    --------------------------
    -- Make_Inline_Equality --
    --------------------------
@@ -14872,6 +14911,14 @@ package body Optional_Objects is
          return Scope_Within_Or_Same (Current_Scope, S);
       end In_Template_Of;
 
+      function Is_Wrapper_Entity (E : Entity_Id) return Boolean is
+        (Is_Optional_Type (E)
+          and then (Is_Internal (E) or else Declared_Optional_Type (E) = E));
+      --  True if E may replace the subtype mark of a null inclusion. This is
+      --  also the case of T, declared by "type T is null or range ..", for
+      --  "null or S", S being "not null T". A null inclusion written "null or
+      --  T" is an error, already reported in the template.
+
    --  Start of processing for Process_Null_Inclusion
 
    begin
@@ -14885,8 +14932,7 @@ package body Optional_Objects is
         and then Comes_From_Source (Ind)
         and then Present (Entity (Ind))
         and then Is_Type (Entity (Ind))
-        and then Is_Internal (Entity (Ind))
-        and then Is_Optional_Type (Entity (Ind))
+        and then Is_Wrapper_Entity (Entity (Ind))
         and then Is_Template_Entity (Entity (Ind))
         and then not In_Template_Of (Entity (Ind))
       then
@@ -14931,8 +14977,7 @@ package body Optional_Objects is
         and then Nkind (Ind) = N_Identifier
         and then Present (Entity (Ind))
         and then Is_Type (Entity (Ind))
-        and then Is_Internal (Entity (Ind))
-        and then Is_Optional_Type (Entity (Ind))
+        and then Is_Wrapper_Entity (Entity (Ind))
       then
          Rewrite (Ind, New_Occurrence_Of (Entity (Ind), Sloc (Ind)));
 
@@ -19814,6 +19859,80 @@ package body Optional_Objects is
       end if;
    end Undo_Inline_Check;
 
+   -------------------------------------
+   -- Split_Optional_Type_Declaration --
+   -------------------------------------
+
+   procedure Split_Optional_Type_Declaration (N : Node_Id) is
+      T    : constant Entity_Id  := Defining_Identifier (N);
+      Loc  : constant Source_Ptr := Sloc (T);
+      Prev : constant Entity_Id  := Current_Entity_In_Scope (T);
+
+      Asp    : Node_Id;
+      V_Decl : Node_Id;
+      V_Id   : Entity_Id;
+
+   begin
+      --  Two cases in which the null inclusion is ignored after the error
+
+      if GNATprove_Mode then
+         Error_Msg_N
+           ("null inclusion is not supported in formal verification mode", N);
+         Set_Null_Inclusion_Present (N, False);
+         return;
+
+      --  The null inclusions and the private operations of the partial view
+      --  are analyzed without knowing that T includes null.
+
+      elsif Present (Prev)
+        and then (Is_Private_Type (Prev) or else Is_Incomplete_Type (Prev))
+      then
+         Error_Msg_N
+           ("null inclusion is not yet supported in the completion of a "
+            & "private or incomplete type", T);
+         Set_Null_Inclusion_Present (N, False);
+         return;
+      end if;
+
+      if Present (Discriminant_Specifications (N)) then
+         Error_Msg_N
+           ("elementary or array type cannot have discriminants",
+            Defining_Identifier (First (Discriminant_Specifications (N))));
+         Set_Discriminant_Specifications (N, No_List);
+      end if;
+
+      --  Some aspects apply to the values and others to the objects. On the
+      --  wrong type of the two, they could be ignored without an error.
+
+      if Present (Aspect_Specifications (N)) then
+         Asp := First (Aspect_Specifications (N));
+         while Present (Asp) loop
+            Error_Msg_Name_1 := Chars (Identifier (Asp));
+            Error_Msg_N
+              ("aspect % is not yet supported for a type that includes null",
+               Asp);
+            Next (Asp);
+         end loop;
+
+         Set_Aspect_Specifications (N, No_List);
+      end if;
+
+      Null_Inclusions_Used := True;
+
+      V_Id :=
+        Make_Defining_Identifier (Loc, New_External_Name (Chars (T), "NV"));
+      V_Decl :=
+        Make_Full_Type_Declaration (Loc,
+          Defining_Identifier => V_Id,
+          Type_Definition     => Type_Definition (N));
+
+      Insert_Before (N, V_Decl);
+      Analyze (V_Decl);
+      Set_Is_Internal (V_Id);
+
+      Set_Type_Definition (N, Make_Inline_Definition (V_Id, Loc));
+   end Split_Optional_Type_Declaration;
+
    ------------------------------------
    -- Unsupported_Optional_Attribute --
    ------------------------------------
@@ -19849,6 +19968,153 @@ package body Optional_Objects is
         and then Has_Default_Optional_Part
                    (T, Get_Attribute_Id (Attribute_Name (N)));
    end Unsupported_Optional_Attribute;
+
+   ---------------------------------
+   -- Unsupported_Optional_Clause --
+   ---------------------------------
+
+   function Unsupported_Optional_Clause (Nam : Node_Id) return Boolean is
+   begin
+      if Is_Entity_Name (Nam)
+        and then Present (Entity (Nam))
+        and then Is_Type (Entity (Nam))
+        and then Is_Inline_Optional (Entity (Nam))
+        and then Present (Declared_Optional_Type (Entity (Nam)))
+      then
+         Error_Msg_N
+           ("representation clause is not yet supported for a type that "
+            & "includes null", Nam);
+         return True;
+      end if;
+
+      return False;
+   end Unsupported_Optional_Clause;
+
+   ---------------------------------
+   -- Unsupported_Optional_Pragma --
+   ---------------------------------
+
+   function Unsupported_Optional_Pragma (N : Node_Id) return Boolean is
+      Prag_Id : constant Pragma_Id := Get_Pragma_Id (N);
+
+      function Is_Reserved_Name (Arg : Node_Id) return Boolean;
+      --  True if the identifier in argument Arg is not the name of an entity,
+      --  but of a convention, a check or a form of alignment.
+
+      ----------------------
+      -- Is_Reserved_Name --
+      ----------------------
+
+      function Is_Reserved_Name (Arg : Node_Id) return Boolean is
+      begin
+         if Prag_Id not in Pragma_Component_Alignment
+                         | Pragma_Convention
+                         | Pragma_Convention_Identifier
+                         | Pragma_Export
+                         | Pragma_Import
+                         | Pragma_Interface
+                         | Pragma_Suppress
+                         | Pragma_Unsuppress
+         then
+            return False;
+
+         elsif Chars (Arg) = No_Name then
+            return Arg = First (Pragma_Argument_Associations (N));
+
+         else
+            return Chars (Arg) in Name_Convention | Name_Form;
+         end if;
+      end Is_Reserved_Name;
+
+      --  Local variables
+
+      Arg : Node_Id;
+      E   : Entity_Id;
+
+   --  Start of processing for Unsupported_Optional_Pragma
+
+   begin
+      if not Null_Inclusions_Used
+        or else Prag_Id in Pragma_Annotate
+                         | Pragma_Obsolescent
+                         | Pragma_Unmodified
+                         | Pragma_Unreferenced
+                         | Pragma_Unused
+                         | Pragma_Warnings
+      then
+         return False;
+      end if;
+
+      --  The identifiers in the following pragmas are not names of entities
+
+      if Prag_Id in Pragma_Assertion_Level
+                  | Pragma_Assertion_Policy
+                  | Pragma_Assume_No_Invalid_Values
+                  | Pragma_Check
+                  | Pragma_Check_Name
+                  | Pragma_Check_Policy
+                  | Pragma_Debug_Policy
+                  | Pragma_Default_Scalar_Storage_Order
+                  | Pragma_Elaboration_Checks
+                  | Pragma_Extensions_Allowed
+                  | Pragma_External_Name_Casing
+                  | Pragma_Ignore_Pragma
+                  | Pragma_Interrupt_State
+                  | Pragma_License
+                  | Pragma_List
+                  | Pragma_Locking_Policy
+                  | Pragma_Loop_Optimize
+                  | Pragma_Optimize
+                  | Pragma_Optimize_Alignment
+                  | Pragma_Overflow_Mode
+                  | Pragma_Partition_Elaboration_Policy
+                  | Pragma_Priority_Specific_Dispatching
+                  | Pragma_Profile
+                  | Pragma_Profile_Warnings
+                  | Pragma_Queuing_Policy
+                  | Pragma_Rename_Pragma
+                  | Pragma_Restriction_Warnings
+                  | Pragma_Restrictions
+                  | Pragma_SPARK_Mode
+                  | Pragma_Style_Checks
+                  | Pragma_System_Name
+                  | Pragma_Task_Dispatching_Policy
+                  | Pragma_Unevaluated_Use_Of_Old
+                  | Pragma_Validity_Checks
+                  | Pragma_Wide_Character_Encoding
+      then
+         return False;
+      end if;
+
+      --  The other pragmas with such an argument specify an aspect of the
+      --  type, whose name must be a direct name in the same declarative part
+      --  (or suppress checks, which has no effect in other scopes).
+
+      Arg := First (Pragma_Argument_Associations (N));
+      while Present (Arg) loop
+         if Nkind (Expression (Arg)) = N_Identifier
+           and then not Is_Reserved_Name (Arg)
+         then
+            E := Current_Entity_In_Scope (Expression (Arg));
+
+            if Present (E)
+              and then Is_Type (E)
+              and then Is_Inline_Optional (E)
+              and then Declared_Optional_Type (E) = E
+            then
+               Error_Msg_Name_1 := Pragma_Name (N);
+               Error_Msg_N
+                 ("pragma % is not yet supported for a type that includes "
+                  & "null", Expression (Arg));
+               return True;
+            end if;
+         end if;
+
+         Next (Arg);
+      end loop;
+
+      return False;
+   end Unsupported_Optional_Pragma;
 
    --------------------------------------
    -- Valid_Scalar_Optional_Conversion --

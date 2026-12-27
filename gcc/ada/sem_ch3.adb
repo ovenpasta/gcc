@@ -3227,6 +3227,17 @@ package body Sem_Ch3 is
    --  Start of processing for Analyze_Full_Type_Declaration
 
    begin
+      --  GNAT extension (AI22-0152-1): "type T is null or range 1 .. 5" is
+      --  replaced by the declarations of two types, unless this has been done
+      --  already (N is then a copy of an analyzed declaration).
+
+      if Null_Inclusion_Present (N) and then Nkind (Def) /= N_Record_Definition
+      then
+         Split_Optional_Type_Declaration (N);
+         Analyze_Full_Type_Declaration (N);
+         return;
+      end if;
+
       if Present (Aspect_Specifications (Parent (Def))) then
          declare
             Asp : Node_Id;
@@ -3544,6 +3555,9 @@ package body Sem_Ch3 is
 
       elsif Present (Optional_Wrapper (T)) then
          Complete_Optional_Wrapper (T, Empty);
+
+      elsif Null_Inclusion_Present (N) then
+         Complete_Optional_Type_Declaration (T);
       end if;
 
       --  Likewise, derive now the subprograms of a type D derived from a type
@@ -18102,6 +18116,16 @@ package body Sem_Ch3 is
          Error_Msg_N
            ("\the values would not be checked against its scalar subtype",
             Indic);
+
+      --  "type T is null or range 1 .. 5": the derived type would be a record
+      --  without the operations of an optional type (also a formal type).
+
+      elsif Present (Declared_Optional_Type (Parent_Type))
+        and then Is_Inline_Optional (Parent_Type)
+      then
+         Error_Msg_NE
+           ("derivation from & is not yet supported", Indic, Parent_Type);
+         Parent_Type := Any_Type;
 
       --  The derived type would be a record with the same pointer, copied
       --  without a call to Adjust: two objects would own the same value. In

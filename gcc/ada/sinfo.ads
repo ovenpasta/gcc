@@ -2138,7 +2138,10 @@ package Sinfo is
    --    part "null or", the counterpart of the null exclusion "not null"
    --    recorded by Null_Exclusion_Present; at most one of the two flags is
    --    set. Never set if the node has an access definition or an array
-   --    type definition instead.
+   --    type definition instead. Also present in N_Full_Type_Declaration, for
+   --    "type T is null or <scalar type definition>": the flag remains set
+   --    when the semantic analysis replaces the type definition by that of a
+   --    record (see Optional_Objects.Split_Optional_Type_Declaration).
 
    --  Original_Pragma
    --    When aspects with assertion level associations are transformed in to
@@ -2861,6 +2864,7 @@ package Sinfo is
       --  Defining_Identifier
       --  Incomplete_View
       --  Discriminant_Specifications (set to No_List if none)
+      --  Null_Inclusion_Present
       --  Type_Definition
       --  Discr_Check_Funcs_Built
 

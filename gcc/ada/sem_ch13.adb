@@ -49,6 +49,7 @@ with Namet;            use Namet;
 with Nlists;           use Nlists;
 with Nmake;            use Nmake;
 with Opt;              use Opt;
+with Optional_Objects; use Optional_Objects;
 with Par_SCO;          use Par_SCO;
 with Restrict;         use Restrict;
 with Rident;           use Rident;
@@ -6677,7 +6678,9 @@ package body Sem_Ch13 is
       Analyze (Nam);
       Ent := Entity (Nam);
 
-      if Rep_Item_Too_Early (Ent, N) then
+      if Rep_Item_Too_Early (Ent, N)
+        or else Unsupported_Optional_Clause (Nam)
+      then
          return;
       end if;
 
@@ -8668,6 +8671,7 @@ package body Sem_Ch13 is
 
       if Enumtype = Any_Type
         or else Rep_Item_Too_Early (Enumtype, N)
+        or else Unsupported_Optional_Clause (Ident)
       then
          return;
       else
@@ -9049,7 +9053,10 @@ package body Sem_Ch13 is
       Find_Type (Ident);
       Rectype := Entity (Ident);
 
-      if Rectype = Any_Type or else Rep_Item_Too_Early (Rectype, N) then
+      if Rectype = Any_Type
+        or else Rep_Item_Too_Early (Rectype, N)
+        or else Unsupported_Optional_Clause (Ident)
+      then
          return;
       else
          Rectype := Underlying_Type (Rectype);

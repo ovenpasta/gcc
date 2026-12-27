@@ -295,6 +295,7 @@ package body Ch3 is
       End_Labl         : Node_Id;
       Ident_Node       : Node_Id;
       Is_Derived_Iface : Boolean := False;
+      Null_Or_Present  : Boolean := False;
       Type_Loc         : Source_Ptr;
       Type_Start_Col   : Column_Number;
       Unknown_Dis      : Boolean;
@@ -396,6 +397,41 @@ package body Ch3 is
          Check_95_Keyword (Tok_Abstract, Tok_New);
       end if;
 
+      --  GNAT extension (AI22-0152-1): NULL OR before a type definition
+
+      if Null_Or_Follows then
+         declare
+            Null_Loc : constant Source_Ptr := Token_Ptr;
+
+         begin
+            Scan; -- past NULL
+            Scan; -- past OR
+            Error_Msg_GNAT_Extension ("null inclusion", Null_Loc);
+            Null_Or_Present := True;
+
+            if All_Extensions_Allowed
+              and then Token in Tok_Abstract
+                              | Tok_Access
+                              | Tok_Array
+                              | Tok_Interface
+                              | Tok_Limited
+                              | Tok_New
+                              | Tok_Not
+                              | Tok_Null
+                              | Tok_Private
+                              | Tok_Protected
+                              | Tok_Record
+                              | Tok_Synchronized
+                              | Tok_Tagged
+                              | Tok_Task
+            then
+               Error_Msg
+                 ("`NULL OR` is not yet supported before a type definition "
+                  & "that is not scalar", Null_Loc);
+            end if;
+         end;
+      end if;
+
       --  Check cases of misuse of ABSTRACT
 
       if Token = Tok_Abstract then
@@ -427,8 +463,8 @@ package body Ch3 is
          Scan; -- past ALIASED
       end if;
 
-      --  GNAT extension (AI22-0152-1): NULL OR is not allowed in a type
-      --  declaration (NULL RECORD is not affected).
+      --  GNAT extension (AI22-0152-1): NULL OR is not allowed here (NULL
+      --  RECORD is not affected).
 
       No_Null_Inclusion;
 
@@ -888,6 +924,19 @@ package body Ch3 is
 
          Decl_Node := New_Node (N_Full_Type_Declaration, Type_Loc);
          Set_Type_Definition (Decl_Node, Typedef_Node);
+
+         --  Otherwise an error has been reported
+
+         if Null_Or_Present
+           and then Nkind (Typedef_Node) in N_Decimal_Fixed_Point_Definition
+                                          | N_Enumeration_Type_Definition
+                                          | N_Floating_Point_Definition
+                                          | N_Modular_Type_Definition
+                                          | N_Ordinary_Fixed_Point_Definition
+                                          | N_Signed_Integer_Type_Definition
+         then
+            Set_Null_Inclusion_Present (Decl_Node);
+         end if;
 
          if Unknown_Dis then
             Error_Msg

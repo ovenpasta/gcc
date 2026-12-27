@@ -100,6 +100,11 @@ package Sem_Aux is
    --  For any entity, Ent, returns the closest dynamic scope in which the
    --  entity is declared or Standard_Standard for library-level entities.
 
+   function Declared_Optional_Type (Typ : Entity_Id) return Entity_Id;
+   --  GNAT extension (AI22-0152-1): if Typ is a subtype of a type T declared
+   --  by "type T is null or <scalar type definition>", or of the hidden type
+   --  of its values (see Optional_Objects), return T, otherwise Empty.
+
    function First_Discriminant (Typ : Entity_Id) return Entity_Id;
    --  Typ is a type with discriminants or unknown discriminants. The
    --  discriminants are the first entities declared in the type, so normally

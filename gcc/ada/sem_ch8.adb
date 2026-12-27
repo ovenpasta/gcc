@@ -8931,9 +8931,15 @@ package body Sem_Ch8 is
                  and then not Is_Scalar_Type (Typ)
                  and then not Is_Generic_Type (Typ)
                then
-                  Error_Msg_N
-                    ("prefix of Base attribute must be scalar type",
-                      Prefix (N));
+                  if Present (Declared_Optional_Type (Typ)) then
+                     Error_Msg_N
+                       ("Base attribute is not yet supported for a type that "
+                        & "includes null", Prefix (N));
+                  else
+                     Error_Msg_N
+                       ("prefix of Base attribute must be scalar type",
+                         Prefix (N));
+                  end if;
 
                elsif Warn_On_Redundant_Constructs
                  and then Base_Type (Typ) = Typ
@@ -11145,6 +11151,18 @@ package body Sem_Ch8 is
 
       if Ekind (T) = E_Incomplete_Type then
          Error_Msg_N ("premature usage of incomplete type", Id);
+
+      --  GNAT extension (AI22-0152-1): the operators of the hidden type of
+      --  the values of T would remain invisible (they are those of a subtype
+      --  "not null T", which is accepted).
+
+      elsif Is_Inline_Optional (T)
+        and then Present (Declared_Optional_Type (T))
+        and then not In_Instance
+      then
+         Error_Msg_N
+           ("use type clause is not yet supported for a type that includes "
+            & "null", Id);
 
       elsif In_Open_Scopes (Scope (T)) then
          null;

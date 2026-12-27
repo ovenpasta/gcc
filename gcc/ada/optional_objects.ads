@@ -102,6 +102,23 @@
 --  Constraint). If S has predicates of its own (not those of V), the former
 --  is rejected, and the latter is a subtype of S that inherits them.
 
+--  "type T is null or range 1 .. 5", or another scalar type definition, is
+--  replaced by the declarations of two types (Split_Optional_Type_Declaration):
+
+--    type TNV is range 1 .. 5;     --  hidden type of the values
+--    type T is record              --  Is_Inline_Optional
+--       _h : Boolean := False;
+--       _v : TNV;
+--    end record;
+
+--  T, which comes from the source, is the inline wrapper of TNV (its field
+--  Optional_Wrapper denotes T): "not null T" is TNV, and "null or (subtype of
+--  TNV)" is a subtype of T, with all that is said above. The enumeration
+--  literals belong to TNV. The user must never see TNV (see Errout), nor lose
+--  what is specified for T: aspects, representation clauses, pragmas, use type
+--  clauses and most attributes are rejected. Sem_Aux.Declared_Optional_Type
+--  returns T for a subtype of T or of TNV.
+
 --  Supported for now: scalar subtypes, nonlimited record and array types,
 --  specific tagged types (not class-wide, interface or abstract types), and
 --  private types whose full view is not elementary where it is visible (where
@@ -424,6 +441,11 @@ package Optional_Objects is
    --  this is where a record type with a self-referencing optional component
    --  is found to be limited because of a limited component, or a private
    --  type to have an elementary full view.
+
+   procedure Complete_Optional_Type_Declaration (T : Entity_Id);
+   --  Called by Sem_Ch3.Analyze_Full_Type_Declaration for a declaration made
+   --  by Split_Optional_Type_Declaration, once its type T is declared: record
+   --  that T is the optional type of the type of its values.
 
    procedure Convert_Inherited_Optional_Actual
      (Actual : Node_Id;
@@ -1346,6 +1368,24 @@ package Optional_Objects is
    --  parts of two distinct stand-alone objects. False for the result of a
    --  function call, and for parts of stand-alone objects that are not
    --  reached through a dereference.
+
+   procedure Split_Optional_Type_Declaration (N : Node_Id);
+   --  Called by Sem_Ch3.Analyze_Full_Type_Declaration for N, a declaration
+   --  "type T is null or <scalar type definition>" that is not analyzed yet.
+   --  Declare the type of the values before N, and make N the declaration of
+   --  a record type (see the beginning of this package). Report an error for
+   --  what is not supported: aspects, and the completion of a private or
+   --  incomplete type (the null inclusion is then ignored).
+
+   function Unsupported_Optional_Clause (Nam : Node_Id) return Boolean;
+   --  Nam is the analyzed name of a representation clause. If it denotes a
+   --  type declared with a null inclusion, or a subtype of such a type, report
+   --  an error and return True.
+
+   function Unsupported_Optional_Pragma (N : Node_Id) return Boolean;
+   --  If an argument of pragma N is the name of a type declared with a null
+   --  inclusion in the current scope, report an error and return True, unless
+   --  the pragma only concerns warnings or external tools.
 
    function Unsupported_Optional_Attribute (N : Node_Id) return Boolean;
    --  True if attribute reference N, which has been analyzed, is one of the

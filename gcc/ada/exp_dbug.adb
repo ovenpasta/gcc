@@ -739,6 +739,17 @@ package body Exp_Dbug is
             end if;
          end;
 
+      --  GNAT extension (AI22-0152-1): for "type T is null or mod 8", the
+      --  hidden type of the values gets the name that the user knows.
+
+      elsif Is_Scalar_Type (E)
+        and then Is_Internal (E)
+        and then Is_First_Subtype (E)
+        and then Present (Declared_Optional_Type (E))
+      then
+         Has_Suffix := False;
+         Get_External_Name (Declared_Optional_Type (E));
+
       --  For all other cases, the encoded name is the normal type name
 
       else

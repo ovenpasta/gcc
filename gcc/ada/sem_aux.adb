@@ -211,6 +211,27 @@ package body Sem_Aux is
       end loop;
    end Enclosing_Dynamic_Scope;
 
+   ----------------------------
+   -- Declared_Optional_Type --
+   ----------------------------
+
+   function Declared_Optional_Type (Typ : Entity_Id) return Entity_Id is
+      T : Entity_Id := Empty;
+
+   begin
+      if Is_Inline_Optional (Typ) then
+         T := Base_Type (Typ);
+      elsif Is_Scalar_Type (Typ) then
+         T := Optional_Wrapper (First_Subtype (Typ));
+      end if;
+
+      return (if Present (T)
+                and then Is_Inline_Optional (T)
+                and then Nkind (Parent (T)) = N_Full_Type_Declaration
+                and then Null_Inclusion_Present (Parent (T))
+              then T else Empty);
+   end Declared_Optional_Type;
+
    ------------------------
    -- First_Discriminant --
    ------------------------

@@ -6666,9 +6666,13 @@ package body Exp_Ch3 is
       --  In addition, this is needed because "=" composes for bounded strings
       --  in all language versions (see Exp_Ch4.Expand_Composite_Equality).
 
+      --  The equality of an optional type is expanded in line (see Optional_
+      --  Objects.Make_Inline_Equality).
+
       elsif Comes_From_Source (Typ)
         and then Convention (Typ) = Convention_Ada
         and then not Is_Limited_Type (Typ)
+        and then not Is_Inline_Optional (Typ)
       then
          Build_Untagged_Record_Equality (Typ);
       end if;

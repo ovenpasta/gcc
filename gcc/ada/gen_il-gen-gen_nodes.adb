@@ -545,6 +545,7 @@ begin -- Gen_IL.Gen.Gen_Nodes
    Cc (N_Full_Type_Declaration, N_Declaration,
        (Sy (Defining_Identifier, Node_Id),
         Sy (Discriminant_Specifications, List_Id, Default_No_List),
+        Sy (Null_Inclusion_Present, Flag, Default_False),
         Sy (Type_Definition, Node_Id),
         Sy (Aspect_Specifications, List_Id, Default_No_List),
         Sm (Discr_Check_Funcs_Built, Flag)));
