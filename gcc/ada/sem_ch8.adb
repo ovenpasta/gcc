@@ -2235,7 +2235,8 @@ package body Sem_Ch8 is
               --  GNAT extension (AI22-0152-1): not null S is a scalar subtype,
               --  which excludes null, as that of the renamed subprogram.
 
-              and then not Is_Scalar_Type (Etype (Renaming))
+              and then not (Optional_Objects_Used
+                             and then Is_Scalar_Type (Etype (Renaming)))
               and then
                 not (Has_Null_Exclusion (Parent (Renamed))
                       or else (Can_Never_Be_Null (Etype (Renamed))
