@@ -1123,6 +1123,11 @@ package body Optional_Objects is
       --  the wrapper must be frozen, and have its Finalize_Address procedure,
       --  when they are analyzed.
 
+      procedure Append_Pending_Freeze_Node (E : Entity_Id);
+      --  If the freeze node of E is in the same list as the freeze node of
+      --  Typ, which is being expanded, and has not been expanded yet, move it
+      --  to the end of the freeze actions of Typ.
+
       function Is_Last_View return Boolean;
       --  Return False if Typ is a private type whose full view is frozen by
       --  another freeze node: the bodies are built there. Otherwise no view
@@ -1164,6 +1169,23 @@ package body Optional_Objects is
 
          Append_List (Bodies, Acts);
       end Append_Invariant_Bodies;
+
+      --------------------------------
+      -- Append_Pending_Freeze_Node --
+      --------------------------------
+
+      procedure Append_Pending_Freeze_Node (E : Entity_Id) is
+         F : constant Node_Id := Freeze_Node (E);
+
+      begin
+         if Present (F)
+           and then not Analyzed (F)
+           and then In_Same_List (F, Freeze_Node (Typ))
+         then
+            Remove (F);
+            Append_Freeze_Action (Typ, F);
+         end if;
+      end Append_Pending_Freeze_Node;
 
       ------------------
       -- Is_Last_View --
@@ -1220,6 +1242,15 @@ package body Optional_Objects is
         and then Is_Last_View
         and then not In_Ignored_Ghost_Scope (W)
       then
+         --  In general the wrapper is frozen by the first of its bodies. But
+         --  if Typ and the wrapper are frozen together, as the components of
+         --  a type (record C : T; D : null or T; end record), the wrapper is
+         --  already frozen and its freeze node follows that of Typ, although
+         --  the bodies need the Finalize_Address procedure generated there.
+
+         Append_Pending_Freeze_Node (Optional_Access_Type (W));
+         Append_Pending_Freeze_Node (W);
+
          Append_Freeze_Actions (Typ, Make_Wrapper_Bodies (W));
          Append_Invariant_Bodies;
       end if;
