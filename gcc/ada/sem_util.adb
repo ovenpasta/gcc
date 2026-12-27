@@ -5761,7 +5761,10 @@ package body Sem_Util is
    -- Collect_Primitive_Operations --
    ----------------------------------
 
-   function Collect_Primitive_Operations (T : Entity_Id) return Elist_Id is
+   function Collect_Primitive_Operations
+     (T          : Entity_Id;
+      Both_Views : Boolean := False) return Elist_Id
+   is
       B_Type : constant Entity_Id := Base_Type (T);
 
       function Match (E : Entity_Id) return Boolean;
@@ -5906,13 +5909,20 @@ package body Sem_Util is
             then
                Is_Prim := False;
 
-               if Match (Id) then
+               if Match (Id)
+                 or else (Both_Views
+                           and then Is_Optional_Primitive_Of (T, Id, Id))
+               then
                   Is_Prim := True;
 
                else
                   Formal := First_Formal (Id);
                   while Present (Formal) loop
-                     if Match (Formal) then
+                     if Match (Formal)
+                       or else (Both_Views
+                                 and then Is_Optional_Primitive_Of
+                                            (T, Formal, Id))
+                     then
                         Is_Prim := True;
                         exit;
                      end if;

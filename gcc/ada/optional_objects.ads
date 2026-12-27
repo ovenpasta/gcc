@@ -173,6 +173,14 @@ package Optional_Objects is
    --  and Finalize bodies have not been built yet, append them to the freeze
    --  actions of Typ, unless another view of it is frozen later.
 
+   function Begin_Deferred_Derivation (Derived_Type : Entity_Id)
+     return Entity_Id;
+   --  Called by Sem_Ch3.Analyze_Full_Type_Declaration when the declaration of
+   --  Derived_Type is complete. If Defer_Derivation has postponed the
+   --  derivation of its subprograms, declare its optional wrapper, if it has
+   --  none yet, and return its parent type (Sem_Ch3 then calls Derive_
+   --  Subprograms). Otherwise return Empty.
+
    procedure Apply_Optional_Subtype_Check (N : Node_Id; Typ : Entity_Id);
    --  Typ is a subtype "null or S" of an inline wrapper, and N an analyzed
    --  expression of the type of this wrapper, whose value takes subtype Typ.
@@ -278,6 +286,31 @@ package Optional_Objects is
    --    the optional object), check again that the optional objects in the
    --    name of the actual are not null.
 
+   procedure Check_Inherited_Optional_Access (N : Node_Id; Subp : Entity_Id);
+   --  Called for N, an Access attribute whose prefix denotes subprogram Subp.
+   --  If Subp is inherited and has formals or a result of the optional
+   --  wrapper of its derived type (see Defer_Derivation), report an error if
+   --  a call through the access value would need a check or a conversion that
+   --  is only made by a call of Subp.
+
+   function Check_Inherited_Optional_Call
+     (N    : Node_Id;
+      Subp : Entity_Id) return Boolean;
+   --  N is a call of subprogram Subp (or an Access attribute). If Subp is
+   --  inherited and has formals or a result of the optional wrapper of its
+   --  derived type (see Defer_Derivation), and an actual or the result cannot
+   --  be seen as a value of the wrapper of the parent type because their
+   --  representations differ, report an error and return False. Otherwise
+   --  return True. Null and the default expressions are accepted.
+
+   procedure Check_Inherited_Optional_Result
+     (N    : Node_Id;
+      Subp : Entity_Id);
+   --  N is the expansion of a call of function Subp, which may be inherited
+   --  with a result of the optional wrapper of its derived type (see Defer_
+   --  Derivation). Check that the value, if not null, belongs to the derived
+   --  type (its range and its predicate).
+
    procedure Check_Optional_Instantiation (N : Node_Id; Gen_Unit : Entity_Id);
    --  Called after the analysis of the generic actuals of the instantiation
    --  N of generic package Gen_Unit. Reject the instantiation of one of the
@@ -357,6 +390,43 @@ package Optional_Objects is
    --  is found to be limited because of a limited component, or a private
    --  type to have an elementary full view.
 
+   procedure Convert_Inherited_Optional_Actual
+     (Actual : Node_Id;
+      Formal : Entity_Id);
+   --  Actual is the actual, of the optional wrapper of a derived type, of a
+   --  call of an inherited subprogram, and Formal the corresponding formal of
+   --  the subprogram of the parent type (see Inherited_Optional_Formal), of
+   --  its optional wrapper. Rewrite Actual as a view conversion to the type of
+   --  Formal, and check for mode in and in out that the value belongs to its
+   --  subtype (null or S).
+
+   function Defer_Derivation
+     (Parent_Type  : Entity_Id;
+      Derived_Type : Entity_Id) return Boolean;
+   --  Called by Sem_Ch3.Derive_Subprograms. For an untagged type D derived
+   --  from Parent, a primitive subprogram of Parent whose profile has null or
+   --  Parent is inherited with null or D (RM 3.4(17)). The wrapper of D has a
+   --  part of type D, and cannot be declared before the declaration of D is
+   --  complete, whereas the subprograms are derived in the middle of it, and
+   --  overriding and hiding are decided then. So, if Parent has an optional
+   --  wrapper that a primitive uses, record the derivation and return True:
+   --  it is made by Analyze_Full_Type_Declaration, see Begin_Deferred_
+   --  Derivation. Return False otherwise (in particular if null inclusions
+   --  are not used), for a deferred derivation once it has begun, and for the
+   --  derivations made for formal types and in instances for their actuals,
+   --  and for the types derived from these, where such subprograms are
+   --  inherited as if null or Parent were another type.
+
+   function Derived_Optional_Type
+     (Typ          : Entity_Id;
+      Parent_Type  : Entity_Id;
+      Derived_Type : Entity_Id) return Entity_Id;
+   --  Typ is the type of a formal or of the result of a primitive subprogram
+   --  of Parent_Type, or the type designated by its anonymous access type. If
+   --  Typ is null or Parent_Type and the derivation of Derived_Type has been
+   --  deferred (see Defer_Derivation), return the optional wrapper of Derived_
+   --  Type, otherwise Empty.
+
    procedure Detach_Instance_Declarations (Body_Cunit : Node_Id);
    --  Called by Sem_Ch12.Build_Instance_Compilation_Unit_Nodes, for a
    --  library-level instance. The auxiliary declarations of the compilation
@@ -418,6 +488,14 @@ package Optional_Objects is
    --  dead stack slot, which may then hold another object, and the release
    --  of the block whose address it holds). If an exception is propagated
    --  by the actions, they are still finalized by the enclosing scope.
+
+   function Formal_Ancestor (Derived_Type : Entity_Id) return Entity_Id;
+   --  If Derived_Type is derived from a formal type or, in an instance, from
+   --  the subtype that stands for its actual, or is such a subtype, return the
+   --  ancestor type given in the declaration of the formal type (for a formal
+   --  type that is not a derived type, the formal type), otherwise Empty. If
+   --  this ancestor is itself a formal type (nested generic units), its own
+   --  ancestor is returned.
 
    procedure Hoist_Allocator_Calls (N : Node_Id);
    --  Called at the start of the expansion of allocator N. If N allocates
@@ -554,6 +632,11 @@ package Optional_Objects is
    --  the expansion (for example the regions of the interference check) may
    --  have moved calls
 
+   function Has_Inherited_Optional (Subp : Entity_Id) return Boolean;
+   --  True if Subp is inherited and its result or one of its formals is of the
+   --  optional wrapper of the derived type, or designates it (see Defer_
+   --  Derivation).
+
    function Has_Optional_Dereference (N : Node_Id) return Boolean;
    --  True if N is a name that denotes a part of the value of an optional
    --  object, i.e. one of its prefixes (or N itself) is the dereference
@@ -582,6 +665,17 @@ package Optional_Objects is
    --       Check_Release (Lhs.C1._p.all'Address);  --  if not null
    --       ...
    --    end if;
+
+   function Inherited_Optional_Formal (Formal : Entity_Id) return Entity_Id;
+   --  Formal is a formal of a subprogram. If the subprogram is inherited and
+   --  Formal is of the optional wrapper of the derived type (see Defer_
+   --  Derivation), return the corresponding formal of the subprogram that is
+   --  actually called, which is of the wrapper of another type; otherwise
+   --  return Empty.
+
+   function Inherited_Optional_Result (Subp : Entity_Id) return Entity_Id;
+   --  Likewise for the result of function Subp: return the subprogram that is
+   --  actually called, or Empty.
 
    function Inline_Discriminant_Check (N : Node_Id) return Boolean;
    --  Called by Exp_Ch4.Expand_N_Selected_Component for N, a selected
@@ -636,10 +730,55 @@ package Optional_Objects is
    --  the value, whereas two subtypes of the same wrapper have the same
    --  representation, and only need a check.
 
+   function Instance_Parent_Subprogram
+     (Subp         : Entity_Id;
+      Derived_Type : Entity_Id) return Entity_Id;
+   --  Subp is a primitive subprogram of the parent type of Derived_Type. If
+   --  the parent type is, in an instance, the actual of a formal type derived
+   --  from A, and a primitive subprogram of A with formals or a result null or
+   --  A has been inherited by the actual or overridden for it, return the
+   --  subprogram of A, whose profile is that known in the generic unit;
+   --  otherwise return Empty.
+
+   function Is_Deferred_Derivation (Derived_Type : Entity_Id) return Boolean;
+   --  True if the derivation of the subprograms of Derived_Type has been
+   --  deferred and has begun (see Defer_Derivation).
+
+   function Is_Optional_Primitive_Of
+     (T    : Entity_Id;
+      E    : Entity_Id;
+      Subp : Entity_Id) return Boolean;
+   --  E is subprogram Subp or one of its formals, and T a type. True if E is
+   --  of type null or T, or of an anonymous access type designating it, and
+   --  Subp is a subprogram of the program, and not one that supports the
+   --  optional wrapper of T.
+
    function Is_Optional_Type (T : Entity_Id) return Boolean;
    --  True if T is an optional wrapper of either form: boxed (Is_Optional_
    --  Wrapper) or inline (Is_Inline_Optional). Only name resolution and
    --  legality may treat both forms alike.
+
+   function Make_Inherited_Actual_Checks
+     (Ref  : Node_Id;
+      Typ  : Entity_Id;
+      From : Entity_Id) return List_Id;
+   --  From is the optional wrapper of a derived type, and Ref a name of the
+   --  wrapper of one of its ancestors, or of From, which holds a value of an
+   --  actual of the derived type. Typ is the type of the formal of the
+   --  subprogram of the ancestor. Return the statements that check, for a
+   --  scalar type, that the value, if not null, belongs to the subtype of the
+   --  formal: the derived type may have values that its ancestor has not (type
+   --  D is new T'Base). Copies of Ref are used.
+
+   function Make_Inherited_Optional_Checks
+     (Ref  : Node_Id;
+      Typ  : Entity_Id;
+      From : Entity_Id) return List_Id;
+   --  Typ is the optional wrapper of a derived type D, From that of one of its
+   --  ancestors, and Ref a name of one of these types, which holds a value
+   --  that comes from a subprogram of the ancestor. Return the statements that
+   --  check, if the value is not null, that it belongs to D (its range and
+   --  predicate). Copies of Ref are used.
 
    function Make_Optional_Subtype_Checks
      (Ref       : Node_Id;

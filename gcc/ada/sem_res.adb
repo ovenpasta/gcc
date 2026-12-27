@@ -4133,7 +4133,15 @@ package body Sem_Res is
             if Is_Overloadable (Nam)
               and then Present (Alias (Nam))
             then
-               if Base_Type (Etype (F)) /= Base_Type (Etype (Actval))
+               --  GNAT extension (AI22-0152-1): a default of type null or
+               --  Parent, for the parent type of a derived type, is passed as
+               --  it is to the subprogram of the parent type.
+
+               if Present (Inherited_Optional_Formal (F)) then
+                  Set_Parent (Actval, N);
+                  Analyze_And_Resolve (Actval, Etype (Actval));
+
+               elsif Base_Type (Etype (F)) /= Base_Type (Etype (Actval))
                  and then not Is_Tagged_Type (Etype (F))
                then
                   --  If default is a real literal, do not introduce a

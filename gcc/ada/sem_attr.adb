@@ -12002,6 +12002,14 @@ package body Sem_Attr is
                  and then Present (Alias (Entity (P)))
                  and then Expander_Active
                then
+                  --  GNAT extension (AI22-0152-1): a call through the access
+                  --  value does not make the checks of an inherited subprogram
+                  --  with optional parameters or an optional result.
+
+                  if Optional_Objects_Used then
+                     Check_Inherited_Optional_Access (P, Entity (P));
+                  end if;
+
                   Rewrite (P,
                     New_Occurrence_Of (Alias (Entity (P)), Sloc (P)));
                end if;

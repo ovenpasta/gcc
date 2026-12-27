@@ -3534,6 +3534,20 @@ package body Sem_Ch3 is
          Complete_Optional_Wrapper (T, Empty);
       end if;
 
+      --  Likewise, derive now the subprograms of a type D derived from a type
+      --  whose primitives use its optional wrapper: they need that of D, which
+      --  can be declared from here on (see Optional_Objects.Defer_Derivation).
+
+      if Optional_Objects_Used then
+         declare
+            Parent_Type : constant Entity_Id := Begin_Deferred_Derivation (T);
+         begin
+            if Present (Parent_Type) then
+               Derive_Subprograms (Parent_Type, T);
+            end if;
+         end;
+      end if;
+
       if Chars (Scope (Def_Id)) = Name_System
         and then Chars (Def_Id) = Name_Address
         and then In_Predefined_Unit (N)
@@ -16684,6 +16698,11 @@ package body Sem_Ch3 is
          Id_Type  : constant Entity_Id := Etype (Id);
          Par      : constant Node_Id := Parent (Derived_Type);
 
+         Opt_Typ  : Entity_Id;
+         --  GNAT extension (AI22-0152-1): optional wrapper of Derived_Type,
+         --  if the type of Id is null or Parent_Type (or designates it), and
+         --  otherwise Empty.
+
       begin
          --  When the type is an anonymous access type, create a new access
          --  type designating the derived type. This itype must be elaborated
@@ -16704,7 +16723,11 @@ package body Sem_Ch3 is
                   Desig_Typ := Full_View (Desig_Typ);
                end if;
 
+               Opt_Typ :=
+                 Derived_Optional_Type (Desig_Typ, Parent_Type, Derived_Type);
+
                if Base_Type (Desig_Typ) = Base_Type (Parent_Type)
+                 or else Present (Opt_Typ)
 
                   --  Ada 2005 (AI-251): Handle also derivations of abstract
                   --  interface primitives.
@@ -16734,14 +16757,19 @@ package body Sem_Ch3 is
                   --  Set remaining characterstics of anonymous access type
 
                   Reinit_Alignment (Acc_Type);
-                  Set_Directly_Designated_Type (Acc_Type, Derived_Type);
+                  Set_Directly_Designated_Type
+                    (Acc_Type,
+                     (if Present (Opt_Typ) then Opt_Typ else Derived_Type));
 
                   Set_Etype (New_Id, Acc_Type);
                   Set_Scope (New_Id, New_Subp);
 
-                  --  Create a reference to it
+                  --  Create a reference to it, after its designated type
 
-                  Build_Itype_Reference (Acc_Type, Parent (Derived_Type));
+                  Build_Itype_Reference
+                    (Acc_Type,
+                     Parent
+                       (if Present (Opt_Typ) then Opt_Typ else Derived_Type));
 
                else
                   Set_Etype (New_Id, Id_Type);
@@ -16799,8 +16827,18 @@ package body Sem_Ch3 is
                Set_Etype (New_Id, Base_Type (Derived_Type));
             end if;
 
+         --  The constraint of null or S, S a subtype of Parent_Type, is
+         --  checked by the call, like that of a formal of subtype S.
+
          else
-            Set_Etype (New_Id, Id_Type);
+            Opt_Typ :=
+              Derived_Optional_Type (Id_Type, Parent_Type, Derived_Type);
+
+            if Present (Opt_Typ) then
+               Set_Etype (New_Id, Opt_Typ);
+            else
+               Set_Etype (New_Id, Id_Type);
+            end if;
          end if;
       end Replace_Type;
 
@@ -17277,8 +17315,7 @@ package body Sem_Ch3 is
       Derived_Type   : Entity_Id;
       Generic_Actual : Entity_Id := Empty)
    is
-      Op_List : constant Elist_Id :=
-                  Collect_Primitive_Operations (Parent_Type);
+      Op_List : Elist_Id;
 
       function Check_Derived_Type return Boolean;
       --  Check that all the entities derived from Parent_Type are found in
@@ -17434,12 +17471,30 @@ package body Sem_Ch3 is
       Elmt        : Elmt_Id;
       Need_Search : Boolean   := False;
       New_Subp    : Entity_Id;
+      Opt_Subp    : Entity_Id;
       Parent_Base : Entity_Id;
       Subp        : Entity_Id;
 
    --  Start of processing for Derive_Subprograms
 
    begin
+      --  GNAT extension (AI22-0152-1): the derivation is made later if it
+      --  needs the optional wrapper of Derived_Type, and then includes the
+      --  operations that only have parameters or a result of type null or
+      --  Parent_Type.
+
+      if No (Generic_Actual)
+        and then Optional_Objects_Used
+        and then Defer_Derivation (Parent_Type, Derived_Type)
+      then
+         return;
+      end if;
+
+      Op_List :=
+        Collect_Primitive_Operations
+          (Parent_Type,
+           Both_Views => Is_Deferred_Derivation (Derived_Type));
+
       if Ekind (Parent_Type) = E_Record_Type_With_Private
         and then Has_Discriminants (Parent_Type)
         and then Present (Full_View (Parent_Type))
@@ -17495,8 +17550,24 @@ package body Sem_Ch3 is
                                (Subp, Node (Act_Elmt),
                                 Skip_Controlling_Formals => True)));
 
-               Derive_Subprogram
-                 (New_Subp, Subp, Derived_Type, Parent_Base, Node (Act_Elmt));
+               --  GNAT extension (AI22-0152-1): in an instance, a type derived
+               --  from a formal type inherits null or A, A being the ancestor
+               --  of the latter, although the actual does not have it.
+
+               Opt_Subp :=
+                 (if Optional_Objects_Used and then No (Generic_Actual)
+                  then Instance_Parent_Subprogram (Subp, Derived_Type)
+                  else Empty);
+
+               if Present (Opt_Subp) then
+                  Derive_Subprogram
+                    (New_Subp, Opt_Subp, Derived_Type,
+                     Base_Type (Formal_Ancestor (Derived_Type)), Empty);
+               else
+                  Derive_Subprogram
+                    (New_Subp, Subp, Derived_Type, Parent_Base,
+                     Node (Act_Elmt));
+               end if;
 
                if Present (Act_Elmt) then
                   Next_Elmt (Act_Elmt);

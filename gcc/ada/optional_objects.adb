@@ -51,6 +51,7 @@ with Sem;            use Sem;
 with Sem_Aux;        use Sem_Aux;
 with Sem_Cat;        use Sem_Cat;
 with Sem_Ch8;        use Sem_Ch8;
+with Sem_Ch13;       use Sem_Ch13;
 with Sem_Eval;       use Sem_Eval;
 with Sem_Mech;       use Sem_Mech;
 with Sem_Res;        use Sem_Res;
@@ -706,6 +707,76 @@ package body Optional_Objects is
    --  the main unit or in a unit it depends on): checks that are needed only
    --  for programs that use optional objects are skipped otherwise.
 
+   type Derivation is record
+      Parent_Type  : Entity_Id;
+      Derived_Type : Entity_Id;
+      Begun        : Boolean;
+   end record;
+
+   package Derivations is new Table.Table
+     (Table_Component_Type => Derivation,
+      Table_Index_Type     => Nat,
+      Table_Low_Bound      => 1,
+      Table_Initial        => 20,
+      Table_Increment      => 100,
+      Table_Name           => "Optional_Objects.Derivations");
+   --  The deferred derivations (see Defer_Derivation). Begun is set by Begin_
+   --  Deferred_Derivation. The entries are kept, since the subprograms of a
+   --  type may also be derived later (see Sem_Ch7.Declare_Inherited_Private_
+   --  Subprograms).
+
+   function First_Subtype_Wrapper (Typ : Entity_Id) return Entity_Id;
+   --  Return the optional wrapper of the first subtype of Typ, i.e. the base
+   --  type of null or Typ, or Empty if it has none.
+
+   function Heap_Restriction return String;
+   --  A boxed wrapper needs finalization and heap storage. If this is not
+   --  allowed here, return the end of the message "null inclusion ...",
+   --  otherwise the null string.
+
+   function Is_Derived_From_Subtype (D, S : Entity_Id) return Boolean;
+   --  D and S are scalar subtypes. True if D is S, or a subtype or type
+   --  derived from it, directly or not, and not through a base type (S'Base):
+   --  each value of D then belongs to S.
+
+   function In_Predicate_Function
+     (N   : Node_Id;
+      Typ : Entity_Id) return Boolean;
+   --  True if expression N belongs to the predicate function of Typ, or to the
+   --  aspect it is made from.
+
+   function Is_Null_Actual (N : Node_Id) return Boolean;
+   --  True if N, an actual of an optional type, is the literal null, possibly
+   --  qualified or converted.
+
+   function Make_Value_Checks
+     (Ref             : Node_Id;
+      S               : Entity_Id;
+      Check_Range     : Boolean;
+      Check_Predicate : Boolean) return List_Id;
+   --  Ref is a name of an optional wrapper type whose value may be of another
+   --  type than S, with the same representation. Return the statements that
+   --  check, if it is not null, that the value belongs to the range of S (a
+   --  scalar subtype) and satisfies the predicate of S. Copies of Ref are
+   --  used.
+
+   function Representation_Difference (W1, W2 : Entity_Id) return String;
+   --  W1 and W2 are the optional wrappers of a derived type and of one of its
+   --  ancestors, which are frozen. Return the null string if an object of one
+   --  of them can be seen as an object of the other, otherwise the reason, in
+   --  which the first & stands for the derived type, the second for the
+   --  ancestor.
+
+   function Value_Range_Check_Needed
+     (D : Entity_Id;
+      P : Entity_Id) return Boolean;
+   --  D is a scalar type derived from P, directly or not. True unless the
+   --  values of P are known to be in the range of D.
+
+   function Called_Subprogram (Subp : Entity_Id) return Entity_Id;
+   --  If Subp is an inherited subprogram, or a renaming of one, return the
+   --  subprogram that is called for it, otherwise Empty.
+
    --  What the interference check has decided for each dereference of a
    --  value of the access type of an optional wrapper that has been
    --  expanded in the compilation (see Establish_Pin_Region and Process_Pin_
@@ -1053,6 +1124,47 @@ package body Optional_Objects is
       Insert_Actions (N,
         Make_Optional_Subtype_Checks (Ref, Typ, Predicate => Pred));
    end Apply_Optional_Subtype_Check;
+
+   -------------------------------
+   -- Begin_Deferred_Derivation --
+   -------------------------------
+
+   function Begin_Deferred_Derivation (Derived_Type : Entity_Id)
+     return Entity_Id
+   is
+      W : Entity_Id;
+
+   begin
+      for J in reverse 1 .. Derivations.Last loop
+         if Derivations.Table (J).Derived_Type = Derived_Type
+           and then not Derivations.Table (J).Begun
+         then
+            W := Existing_Wrapper (Derived_Type);
+
+            if No (W) then
+               W :=
+                 Build_Adjacent_Wrapper (Derived_Type, Parent (Derived_Type));
+            end if;
+
+            --  An object of the wrapper is seen by the subprograms of the
+            --  parent type as an object of the wrapper of that type, a type
+            --  that the back end does not know to be related. It must not
+            --  assume that they are different objects, for example when a call
+            --  is inlined.
+
+            Set_Universal_Aliasing (W);
+
+            if not Is_Inline_Optional (W) then
+               Set_Universal_Aliasing (Optional_Access_Type (W));
+            end if;
+
+            Derivations.Table (J).Begun := True;
+            return Derivations.Table (J).Parent_Type;
+         end if;
+      end loop;
+
+      return Empty;
+   end Begin_Deferred_Derivation;
 
    ------------------
    -- Bodies_Built --
@@ -2199,6 +2311,23 @@ package body Optional_Objects is
       return True;
    end Call_May_Run_User_Code;
 
+   -----------------------
+   -- Called_Subprogram --
+   -----------------------
+
+   function Called_Subprogram (Subp : Entity_Id) return Entity_Id is
+   begin
+      if Null_Inclusions_Used
+        and then Is_Subprogram (Subp)
+        and then Present (Alias (Subp))
+        and then Ultimate_Alias (Subp) /= Subp
+      then
+         return Ultimate_Alias (Subp);
+      else
+         return Empty;
+      end if;
+   end Called_Subprogram;
+
    -------------------------------
    -- Capture_Assignment_Source --
    -------------------------------
@@ -2843,6 +2972,273 @@ package body Optional_Objects is
          end;
       end if;
    end Check_Abstract_Equality;
+
+   -------------------------------------
+   -- Check_Inherited_Optional_Access --
+   -------------------------------------
+
+   procedure Check_Inherited_Optional_Access (N : Node_Id; Subp : Entity_Id)
+   is
+      Bad    : Boolean := False;
+      Called : Entity_Id;
+      F      : Entity_Id;
+      P      : Entity_Id;
+
+      function Narrower (D, P : Entity_Id) return Boolean is
+        ((Is_Scalar_Type (D) and then Value_Range_Check_Needed (D, P))
+          or else Predicate_Enabled (D));
+      --  True if a value of type P must be checked against type D
+
+      procedure Freeze_Value_Type (E : Entity_Id);
+      --  Freeze the type of the values of the type of E, a formal or function,
+      --  if it is an optional wrapper or designates one: its representation
+      --  and its predicate must be known. The reference to the subprogram
+      --  itself does not freeze its profile.
+
+      -----------------------
+      -- Freeze_Value_Type --
+      -----------------------
+
+      procedure Freeze_Value_Type (E : Entity_Id) is
+         Typ : Entity_Id := Etype (E);
+
+      begin
+         if Ekind (Typ) = E_Anonymous_Access_Type then
+            Typ := Designated_Type (Typ);
+         end if;
+
+         if Is_Optional_Type (Typ) then
+            Freeze_Before (N, First_Subtype (Optional_Value_Type (Typ)));
+         end if;
+      end Freeze_Value_Type;
+
+   --  Start of processing for Check_Inherited_Optional_Access
+
+   begin
+      if not Has_Inherited_Optional (Subp) then
+         return;
+      end if;
+
+      if Ekind (Subp) = E_Function then
+         Freeze_Value_Type (Subp);
+      end if;
+
+      F := First_Formal (Subp);
+      while Present (F) loop
+         Freeze_Value_Type (F);
+         Next_Formal (F);
+      end loop;
+
+      if not Check_Inherited_Optional_Call (N, Subp) then
+         return;
+      end if;
+
+      Called := Inherited_Optional_Result (Subp);
+
+      if Present (Called) then
+         Bad :=
+           Narrower (Optional_Value_Type (Etype (Subp)),
+                     Optional_Value_Type (Etype (Called)));
+      end if;
+
+      F := First_Formal (Subp);
+      while Present (F) and then not Bad loop
+         P := Inherited_Optional_Formal (F);
+
+         if Present (P)
+           and then Is_Optional_Type (Etype (F))
+         then
+            Bad :=
+              (Ekind (F) /= E_Out_Parameter
+                and then Is_Inline_Optional (Etype (P))
+                and then not
+                  Is_Derived_From_Subtype
+                    (First_Subtype (Optional_Value_Type (Etype (F))),
+                     Optional_Value_Subtype (Etype (P))))
+              or else
+                (Ekind (F) /= E_In_Parameter
+                  and then Narrower (Optional_Value_Type (Etype (F)),
+                                     Optional_Value_Type (Etype (P))));
+         end if;
+
+         Next_Formal (F);
+      end loop;
+
+      if Bad then
+         Error_Msg_NE
+           ("access to inherited subprogram & is not yet supported", N, Subp);
+         Error_Msg_N
+           ("\a call must check the values of its optional parameters or "
+            & "result", N);
+      end if;
+   end Check_Inherited_Optional_Access;
+
+   -----------------------------------
+   -- Check_Inherited_Optional_Call --
+   -----------------------------------
+
+   function Check_Inherited_Optional_Call
+     (N    : Node_Id;
+      Subp : Entity_Id) return Boolean
+   is
+      Actual : Node_Id;
+      Called : constant Entity_Id := Called_Subprogram (Subp);
+      F      : Entity_Id;
+      OK     : Boolean := True;
+      P      : Entity_Id;
+
+      Is_Call : constant Boolean := Nkind (N) in N_Subprogram_Call;
+      --  False for an Access attribute
+
+      procedure Check (Nod : Node_Id; E1, E2 : Entity_Id);
+      --  E1 and E2 are a formal, or the result, of Subp and Called. If their
+      --  types are different optional wrappers, or anonymous access types
+      --  designating them, with different representations, report it on Nod
+      --  and clear OK.
+
+      -----------
+      -- Check --
+      -----------
+
+      procedure Check (Nod : Node_Id; E1, E2 : Entity_Id) is
+         D1 : Entity_Id := Etype (E1);
+         D2 : Entity_Id := Etype (E2);
+
+      begin
+         if Ekind (D1) = E_Anonymous_Access_Type
+           and then Ekind (D2) = E_Anonymous_Access_Type
+         then
+            D1 := Designated_Type (D1);
+            D2 := Designated_Type (D2);
+         end if;
+
+         if not Is_Optional_Type (D1)
+           or else not Is_Optional_Type (D2)
+           or else Base_Type (D1) = Base_Type (D2)
+         then
+            return;
+         end if;
+
+         declare
+            Reason : constant String :=
+              Representation_Difference (Base_Type (D1), Base_Type (D2));
+
+         begin
+            if Reason = "" then
+               return;
+            end if;
+
+            OK := False;
+
+            if not Is_Formal (E1) then
+               Error_Msg_NE
+                 ("result of inherited subprogram & cannot be used", Nod,
+                  Called);
+            elsif Is_Call then
+               Error_Msg_Node_2 := Called;
+               Error_Msg_NE
+                 ("actual for & cannot be passed to inherited subprogram &",
+                  Nod, E1);
+            else
+               Error_Msg_Node_2 := Called;
+               Error_Msg_NE
+                 ("formal & of inherited subprogram & cannot be used", Nod,
+                  E1);
+            end if;
+
+            Error_Msg_Node_2 := First_Subtype (Optional_Value_Type (D2));
+            Error_Msg_NE
+              ("\\" & Reason, Nod, First_Subtype (Optional_Value_Type (D1)));
+         end;
+      end Check;
+
+   --  Start of processing for Check_Inherited_Optional_Call
+
+   begin
+      if No (Called) then
+         return True;
+      end if;
+
+      if Ekind (Subp) = E_Function then
+         Check (N, Subp, Called);
+      end if;
+
+      F      := First_Formal (Subp);
+      P      := First_Formal (Called);
+      Actual := (if Is_Call then First_Actual (N) else Empty);
+      while Present (F) and then Present (P) loop
+         if not Is_Call then
+            Check (N, F, P);
+
+         --  The representation does not matter for null, nor for a default
+         --  expression, which is of the type of the parent.
+
+         elsif Present (Actual)
+           and then not (Ekind (F) = E_In_Parameter
+                          and then
+                            (Is_Null_Actual (Actual)
+                              or else (Is_Optional_Type (Etype (Actual))
+                                        and then Base_Type (Etype (Actual)) =
+                                                 Base_Type (Etype (P)))))
+         then
+            Check (Actual, F, P);
+         end if;
+
+         Next_Formal (F);
+         Next_Formal (P);
+
+         if Present (Actual) then
+            Next_Actual (Actual);
+         end if;
+      end loop;
+
+      return OK;
+   end Check_Inherited_Optional_Call;
+
+   -------------------------------------
+   -- Check_Inherited_Optional_Result --
+   -------------------------------------
+
+   procedure Check_Inherited_Optional_Result
+     (N    : Node_Id;
+      Subp : Entity_Id)
+   is
+      Called : constant Entity_Id := Inherited_Optional_Result (Subp);
+
+   begin
+      if No (Called)
+        or else Is_Empty_List
+                  (Make_Inherited_Optional_Checks
+                     (N, Etype (Subp), Etype (Called)))
+      then
+         return;
+      end if;
+
+      --  The result of a function with formals of mode out or in out is in a
+      --  temporary, followed by the copies back (see Exp_Ch6.Insert_Post_Call_
+      --  Actions): check it there.
+
+      if Nkind (N) = N_Expression_With_Actions
+        and then Is_Entity_Name (Expression (N))
+      then
+         Insert_List_After_And_Analyze
+           (Last (Actions (N)),
+            Make_Inherited_Optional_Checks
+              (Expression (N), Etype (Subp), Etype (Called)));
+         return;
+      end if;
+
+      --  The call is resolved and expanded, and must not be analyzed again
+
+      if not Side_Effect_Free (N) then
+         Set_Analyzed (N);
+         Remove_Side_Effects (N);
+      end if;
+
+      Insert_Actions
+        (N,
+         Make_Inherited_Optional_Checks (N, Etype (Subp), Etype (Called)));
+   end Check_Inherited_Optional_Result;
 
    ----------------------------
    -- Check_Optional_Actuals --
@@ -4341,6 +4737,54 @@ package body Optional_Objects is
       return S;
    end Declare_Constrained_Subtype;
 
+   ---------------------------------------
+   -- Convert_Inherited_Optional_Actual --
+   ---------------------------------------
+
+   procedure Convert_Inherited_Optional_Actual
+     (Actual : Node_Id;
+      Formal : Entity_Id)
+   is
+      Act_Typ : constant Entity_Id := Etype (Actual);
+      Typ     : constant Entity_Id := Etype (Formal);
+      Ref     : Node_Id;
+
+   begin
+      --  Null has no value to convert or check
+
+      if Ekind (Formal) = E_In_Parameter and then Is_Null_Actual (Actual) then
+         Rewrite (Actual, Make_Null (Sloc (Actual)));
+         Analyze_And_Resolve (Actual, Base_Type (Typ));
+         return;
+      end if;
+
+      if Is_Inline_Optional (Typ) and then Is_Volatile_Optional (Actual) then
+         Capture_Optional_Operand (Actual);
+      end if;
+
+      --  A default expression has been converted from the type of the parent
+
+      if Nkind (Actual) = N_Unchecked_Type_Conversion
+        and then Base_Type (Etype (Expression (Actual))) = Base_Type (Typ)
+      then
+         Rewrite (Actual, Relocate_Node (Expression (Actual)));
+      else
+         Rewrite (Actual,
+           Unchecked_Convert_To (Base_Type (Typ), Relocate_Node (Actual)));
+      end if;
+
+      Analyze_And_Resolve (Actual, Base_Type (Typ));
+
+      if Ekind (Formal) = E_In_Parameter
+        and then not Is_Empty_List
+                       (Make_Inherited_Actual_Checks (Actual, Typ, Act_Typ))
+      then
+         Ref := Duplicate_Subexpr (Actual);
+         Insert_Actions
+           (Actual, Make_Inherited_Actual_Checks (Ref, Typ, Act_Typ));
+      end if;
+   end Convert_Inherited_Optional_Actual;
+
    ------------------------------
    -- Declaration_Pin_Cleanups --
    ------------------------------
@@ -5541,6 +5985,105 @@ package body Optional_Objects is
       return W;
    end Existing_Wrapper;
 
+   ----------------------
+   -- Defer_Derivation --
+   ----------------------
+
+   function Defer_Derivation
+     (Parent_Type  : Entity_Id;
+      Derived_Type : Entity_Id) return Boolean
+   is
+      Decl  : constant Node_Id := Parent (Derived_Type);
+      Elmt  : Elmt_Id;
+      F     : Entity_Id;
+      Found : Boolean := False;
+      Subp  : Entity_Id;
+
+   begin
+      if not Null_Inclusions_Used
+        or else No (First_Subtype_Wrapper (Parent_Type))
+        or else Is_Tagged_Type (Parent_Type)
+        or else Is_Tagged_Type (Derived_Type)
+        or else Is_Generic_Type (Derived_Type)
+      then
+         return False;
+
+      --  The declaration of a type with constraints has been rewritten as a
+      --  subtype declaration. That made in an instance for the actual of a
+      --  formal type declares no new type.
+
+      elsif not (Nkind (Decl) = N_Full_Type_Declaration
+                  or else (Nkind (Decl) = N_Subtype_Declaration
+                            and then No (Generic_Parent_Type (Decl))))
+      then
+         return False;
+
+      --  A type derived from a formal type inherits the subprograms that the
+      --  latter has in the generic unit, also in the instances.
+
+      elsif Present (Formal_Ancestor (Derived_Type)) then
+         return False;
+      end if;
+
+      for J in reverse 1 .. Derivations.Last loop
+         if Derivations.Table (J).Derived_Type = Derived_Type then
+            return False;
+         end if;
+      end loop;
+
+      --  Is the wrapper of the parent type used by a primitive?
+
+      Elmt :=
+        First_Elmt
+          (Collect_Primitive_Operations (Parent_Type, Both_Views => True));
+      while Present (Elmt) and then not Found loop
+         Subp  := Node (Elmt);
+         Found := Is_Optional_Primitive_Of (Parent_Type, Subp, Subp);
+
+         F := First_Formal (Subp);
+         while Present (F) and then not Found loop
+            Found := Is_Optional_Primitive_Of (Parent_Type, F, Subp);
+            Next_Formal (F);
+         end loop;
+
+         Next_Elmt (Elmt);
+      end loop;
+
+      --  If a wrapper of the derived type would not be legal here, the
+      --  subprograms are inherited as if null or Parent were another type.
+
+      if not Found
+        or else (not Is_Inline_Candidate (Derived_Type)
+                  and then Heap_Restriction /= "")
+      then
+         return False;
+      end if;
+
+      Derivations.Append ((Parent_Type, Derived_Type, Begun => False));
+      return True;
+   end Defer_Derivation;
+
+   ---------------------------
+   -- Derived_Optional_Type --
+   ---------------------------
+
+   function Derived_Optional_Type
+     (Typ          : Entity_Id;
+      Parent_Type  : Entity_Id;
+      Derived_Type : Entity_Id) return Entity_Id
+   is
+   begin
+      if Null_Inclusions_Used
+        and then Is_Optional_Type (Typ)
+        and then Base_Type (Typ) = First_Subtype_Wrapper (Parent_Type)
+        and then Is_Deferred_Derivation (Derived_Type)
+      then
+         return First_Subtype_Wrapper (Derived_Type);
+      else
+         return Empty;
+      end if;
+   end Derived_Optional_Type;
+
    -------------------------
    -- Expand_Inline_Check --
    -------------------------
@@ -6280,6 +6823,138 @@ package body Optional_Objects is
    end Expand_Scalar_Optional_Conversion;
 
    ---------------------------
+   -- First_Subtype_Wrapper --
+   ---------------------------
+
+   function First_Subtype_Wrapper (Typ : Entity_Id) return Entity_Id is
+      First : constant Entity_Id := First_Subtype (Typ);
+      W     : Entity_Id          := Optional_Wrapper (First);
+
+   begin
+      if No (W) and then Present (Incomplete_View (First)) then
+         W := Optional_Wrapper (Incomplete_View (First));
+      end if;
+
+      if No (W)
+        and then Is_Private_Type (First)
+        and then Present (Full_View (First))
+      then
+         W := Optional_Wrapper (Full_View (First));
+      end if;
+
+      return (if Present (W) then Base_Type (W) else Empty);
+   end First_Subtype_Wrapper;
+
+   ---------------------
+   -- Formal_Ancestor --
+   ---------------------
+
+   function Formal_Ancestor (Derived_Type : Entity_Id) return Entity_Id is
+      function Parent_Mark (Decl : Node_Id) return Node_Id;
+      --  Return the name of the parent type in Decl, the original declaration
+      --  of a derived type or of a formal derived type, otherwise Empty.
+
+      -----------------
+      -- Parent_Mark --
+      -----------------
+
+      function Parent_Mark (Decl : Node_Id) return Node_Id is
+      begin
+         if Nkind (Decl) = N_Full_Type_Declaration
+           and then Nkind (Type_Definition (Decl)) = N_Derived_Type_Definition
+         then
+            return Subtype_Indication (Type_Definition (Decl));
+
+         elsif Nkind (Decl) = N_Formal_Type_Declaration
+           and then Nkind (Formal_Type_Definition (Decl)) =
+                      N_Formal_Derived_Type_Definition
+         then
+            return Subtype_Mark (Formal_Type_Definition (Decl));
+
+         else
+            return Empty;
+         end if;
+      end Parent_Mark;
+
+      --  Local variables
+
+      Decl : constant Node_Id := Original_Node (Parent (Derived_Type));
+      E    : Entity_Id;
+      Ind  : Node_Id := Empty;
+
+      Formal_Found : Boolean := False;
+      --  True if a formal type, or the subtype that stands for its actual, has
+      --  been found.
+
+   --  Start of processing for Formal_Ancestor
+
+   begin
+      --  In an instance, Derived_Type may itself be the subtype that stands
+      --  for the actual of a formal type.
+
+      if Nkind (Decl) = N_Subtype_Declaration
+        and then Present (Generic_Parent_Type (Decl))
+      then
+         E := Generic_Parent_Type (Decl);
+
+      else
+         Ind := Parent_Mark (Decl);
+
+         if No (Ind) then
+            return Empty;
+         end if;
+      end if;
+
+      --  Look through the subtypes declared in the generic unit, and through
+      --  the formal types: the ancestor of a formal type may be a formal type
+      --  of the same unit or of an enclosing one, which has itself been
+      --  replaced by its actual if the latter is an instance.
+
+      loop
+         if Present (Ind) then
+            if Nkind (Ind) = N_Subtype_Indication then
+               Ind := Subtype_Mark (Ind);
+            end if;
+
+            if not Is_Entity_Name (Ind) or else No (Entity (Ind)) then
+               return Empty;
+            end if;
+
+            E := Entity (Ind);
+         end if;
+
+         if Is_Generic_Type (E) then
+            Formal_Found := True;
+            Ind := Parent_Mark (Original_Node (Parent (E)));
+
+            if No (Ind) then
+               return Etype (Base_Type (E));
+            end if;
+
+         elsif Nkind (Parent (E)) /= N_Subtype_Declaration then
+            return (if Formal_Found then E else Empty);
+
+         --  In an instance, the attribute is already the ancestor, unless that
+         --  is the actual of another formal type.
+
+         elsif Present (Generic_Parent_Type (Parent (E))) then
+            Formal_Found := True;
+            Ind := Empty;
+            E   := Generic_Parent_Type (Parent (E));
+
+         --  Another subtype, or a derived type with a constraint, whose
+         --  declaration has been rewritten as that of a subtype.
+
+         elsif Nkind (Original_Node (Parent (E))) = N_Subtype_Declaration then
+            Ind := Subtype_Indication (Parent (E));
+
+         else
+            return (if Formal_Found then E else Empty);
+         end if;
+      end loop;
+   end Formal_Ancestor;
+
+   ---------------------------
    -- Has_Abstract_Equality --
    ---------------------------
 
@@ -6396,6 +7071,59 @@ package body Optional_Objects is
 
       return False;
    end Has_Dependent_Optional_Dereference;
+
+   ----------------------------
+   -- Has_Inherited_Optional --
+   ----------------------------
+
+   function Has_Inherited_Optional (Subp : Entity_Id) return Boolean is
+      function Differs (T1, T2 : Entity_Id) return Boolean;
+      --  True if T1 and T2 are different optional wrappers, or anonymous
+      --  access types designating them
+
+      -------------
+      -- Differs --
+      -------------
+
+      function Differs (T1, T2 : Entity_Id) return Boolean is
+        (if Ekind (T1) = E_Anonymous_Access_Type
+           and then Ekind (T2) = E_Anonymous_Access_Type
+         then Differs (Designated_Type (T1), Designated_Type (T2))
+         else Is_Optional_Type (T1)
+           and then Is_Optional_Type (T2)
+           and then Base_Type (T1) /= Base_Type (T2));
+
+      --  Local variables
+
+      Called : constant Entity_Id := Called_Subprogram (Subp);
+      F      : Entity_Id;
+      P      : Entity_Id;
+
+   --  Start of processing for Has_Inherited_Optional
+
+   begin
+      if No (Called) then
+         return False;
+
+      elsif Ekind (Subp) = E_Function
+        and then Differs (Etype (Subp), Etype (Called))
+      then
+         return True;
+      end if;
+
+      F := First_Formal (Subp);
+      P := First_Formal (Called);
+      while Present (F) and then Present (P) loop
+         if Differs (Etype (F), Etype (P)) then
+            return True;
+         end if;
+
+         Next_Formal (F);
+         Next_Formal (P);
+      end loop;
+
+      return False;
+   end Has_Inherited_Optional;
 
    -----------------------
    -- Has_Inline_Interp --
@@ -6843,6 +7571,35 @@ package body Optional_Objects is
       return Found;
    end Has_User_Code_Call;
 
+   ----------------------
+   -- Heap_Restriction --
+   ----------------------
+
+   function Heap_Restriction return String is
+   begin
+      if Restriction_Active (No_Finalization) then
+         return "not allowed with restriction No_Finalization";
+
+      elsif Restriction_Active (No_Allocators) then
+         return "not allowed with restriction No_Allocators";
+
+      elsif Restriction_Active (No_Implicit_Heap_Allocations) then
+         return
+           "not allowed with restriction No_Implicit_Heap_Allocations";
+
+      elsif Restriction_Active (No_Standard_Storage_Pools) then
+         return "not allowed with restriction No_Standard_Storage_Pools";
+
+      elsif Present (Default_Pool) and then Nkind (Default_Pool) = N_Null then
+         return
+           "needs heap storage, not allowed with pragma "
+           & "Default_Storage_Pool (null)";
+
+      else
+         return "";
+      end if;
+   end Heap_Restriction;
+
    ----------------------------
    -- Hoist_Optional_Indexes --
    ----------------------------
@@ -6977,6 +7734,55 @@ package body Optional_Objects is
       return False;
    end In_Ignored_Ghost_Scope;
 
+   ---------------------------
+   -- In_Predicate_Function --
+   ---------------------------
+
+   function In_Predicate_Function
+     (N   : Node_Id;
+      Typ : Entity_Id) return Boolean
+   is
+      Func : constant Entity_Id := Predicate_Function (Typ);
+      P    : Node_Id   := Parent (N);
+      S    : Entity_Id := Current_Scope;
+
+   begin
+      if No (Func) then
+         return False;
+      end if;
+
+      --  The expression of the aspect, and that of the pragma made for it, are
+      --  also analyzed out of the function.
+
+      while Present (P) and then Nkind (P) in N_Subexpr
+                                            | N_Component_Association
+                                            | N_Parameter_Association
+                                            | N_Pragma_Argument_Association
+      loop
+         P := Parent (P);
+      end loop;
+
+      if (Nkind (P) = N_Aspect_Specification
+           and then Entity (P) = Typ
+           and then Get_Aspect_Id (P) in Aspect_Dynamic_Predicate
+                                       | Aspect_Ghost_Predicate
+                                       | Aspect_Predicate
+                                       | Aspect_Static_Predicate)
+        or else (Nkind (P) = N_Pragma
+                  and then Pragma_Name (P) = Name_Predicate
+                  and then Present (Corresponding_Aspect (P))
+                  and then Entity (Corresponding_Aspect (P)) = Typ)
+      then
+         return True;
+      end if;
+
+      while Present (S) and then not Is_Subprogram (S) loop
+         S := Scope (S);
+      end loop;
+
+      return Present (S) and then S = Func;
+   end In_Predicate_Function;
+
    -----------------------
    -- In_Template_Scope --
    -----------------------
@@ -6995,6 +7801,148 @@ package body Optional_Objects is
 
       return False;
    end In_Template_Scope;
+
+   -------------------------------
+   -- Inherited_Optional_Formal --
+   -------------------------------
+
+   function Inherited_Optional_Formal (Formal : Entity_Id) return Entity_Id is
+      Called : Entity_Id;
+      F      : Entity_Id;
+      P      : Entity_Id;
+
+   begin
+      if not Null_Inclusions_Used
+        or else not Is_Type (Etype (Formal))
+        or else not Is_Optional_Type (Etype (Formal))
+      then
+         return Empty;
+      end if;
+
+      Called := Called_Subprogram (Scope (Formal));
+
+      if No (Called) then
+         return Empty;
+      end if;
+
+      F := First_Formal (Scope (Formal));
+      P := First_Formal (Called);
+      while Present (F) and then F /= Formal loop
+         Next_Formal (F);
+         Next_Formal (P);
+      end loop;
+
+      if Present (F)
+        and then Present (P)
+        and then Is_Optional_Type (Etype (P))
+        and then Base_Type (Etype (P)) /= Base_Type (Etype (Formal))
+      then
+         return P;
+      else
+         return Empty;
+      end if;
+   end Inherited_Optional_Formal;
+
+   -------------------------------
+   -- Inherited_Optional_Result --
+   -------------------------------
+
+   function Inherited_Optional_Result (Subp : Entity_Id) return Entity_Id is
+      Called : constant Entity_Id := Called_Subprogram (Subp);
+
+   begin
+      if Present (Called)
+        and then Ekind (Subp) = E_Function
+        and then Is_Optional_Type (Etype (Subp))
+        and then Is_Optional_Type (Etype (Called))
+        and then Base_Type (Etype (Subp)) /= Base_Type (Etype (Called))
+      then
+         return Called;
+      else
+         return Empty;
+      end if;
+   end Inherited_Optional_Result;
+
+   --------------------------------
+   -- Instance_Parent_Subprogram --
+   --------------------------------
+
+   function Instance_Parent_Subprogram
+     (Subp         : Entity_Id;
+      Derived_Type : Entity_Id) return Entity_Id
+   is
+      Ancestor : Entity_Id;
+      Op       : Entity_Id;
+      W        : Entity_Id;
+
+      function Uses (Op, W : Entity_Id) return Boolean;
+      --  True if a formal or the result of Op is of the optional wrapper W, or
+      --  of an anonymous access type designating it.
+
+      ----------
+      -- Uses --
+      ----------
+
+      function Uses (Op, W : Entity_Id) return Boolean is
+         function Is_W (E : Entity_Id) return Boolean is
+           (Is_Type (Etype (E))
+             and then
+               Base_Type
+                 (if Ekind (Etype (E)) = E_Anonymous_Access_Type
+                  then Designated_Type (Etype (E)) else Etype (E)) = W);
+
+         F : Entity_Id := First_Formal (Op);
+
+      begin
+         while Present (F) loop
+            if Is_W (F) then
+               return True;
+            end if;
+
+            Next_Formal (F);
+         end loop;
+
+         return Is_W (Op);
+      end Uses;
+
+   --  Start of processing for Instance_Parent_Subprogram
+
+   begin
+      if not Null_Inclusions_Used then
+         return Empty;
+      end if;
+
+      Ancestor := Formal_Ancestor (Derived_Type);
+
+      if No (Ancestor) then
+         return Empty;
+      end if;
+
+      W := First_Subtype_Wrapper (Ancestor);
+
+      if No (W) or else Uses (Subp, W) then
+         return Empty;
+      end if;
+
+      --  An overriding subprogram is not used: the subprograms of the formal
+      --  type are those of its ancestor (RM 12.5.1(21)).
+
+      Op := Subp;
+
+      loop
+         if Present (Alias (Op)) then
+            Op := Alias (Op);
+         elsif Present (Overridden_Operation (Op)) then
+            Op := Overridden_Operation (Op);
+         else
+            return Empty;
+         end if;
+
+         if Uses (Op, W) then
+            return Op;
+         end if;
+      end loop;
+   end Instance_Parent_Subprogram;
 
    ---------------------
    -- Insertion_Point --
@@ -7644,6 +8592,71 @@ package body Optional_Objects is
       end if;
    end Insert_Owned_Release_Checks;
 
+   ----------------------------
+   -- Is_Deferred_Derivation --
+   ----------------------------
+
+   function Is_Deferred_Derivation (Derived_Type : Entity_Id) return Boolean
+   is
+   begin
+      for J in reverse 1 .. Derivations.Last loop
+         if Derivations.Table (J).Derived_Type = Derived_Type
+           or else (Is_Base_Type (Derived_Type)
+                     and then Derivations.Table (J).Derived_Type =
+                              First_Subtype (Derived_Type))
+         then
+            return Derivations.Table (J).Begun;
+         end if;
+      end loop;
+
+      return False;
+   end Is_Deferred_Derivation;
+
+   -----------------------------
+   -- Is_Derived_From_Subtype --
+   -----------------------------
+
+   function Is_Derived_From_Subtype (D, S : Entity_Id) return Boolean is
+      T   : Entity_Id := D;
+      Def : Node_Id;
+      Ind : Node_Id;
+
+   begin
+      loop
+         if T = S then
+            return True;
+         end if;
+
+         if Nkind (Original_Node (Parent (T))) = N_Subtype_Declaration then
+            Ind := Subtype_Indication (Original_Node (Parent (T)));
+
+         elsif Nkind (Original_Node (Parent (T))) = N_Full_Type_Declaration
+           and then T = First_Subtype (T)
+         then
+            Def := Type_Definition (Original_Node (Parent (T)));
+
+            if Nkind (Def) /= N_Derived_Type_Definition then
+               return False;
+            end if;
+
+            Ind := Subtype_Indication (Def);
+
+         else
+            return False;
+         end if;
+
+         if Nkind (Ind) = N_Subtype_Indication then
+            Ind := Subtype_Mark (Ind);
+         end if;
+
+         if not Is_Entity_Name (Ind) or else No (Entity (Ind)) then
+            return False;
+         end if;
+
+         T := Entity (Ind);
+      end loop;
+   end Is_Derived_From_Subtype;
+
    -------------------------------
    -- Is_Distributed_Assignment --
    -------------------------------
@@ -7905,6 +8918,52 @@ package body Optional_Objects is
         and then Present (Etype (Prefix (Prefix (N))))
         and then Is_Optional_Wrapper (Etype (Prefix (Prefix (N))));
    end Is_Optional_Dereference;
+
+   --------------------
+   -- Is_Null_Actual --
+   --------------------
+
+   function Is_Null_Actual (N : Node_Id) return Boolean is
+      Expr : Node_Id := N;
+
+   begin
+      loop
+         Expr := Original_Node (Expr);
+
+         exit when Nkind (Expr) not in N_Qualified_Expression
+                                     | N_Type_Conversion;
+         Expr := Expression (Expr);
+      end loop;
+
+      return Nkind (Expr) = N_Null;
+   end Is_Null_Actual;
+
+   ------------------------------
+   -- Is_Optional_Primitive_Of --
+   ------------------------------
+
+   function Is_Optional_Primitive_Of
+     (T    : Entity_Id;
+      E    : Entity_Id;
+      Subp : Entity_Id) return Boolean
+   is
+      Typ : Entity_Id := Etype (E);
+
+   begin
+      if not Null_Inclusions_Used
+        or else not (Comes_From_Source (Subp) or else Present (Alias (Subp)))
+        or else not Is_Type (Typ)
+      then
+         return False;
+      end if;
+
+      if Ekind (Typ) = E_Anonymous_Access_Type then
+         Typ := Designated_Type (Typ);
+      end if;
+
+      return Is_Optional_Type (Typ)
+        and then Base_Type (Typ) = First_Subtype_Wrapper (T);
+   end Is_Optional_Primitive_Of;
 
    ----------------------
    -- Is_Optional_Type --
@@ -9334,33 +10393,8 @@ package body Optional_Objects is
       if Inline_OK and then Is_Inline_Candidate (Typ) then
          null;
 
-      elsif Restriction_Active (No_Finalization) then
-         Error_Msg
-           ("null inclusion not allowed with restriction No_Finalization",
-            Loc);
-         return False;
-
-      elsif Restriction_Active (No_Allocators) then
-         Error_Msg
-           ("null inclusion not allowed with restriction No_Allocators", Loc);
-         return False;
-
-      elsif Restriction_Active (No_Implicit_Heap_Allocations) then
-         Error_Msg
-           ("null inclusion not allowed with restriction "
-            & "No_Implicit_Heap_Allocations", Loc);
-         return False;
-
-      elsif Restriction_Active (No_Standard_Storage_Pools) then
-         Error_Msg
-           ("null inclusion not allowed with restriction "
-            & "No_Standard_Storage_Pools", Loc);
-         return False;
-
-      elsif Present (Default_Pool) and then Nkind (Default_Pool) = N_Null then
-         Error_Msg
-           ("null inclusion needs heap storage, not allowed with pragma "
-            & "Default_Storage_Pool (null)", Loc);
+      elsif Heap_Restriction /= "" then
+         Error_Msg ("null inclusion " & Heap_Restriction, Loc);
          return False;
       end if;
 
@@ -9721,6 +10755,64 @@ package body Optional_Objects is
 
       return Result;
    end Make_Group_Pins;
+
+   ----------------------------------
+   -- Make_Inherited_Actual_Checks --
+   ----------------------------------
+
+   function Make_Inherited_Actual_Checks
+     (Ref  : Node_Id;
+      Typ  : Entity_Id;
+      From : Entity_Id) return List_Id
+   is
+      D : Entity_Id;
+      S : Entity_Id;
+
+   begin
+      if not Is_Inline_Optional (Typ) then
+         return New_List;
+      end if;
+
+      D := First_Subtype (Optional_Value_Type (From));
+      S := Optional_Value_Subtype (Typ);
+
+      --  The values of a type derived from S, not from S'Base, belong to S and
+      --  satisfy its predicate.
+
+      if Is_Derived_From_Subtype (D, S) then
+         return New_List;
+      end if;
+
+      Freeze_Before (Ref, S);
+
+      return
+        Make_Value_Checks
+          (Ref, S,
+           Check_Range     => not In_Subrange_Of (D, S),
+           Check_Predicate => Predicate_Enabled (S));
+   end Make_Inherited_Actual_Checks;
+
+   ------------------------------------
+   -- Make_Inherited_Optional_Checks --
+   ------------------------------------
+
+   function Make_Inherited_Optional_Checks
+     (Ref  : Node_Id;
+      Typ  : Entity_Id;
+      From : Entity_Id) return List_Id
+   is
+      D : constant Entity_Id := First_Subtype (Optional_Value_Type (Typ));
+
+   begin
+      return
+        Make_Value_Checks
+          (Ref, D,
+           Check_Range     =>
+             Is_Inline_Optional (Typ)
+               and then
+                 Value_Range_Check_Needed (D, Optional_Value_Type (From)),
+           Check_Predicate => Predicate_Enabled (D));
+   end Make_Inherited_Optional_Checks;
 
    ---------------------------
    -- Make_Inline_Aggregate --
@@ -11781,6 +12873,74 @@ package body Optional_Objects is
         and then not Is_Unchecked_Union
                        (Implementation_Base_Type (Etype (Prefix (Sel))));
    end Needs_Variant_Recheck;
+
+   -----------------------
+   -- Make_Value_Checks --
+   -----------------------
+
+   function Make_Value_Checks
+     (Ref             : Node_Id;
+      S               : Entity_Id;
+      Check_Range     : Boolean;
+      Check_Predicate : Boolean) return List_Id
+   is
+      Checks : constant List_Id    := New_List;
+      Inline : constant Boolean    := Is_Inline_Optional (Etype (Ref));
+      Loc    : constant Source_Ptr := Sloc (Ref);
+
+      function Bound (Name : Name_Id) return Node_Id is
+        (Make_Attribute_Reference (Loc,
+           Prefix         => New_Occurrence_Of (S, Loc),
+           Attribute_Name => Name));
+      --  S'First or S'Last
+
+      Val : Node_Id;
+
+   begin
+      --  The value is of another type: the conversion is an unchecked one, to
+      --  the base type, so that nothing is assumed.
+
+      if Check_Range and then not Range_Checks_Suppressed (S) then
+         Append_To (Checks,
+           Make_Raise_Constraint_Error (Loc,
+             Condition =>
+               Make_And_Then (Loc,
+                 Left_Opnd  => Make_Inline_Has (New_Copy_Tree (Ref)),
+                 Right_Opnd =>
+                   Make_Not_In (Loc,
+                     Left_Opnd  =>
+                       Unchecked_Convert_To (Base_Type (S),
+                         Make_Inline_Value
+                           (New_Copy_Tree (Ref), Checked => False)),
+                     Right_Opnd =>
+                       Make_Range (Loc,
+                         Low_Bound  => Bound (Name_First),
+                         High_Bound => Bound (Name_Last)))),
+             Reason    => CE_Range_Check_Failed));
+      end if;
+
+      if Check_Predicate then
+         if Inline then
+            Val :=
+              Unchecked_Convert_To (S,
+                Make_Inline_Value (New_Copy_Tree (Ref), Checked => False));
+         else
+            Val := Make_Designated_Ref (New_Copy_Tree (Ref));
+         end if;
+
+         Set_Comes_From_Source (Val, True);
+         Append_To (Checks,
+           Make_If_Statement (Loc,
+             Condition       =>
+               (if Inline then Make_Inline_Has (New_Copy_Tree (Ref))
+                else Make_Op_Ne (Loc,
+                       Left_Opnd  => Make_Component_Ref (New_Copy_Tree (Ref)),
+                       Right_Opnd => Make_Null (Loc))),
+             Then_Statements => New_List (Make_Predicate_Check (S, Val))));
+      end if;
+
+      return Checks;
+   end Make_Value_Checks;
 
    --------------------------
    -- Optional_Access_Type --
@@ -16157,6 +17317,175 @@ package body Optional_Objects is
       return False;
    end Replace_Optional_Target_Names;
 
+   -------------------------------
+   -- Representation_Difference --
+   -------------------------------
+
+   function Representation_Difference (W1, W2 : Entity_Id) return String
+   is
+      function Value_Type (W : Entity_Id) return Entity_Id;
+      --  The full view of the type of the values of W
+
+      ----------------
+      -- Value_Type --
+      ----------------
+
+      function Value_Type (W : Entity_Id) return Entity_Id is
+         T : constant Entity_Id := First_Subtype (Optional_Value_Type (W));
+         U : constant Entity_Id := Underlying_Type (T);
+
+      begin
+         return (if Present (U) then U else T);
+      end Value_Type;
+
+      --  Local variables
+
+      T1 : constant Entity_Id := Value_Type (W1);
+      T2 : constant Entity_Id := Value_Type (W2);
+
+      function Has_Clause
+        (T  : Entity_Id;
+         Id : Attribute_Id) return Boolean;
+      --  True if attribute Id is specified for T itself
+
+      function Has_Own_Layout return Boolean;
+      --  True if a type of the derivations from T2 to T1 has a specified size
+      --  or alignment
+
+      function Has_Own_Discriminants return Boolean;
+      --  True if one of these types has a discriminant part
+
+      function Parent_Subtype (T : Entity_Id) return Entity_Id;
+      --  The first subtype of the parent type of T, or Empty if T is not
+      --  derived or is T2
+
+      ----------------
+      -- Has_Clause --
+      ----------------
+
+      function Has_Clause
+        (T  : Entity_Id;
+         Id : Attribute_Id) return Boolean
+      is
+         Clause : constant Node_Id := Get_Attribute_Definition_Clause (T, Id);
+
+      begin
+         return Present (Clause)
+           and then Is_Entity_Name (Name (Clause))
+           and then Present (Entity (Name (Clause)))
+           and then First_Subtype (Entity (Name (Clause))) = T;
+      end Has_Clause;
+
+      ---------------------------
+      -- Has_Own_Discriminants --
+      ---------------------------
+
+      function Has_Own_Discriminants return Boolean is
+         Decl : Node_Id;
+         T    : Entity_Id := T1;
+
+      begin
+         while Present (Parent_Subtype (T)) loop
+            Decl := Original_Node (Parent (T));
+
+            if Nkind (Decl) in N_Full_Type_Declaration
+                             | N_Private_Type_Declaration
+              and then Present (Discriminant_Specifications (Decl))
+            then
+               return True;
+            end if;
+
+            T := Parent_Subtype (T);
+         end loop;
+
+         return False;
+      end Has_Own_Discriminants;
+
+      --------------------
+      -- Has_Own_Layout --
+      --------------------
+
+      function Has_Own_Layout return Boolean is
+         T : Entity_Id := T1;
+
+      begin
+         while Present (Parent_Subtype (T)) loop
+            if Has_Clause (T, Attribute_Size)
+              or else Has_Clause (T, Attribute_Object_Size)
+              or else Has_Clause (T, Attribute_Value_Size)
+              or else Has_Clause (T, Attribute_Alignment)
+            then
+               return True;
+            end if;
+
+            T := Parent_Subtype (T);
+         end loop;
+
+         return False;
+      end Has_Own_Layout;
+
+      --------------------
+      -- Parent_Subtype --
+      --------------------
+
+      function Parent_Subtype (T : Entity_Id) return Entity_Id is
+         B : constant Entity_Id := Base_Type (T);
+
+      begin
+         if B = Base_Type (T2) or else Etype (B) = B then
+            return Empty;
+         else
+            return First_Subtype (Etype (B));
+         end if;
+      end Parent_Subtype;
+
+   --  Start of processing for Representation_Difference
+
+   begin
+      if Is_Inline_Optional (W1) /= Is_Inline_Optional (W2) then
+         return
+           "null or & is not represented like null or &, since one of the "
+           & "types is private where its null inclusion is declared";
+
+      --  The access type of a boxed wrapper designates a constrained type or
+      --  an unconstrained one. A derived type with its own discriminants does
+      --  not have the layout of its parent.
+
+      elsif Is_Composite_Type (T1)
+        and then Is_Constrained (T1) /= Is_Constrained (T2)
+      then
+         return "type & is constrained, whereas type & is not";
+
+      elsif Is_Composite_Type (T1) and then Has_Own_Discriminants then
+         return "type & does not have the discriminants of type &";
+
+      elsif not Has_Compatible_Representation (T1, T2)
+        or else Has_Biased_Representation (T1) /=
+                Has_Biased_Representation (T2)
+      then
+         return "type & does not have the representation of type &";
+
+      --  The sizes and alignments that are known are given by a clause or
+      --  computed from the declaration of the types. There may be a clause
+      --  for one of the types only.
+
+      elsif (Known_Esize (T1)
+              and then Known_Esize (T2)
+              and then Esize (T1) /= Esize (T2))
+        or else (Known_Alignment (T1)
+                  and then Known_Alignment (T2)
+                  and then Alignment (T1) /= Alignment (T2))
+        or else (Has_Own_Layout
+                  and then not (Known_Esize (T2)
+                                 and then Known_Alignment (T2)))
+      then
+         return "type & does not have the size and alignment of type &";
+
+      else
+         return "";
+      end if;
+   end Representation_Difference;
+
    ---------------------------------
    -- Resolve_Optional_Conversion --
    ---------------------------------
@@ -16196,6 +17525,36 @@ package body Optional_Objects is
            Make_Designated_Ref (Relocate_Node (Expression (N))));
          Analyze (Expression (N));
          Set_Etype (N, Etype (Expression (N)));
+      end if;
+
+      --  The value of type T in a predicate of T, passed for a parameter null
+      --  or T: its predicate would be checked again, by a call of the same
+      --  function. This is a warning for a parameter of type T, but an error
+      --  here, as the support subprograms of the wrapper do not exist yet.
+
+      if Is_Optional_Type (Typ)
+        and then Has_Predicates (Optional_Value_Subtype (Typ))
+        and then In_Predicate_Function (N, Optional_Value_Subtype (Typ))
+      then
+         if Is_Entity_Name (N)
+           and then Present (Entity (N))
+           and then Is_Formal (Entity (N))
+         then
+            Error_Msg_NE
+              ("current instance of type & cannot be converted to an optional "
+               & "object", N, Optional_Value_Subtype (Typ));
+         else
+            Error_Msg_NE
+              ("value of type & cannot be converted to an optional object in "
+               & "its own predicate", N, Optional_Value_Subtype (Typ));
+         end if;
+
+         Error_Msg_NE
+           ("\\use an explicit subtype of & to carry the predicate",
+            N, Optional_Value_Subtype (Typ));
+         Rewrite (N, Make_Null (Loc));
+         Analyze_And_Resolve (N, Typ);
+         return;
       end if;
 
       if Is_Optional_Type (Typ) then
@@ -17554,6 +18913,44 @@ package body Optional_Objects is
 
       return True;
    end Valid_Scalar_Optional_Conversion;
+
+   ------------------------------
+   -- Value_Range_Check_Needed --
+   ------------------------------
+
+   function Value_Range_Check_Needed
+     (D : Entity_Id;
+      P : Entity_Id) return Boolean
+   is
+      T   : Entity_Id := D;
+      Def : Node_Id;
+
+   begin
+      --  Nothing to check if no derivation from P to D has a constraint (a
+      --  NaN is not in the range of a floating-point type)
+
+      loop
+         T := First_Subtype (T);
+
+         if Base_Type (T) = Base_Type (P) then
+            return False;
+         end if;
+
+         Def := Original_Node (Parent (T));
+
+         exit when Nkind (Def) /= N_Full_Type_Declaration
+           or else Nkind (Type_Definition (Def)) /= N_Derived_Type_Definition;
+
+         Def := Subtype_Indication (Type_Definition (Def));
+
+         exit when not Is_Entity_Name (Def)
+           or else First_Subtype (Entity (Def)) /= Entity (Def);
+
+         T := Entity (Def);
+      end loop;
+
+      return not In_Subrange_Of (P, D);
+   end Value_Range_Check_Needed;
 
    -----------------
    -- Verify_Pins --
