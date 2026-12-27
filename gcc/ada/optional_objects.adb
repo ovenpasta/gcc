@@ -1011,6 +1011,11 @@ package body Optional_Objects is
       S_In_Spec_Expr     : constant Boolean           := In_Spec_Expression;
       S_Inside_A_Generic : constant Boolean           := Inside_A_Generic;
 
+      Generic_Main : constant Boolean :=
+        Nkind (Unit (Main_Spec_Or_Body)) in N_Generic_Package_Declaration
+                                          | N_Generic_Subprogram_Declaration;
+      --  A generic unit is compiled, which gets no code
+
       Anchor : Node_Id;
       Last_D : Node_Id;
       W      : Entity_Id;
@@ -1037,7 +1042,8 @@ package body Optional_Objects is
       --  Structural_Associations), and always expanded when code is
       --  generated: the other compilations rely on them.
 
-      Expander_Active    := Operating_Mode = Generate_Code;
+      Expander_Active    :=
+        Operating_Mode = Generate_Code and then not Generic_Main;
       Full_Analysis      := True;
       In_Spec_Expression := False;
       Inside_A_Generic   := False;
@@ -1083,6 +1089,23 @@ package body Optional_Objects is
          Mark_Link_Once (Next (Last_D));
       else
          Mark_Link_Once (First (Declarations (Aux)));
+      end if;
+
+      --  A generic unit gets no code, and the back end does not elaborate
+      --  what the declarations of its wrappers refer to: once analyzed,
+      --  they are removed from its tree (the entities remain).
+
+      if Generic_Main then
+         loop
+            declare
+               D : constant Node_Id :=
+                 (if Present (Last_D) then Next (Last_D)
+                  else First (Declarations (Aux)));
+            begin
+               exit when No (D);
+               Remove (D);
+            end;
+         end loop;
       end if;
 
       return W;
@@ -3421,6 +3444,17 @@ package body Optional_Objects is
       Scan (N);
       return Found;
    end Contains_Unregioned;
+
+   ----------------------------------
+   -- Detach_Instance_Declarations --
+   ----------------------------------
+
+   procedure Detach_Instance_Declarations (Body_Cunit : Node_Id) is
+   begin
+      if Null_Inclusions_Used then
+         Set_Declarations (Aux_Decls_Node (Body_Cunit), No_List);
+      end if;
+   end Detach_Instance_Declarations;
 
    ------------------------------
    -- Declaration_Pin_Cleanups --

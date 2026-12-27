@@ -7662,6 +7662,11 @@ package body Sem_Ch12 is
 
       Set_Parent_Spec (Act_Decl, Parent_Spec (N));
 
+      --  GNAT extension (AI22-0152-1): wrappers declared there belong to
+      --  the spec only
+
+      Optional_Objects.Detach_Instance_Declarations (Parent (N));
+
       --  The new compilation unit is linked to its body, but both share the
       --  same file, so we do not set Body_Required on the new unit so as not
       --  to create a spurious dependency on a non-existent body in the ali.

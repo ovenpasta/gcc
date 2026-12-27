@@ -282,6 +282,16 @@ package Optional_Objects is
    --  is found to be limited because of a limited component, or a private
    --  type to have an elementary full view.
 
+   procedure Detach_Instance_Declarations (Body_Cunit : Node_Id);
+   --  Called by Sem_Ch12.Build_Instance_Compilation_Unit_Nodes, for a
+   --  library-level instance. The auxiliary declarations of the compilation
+   --  unit of the instantiation, which becomes that of the instance body,
+   --  Body_Cunit, have been relocated to that of the instance declaration,
+   --  but the list is still referenced by both. Wrappers may have been
+   --  declared there already (when the template of a generic unit named in
+   --  the context clause was analyzed): leave them to the declaration only,
+   --  as they would otherwise be translated twice.
+
    function Declaration_Pin_Cleanups (Scop : Entity_Id) return List_Id;
    --  Called by Exp_Ch7.Expand_Cleanup_Actions for the block or body whose
    --  scope is Scop. Return the statements that remove the pins taken by
