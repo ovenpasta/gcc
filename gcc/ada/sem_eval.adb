@@ -1345,6 +1345,12 @@ package body Sem_Eval is
                end if;
             end;
 
+         --  GNAT extension (AI22-0152-1): after an error on its declaration, a
+         --  constant of an optional type may have the unconverted value null.
+
+         elsif Is_Record_Type (Ltyp) then
+            return Unknown;
+
          --  For string types, we have two string literals and we proceed to
          --  compare them using the Ada style dictionary string comparison.
 
@@ -3297,9 +3303,50 @@ package body Sem_Eval is
       Operand     : constant Node_Id   := Expression (N);
       Target_Type : constant Entity_Id := Entity (Subtype_Mark (N));
 
+      function Belongs_To_Target return Boolean;
+      --  True if the value of the operand, which is known at compile time, is
+      --  in the range of the scalar subtype Target_Type and satisfies its
+      --  static predicate, if any.
+
+      -----------------------
+      -- Belongs_To_Target --
+      -----------------------
+
+      function Belongs_To_Target return Boolean is
+      begin
+         if not Is_In_Range (Operand, Target_Type) then
+            return False;
+
+         --  In the preanalysis of a default expression or of an expression
+         --  function, the predicate may not be known yet: do not fold, for the
+         --  warnings of the analysis that follows.
+
+         elsif not Has_Static_Predicate (Target_Type) then
+            return
+              not Has_Predicates (Target_Type)
+                or else Present (Predicate_Function (Target_Type));
+
+         elsif Is_Real_Type (Target_Type) then
+            return
+              Real_Or_String_Static_Predicate_Matches
+                (Val =>
+                   Make_Real_Literal (Sloc (Operand), Expr_Value_R (Operand)),
+                 Typ => Target_Type);
+
+         else
+            return
+              Choices_Match
+                (Operand, Static_Discrete_Predicate (Target_Type)) = Match;
+         end if;
+      end Belongs_To_Target;
+
+      --  Local variables
+
       Stat : Boolean;
       Fold : Boolean;
       Hex  : Boolean;
+
+   --  Start of processing for Eval_Qualified_Expression
 
    begin
       --  Can only fold if target is string or scalar and subtype is static.
@@ -3343,6 +3390,24 @@ package body Sem_Eval is
 
       elsif not Is_OK_Static_Subtype (Target_Type) then
          Set_Raises_Constraint_Error (N);
+         return;
+
+      --  GNAT extension (AI22-0152-1): the conversion of a value to null or S.
+      --  In the source, there is no qualified expression but an expression
+      --  whose expected type is optional: a value that does not belong to S is
+      --  legal, and raises Constraint_Error or Assertion_Error. As above, the
+      --  context of the operand is not static.
+
+      elsif Is_Converted_Optional_Value (N)
+        and then not Belongs_To_Target
+      then
+         Set_Is_Static_Expression (N, False);
+         Check_Non_Static_Context (Operand);
+
+         if Nkind (Operand) = N_Raise_Constraint_Error then
+            Set_Raises_Constraint_Error (N);
+         end if;
+
          return;
       end if;
 
@@ -6738,7 +6803,8 @@ package body Sem_Eval is
            and then Subtypes_Statically_Match
                       (Optional_Value_Subtype (T1),
                        Optional_Value_Subtype (T2),
-                       Formal_Derived_Matching);
+                       Formal_Derived_Matching)
+           and then Same_Optional_Predicates (T1, T2);
 
       --  No match if sizes different (from use of 'Object_Size). This test
       --  is excluded if Formal_Derived_Matching is True, as the base types

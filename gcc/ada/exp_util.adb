@@ -15224,7 +15224,13 @@ package body Exp_Util is
          --  expressions coming from source.
 
          if Is_Init_Proc (S) then
-            return Comes_From_Source (N);
+            return Comes_From_Source (N)
+
+              --  GNAT extension (AI22-0152-1): a value or null converted to an
+              --  optional subtype.
+
+              or else (Nkind (N) = N_Aggregate
+                        and then Is_Inline_Optional (Base_Type (Etype (N))));
 
          elsif Get_TSS_Name (S) /= TSS_Null
            and then not Is_Predicate_Function (S)

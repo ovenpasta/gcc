@@ -1088,7 +1088,8 @@ package body Ch3 is
    end P_Null_Inclusion;
 
    function P_Subtype_Indication
-     (Not_Null_Present : Boolean := False) return Node_Id
+     (Not_Null_Present : Boolean := False;
+      Defer_Check      : Boolean := True) return Node_Id
    is
       Type_Node : Node_Id;
 
@@ -1097,7 +1098,8 @@ package body Ch3 is
 
       if Token in Tok_Identifier | Tok_Operator_Symbol then
          Type_Node := P_Subtype_Mark;
-         return P_Subtype_Indication (Type_Node, Not_Null_Present);
+         return
+           P_Subtype_Indication (Type_Node, Not_Null_Present, Defer_Check);
 
       else
          --  Check for error of using record definition and treat it nicely,
@@ -1122,7 +1124,8 @@ package body Ch3 is
 
    function P_Subtype_Indication
      (Subtype_Mark     : Node_Id;
-      Not_Null_Present : Boolean := False) return Node_Id
+      Not_Null_Present : Boolean := False;
+      Defer_Check      : Boolean := True) return Node_Id
    is
       Indic_Node  : Node_Id;
       Constr_Node : Node_Id;
@@ -1137,7 +1140,17 @@ package body Ch3 is
       then
          return Subtype_Mark;
       else
-         if Not_Null_Present then
+         --  GNAT extension (AI22-0152-1): both can be given for a subtype
+         --  that includes null of a scalar type, which is only known by the
+         --  semantic analysis (see Optional_Objects.Exclude_Optional_Null).
+
+         if Not_Null_Present
+           and then not (Defer_Check
+                          and then All_Extensions_Allowed
+                          and then Nkind (Constr_Node) in N_Delta_Constraint
+                                                        | N_Digits_Constraint
+                                                        | N_Range_Constraint)
+         then
             Error_Msg_SP ("`NOT NULL` not allowed if constraint given");
          end if;
 
@@ -4541,7 +4554,7 @@ package body Ch3 is
          end if;
 
          Set_Subtype_Indication (Type_Def_Node,
-            P_Subtype_Indication (Not_Null_Present));
+            P_Subtype_Indication (Not_Null_Present, Defer_Check => False));
       end if;
 
       return Type_Def_Node;

@@ -3388,7 +3388,13 @@ package body Sem_Ch12 is
          --  Verify that there is no redundant null exclusion
 
          if Null_Exclusion_Present (N) then
-            if not Is_Access_Type (T) then
+            Check_Null_Exclusion_Supported (N, Subtype_Mark (N));
+            T := Entity (Subtype_Mark (N));
+
+            if not Null_Exclusion_Present (N) then
+               null;
+
+            elsif not Is_Access_Type (T) then
                Error_Msg_N
                  ("null exclusion can only apply to an access type", N);
 
@@ -4748,6 +4754,12 @@ package body Sem_Ch12 is
             end if;
 
          else
+            --  GNAT extension (AI22-0152-1): see Sem_Ch6.Analyze_Return_Type
+
+            if Null_Exclusion_Present (Spec) then
+               Exclude_Optional_Null (Result_Definition (Spec));
+            end if;
+
             Find_Type (Result_Definition (Spec));
             Typ := Entity (Result_Definition (Spec));
 

@@ -11277,7 +11277,8 @@ package body Sem_Res is
 
       if Has_Predicates (Target_Typ) then
          Check_Expression_Against_Static_Predicate
-           (Expr, Target_Typ, Static_Failure_Is_Error => True);
+           (Expr, Target_Typ,
+            Static_Failure_Is_Error => not Is_Converted_Optional_Value (N));
       end if;
    end Resolve_Qualified_Expression;
 

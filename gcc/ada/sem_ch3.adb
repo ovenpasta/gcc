@@ -1157,6 +1157,12 @@ package body Sem_Ch3 is
 
             if Null_Inclusion_In_Return_Present (T_Def) then
                Process_Null_Inclusion (Result_Definition (T_Def), T_Def);
+
+            --  Likewise for a null exclusion (no effect if it applies to an
+            --  access type).
+
+            elsif Null_Exclusion_In_Return_Present (T_Def) then
+               Exclude_Optional_Null (Result_Definition (T_Def));
             end if;
 
             Analyze (Result_Definition (T_Def));
@@ -1404,6 +1410,10 @@ package body Sem_Ch3 is
          --  If the access definition is of the form: ACCESS NOT NULL ..
          --  the subtype indication must be of an access type. Create
          --  a null-excluding subtype of it.
+
+         if Null_Excluding_Subtype (Def) and then Is_Entity_Name (S) then
+            Check_Null_Exclusion_Supported (Def, S);
+         end if;
 
          if Null_Excluding_Subtype (Def) then
             if not Is_Access_Type (Entity (S)) then
@@ -2072,15 +2082,11 @@ package body Sem_Ch3 is
       Generate_Definition (Id);
       Enter_Name (Id);
 
-      --  GNAT extension (AI22-0152-1): the subtype indication of a null
-      --  inclusion in a record component has been replaced by its optional
-      --  wrapper, or rejected, by the first pass on the components (see
-      --  Check_Anonymous_Access_Component). Other components (of protected
-      --  types) are rejected here.
+      --  GNAT extension (AI22-0152-1): null or the type being declared has
+      --  been replaced by its optional wrapper, or rejected, by the first pass
+      --  on the components (see Check_Anonymous_Access_Component).
 
-      if Null_Inclusion_Present (Component_Definition (N))
-        and then not Is_Record_Type (Current_Scope)
-      then
+      if Null_Inclusion_Present (Component_Definition (N)) then
          Process_Null_Inclusion (Ind, N);
       end if;
 
@@ -12378,11 +12384,12 @@ package body Sem_Ch3 is
 
    begin
       --  GNAT extension (AI22-0152-1): a component whose subtype indication
-      --  has a null inclusion denotes an optional wrapper. It is processed
-      --  here, before the scope of the record is entered, so that the wrapper
-      --  is declared in the enclosing scope, before the type declaration.
-      --  If the component designates the type being declared, the access
-      --  type of the wrapper designates its incomplete view, as above.
+      --  has a null inclusion denotes an optional wrapper. If the component
+      --  designates the type being declared, it is processed here, before the
+      --  scope of the record is entered: the access type of the wrapper
+      --  designates the incomplete view of the type, as above. Otherwise, see
+      --  Analyze_Component_Declaration, where the names of the components and
+      --  discriminants declared so far are visible.
 
       if Nkind (Comp_Def) = N_Component_Definition
         and then Null_Inclusion_Present (Comp_Def)
@@ -12409,9 +12416,6 @@ package body Sem_Ch3 is
                else
                   Rewrite (Ind, New_Occurrence_Of (Any_Type, Sloc (Ind)));
                end if;
-
-            else
-               Process_Null_Inclusion (Ind, Typ_Decl);
             end if;
          end;
 
@@ -13999,6 +14003,10 @@ package body Sem_Ch3 is
       Obj_Def : constant Node_Id := Object_Definition (N);
       New_T   : Entity_Id;
 
+      Excluded : Boolean := False;
+      --  GNAT extension (AI22-0152-1): True if N is declared with not null S,
+      --  S being an optional scalar subtype.
+
       procedure Check_Possible_Deferred_Completion
         (Prev_Id      : Entity_Id;
          Curr_Obj_Def : Node_Id);
@@ -14035,8 +14043,9 @@ package body Sem_Ch3 is
                Def_Id : constant Entity_Id  := Make_Temporary (Loc, 'S');
                Decl   : constant Node_Id    :=
                           Make_Subtype_Declaration (Loc,
-                            Defining_Identifier => Def_Id,
-                            Subtype_Indication  =>
+                            Defining_Identifier    => Def_Id,
+                            Null_Exclusion_Present => Excluded,
+                            Subtype_Indication     =>
                               Relocate_Node (Curr_Obj_Def));
 
             begin
@@ -14059,8 +14068,13 @@ package body Sem_Ch3 is
             --  ??? Another check needed: mismatch if disagreement
             --  between designated types/profiles .
          else
+            --  GNAT extension (AI22-0152-1): null or V is constrained if V is
+
             Mismatch :=
-              Is_Constrained (Prev_Typ)
+              Is_Constrained
+                (if Is_Inline_Optional (Prev_Typ)
+                 then Optional_Value_Subtype (Prev_Typ)
+                 else Prev_Typ)
                 and then not Subtypes_Statically_Match (Prev_Typ, Curr_Typ);
          end if;
 
@@ -14107,6 +14121,13 @@ package body Sem_Ch3 is
 
    begin
       if Nkind (Parent (Prev)) = N_Object_Declaration then
+         if Optional_Objects_Used
+           and then Null_Exclusion_Present (N)
+           and then Nkind (Obj_Def) in N_Has_Entity | N_Subtype_Indication
+         then
+            Excluded := Exclude_Optional_Null (Obj_Def);
+         end if;
+
          if Nkind (Object_Definition
                      (Parent (Prev))) = N_Subtype_Indication
          then
@@ -14194,6 +14215,11 @@ package body Sem_Ch3 is
       elsif
         Null_Exclusion_Present (Parent (Prev))
           and then not Null_Exclusion_Present (N)
+
+          --  GNAT extension (AI22-0152-1): not null S is a scalar subtype
+
+          and then not (Optional_Objects_Used
+                         and then Is_Scalar_Type (Etype (Prev)))
       then
          Error_Msg_Sloc := Sloc (Prev);
          Error_Msg_N ("null-exclusion does not match declaration#", N);
@@ -18044,12 +18070,27 @@ package body Sem_Ch3 is
       Iface_Def    : Node_Id;
       Indic        : constant Node_Id := Subtype_Indication (Def);
       Extension    : constant Node_Id := Record_Extension_Part (Def);
+      Excluded     : Boolean := False;
       Parent_Node  : Node_Id;
       Taggd        : Boolean;
 
    --  Start of processing for Derived_Type_Declaration
 
    begin
+      --  GNAT extension (AI22-0152-1): "new not null S" is derived from the
+      --  scalar subtype of S.
+
+      if Null_Exclusion_Present (Def) then
+         Excluded := Exclude_Optional_Null (Indic);
+
+      --  Report an error for "new S range A .. B"
+
+      elsif Nkind (Indic) = N_Subtype_Indication
+        and then Nkind (Constraint (Indic)) = N_Range_Constraint
+      then
+         Process_Optional_Constraint (Indic);
+      end if;
+
       Parent_Type := Find_Type_Of_Subtype_Indic (Indic);
 
       --  GNAT extension (AI22-0152-1): the derived type would lose the range
@@ -18514,6 +18555,7 @@ package body Sem_Ch3 is
       end if;
 
       if Null_Exclusion_Present (Def)
+        and then not Excluded
         and then not Is_Access_Type (Parent_Type)
       then
          Error_Msg_N ("null exclusion can only apply to an access type", N);
@@ -19317,6 +19359,7 @@ package body Sem_Ch3 is
       Related_Nod : Node_Id) return Entity_Id
    is
       Def_Kind : constant Node_Kind := Nkind (Obj_Def);
+      Excluded : Boolean := False;
       P        : Node_Id := Parent (Obj_Def);
       T        : Entity_Id;
       Nam      : Name_Id;
@@ -19349,6 +19392,23 @@ package body Sem_Ch3 is
          if Error_Posted (P) then
             Analyze (Subtype_Mark (Obj_Def));
             return Entity (Subtype_Mark (Obj_Def));
+         end if;
+
+         --  GNAT extension (AI22-0152-1): the subtype mark may denote null or
+         --  V, V scalar. With a null exclusion, it denotes V from now on.
+         --  Without one, the subtype indication is replaced by the subtype
+         --  mark of an optional wrapper.
+
+         if Nkind (P) = N_Object_Declaration
+           and then Null_Exclusion_Present (P)
+         then
+            Excluded := Exclude_Optional_Null (Obj_Def);
+         else
+            Process_Optional_Constraint (Obj_Def);
+         end if;
+
+         if Nkind (Obj_Def) /= N_Subtype_Indication then
+            return Find_Type_Of_Object (Obj_Def, Related_Nod);
          end if;
 
          Nam :=
@@ -19401,8 +19461,9 @@ package body Sem_Ch3 is
 
          Insert_Action (Obj_Def,
            Make_Subtype_Declaration (Sloc (P),
-             Defining_Identifier => T,
-             Subtype_Indication  => Relocate_Node (Obj_Def)));
+             Defining_Identifier    => T,
+             Null_Exclusion_Present => Excluded,
+             Subtype_Indication     => Relocate_Node (Obj_Def)));
 
          --  This subtype may need freezing, and this will not be done
          --  automatically if the object declaration is not in declarative
@@ -21648,6 +21709,12 @@ package body Sem_Ch3 is
             end if;
          else
             Find_Type (Discriminant_Type (Discr));
+
+            if Null_Exclusion_Present (Discr) then
+               Check_Null_Exclusion_Supported
+                 (Discr, Discriminant_Type (Discr));
+            end if;
+
             Discr_Type := Etype (Discriminant_Type (Discr));
 
             if Error_Posted (Discriminant_Type (Discr)) then
@@ -23148,6 +23215,7 @@ package body Sem_Ch3 is
       P               : constant Node_Id := Parent (S);
       Mark            : Node_Id;
       Def_Id          : Entity_Id;
+      Excl_Null       : Boolean := Excludes_Null;
       Error_Node      : Node_Id;
       Full_View_Id    : Entity_Id;
       Subtype_Mark_Id : Entity_Id;
@@ -23159,6 +23227,13 @@ package body Sem_Ch3 is
          Mark := Subtype_Mark (S);
       else
          Mark := S;
+      end if;
+
+      --  GNAT extension (AI22-0152-1): if the mark denotes null or V, V being
+      --  scalar, it denotes V from now on: there is no null left to exclude.
+
+      if Excludes_Null and then Exclude_Optional_Null (S) then
+         Excl_Null := False;
       end if;
 
       Find_Type (Mark);
@@ -23174,10 +23249,17 @@ package body Sem_Ch3 is
 
       Check_Incomplete (Mark);
 
+      --  GNAT extension (AI22-0152-1): a constraint on null or V applies to V.
+      --  S is then replaced by the subtype mark of an optional wrapper.
+
+      if Nkind (S) = N_Subtype_Indication then
+         Process_Optional_Constraint (S);
+      end if;
+
       --  Case of no constraints present
 
       if Nkind (S) /= N_Subtype_Indication then
-         if Excludes_Null then
+         if Excl_Null then
             --  Create an Itype that is a duplicate of Entity (S) but with the
             --  null-exclusion attribute.
             if Is_Access_Type (Entity (S)) then
@@ -23297,7 +23379,7 @@ package body Sem_Ch3 is
                  Related_Nod,
                  Related_Id,
                  Suffix,
-                 Excludes_Null,
+                 Excl_Null,
                  Incomplete_Type_OK);
          end if;
 

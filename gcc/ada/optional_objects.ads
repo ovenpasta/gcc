@@ -96,6 +96,12 @@
 --  and equality is expanded in line (Make_Inline_Equality). Only name
 --  resolution and legality treat both forms alike (Is_Optional_Type).
 
+--  If S denotes null or V, V being a scalar subtype, "not null S" denotes V
+--  itself, with or without a constraint (Exclude_Optional_Null), and "S range
+--  A .. B" is processed as "null or V range A .. B" (Process_Optional_
+--  Constraint). If S has predicates of its own (not those of V), the former
+--  is rejected, and the latter is a subtype of S that inherits them.
+
 --  Supported for now: scalar subtypes, nonlimited record and array types,
 --  specific tagged types (not class-wide, interface or abstract types), and
 --  private types whose full view is not elementary where it is visible (where
@@ -246,6 +252,16 @@ package Optional_Objects is
    --  Report an error if N compares an optional object with another one or
    --  with a value of its designated type T, and the primitive equality of
    --  T is abstract, as for two values of T.
+
+   procedure Check_Late_Optional_Predicate (S : Entity_Id; N : Node_Id);
+   --  Pragma N gives a predicate to subtype S: report an error if "not null S"
+   --  or "S range A .. B" has been used before, for S or a subtype of S.
+
+   procedure Check_Null_Exclusion_Supported (N : Node_Id; Mark : Node_Id);
+   --  Mark is the analyzed subtype mark of construct N, which has a null
+   --  exclusion ("not null S") and for which Exclude_Optional_Null is not
+   --  called. If S is an optional subtype, report an error, make Mark denote
+   --  Any_Type, and remove the null exclusion to avoid further errors.
 
    procedure Check_Class_Wide_Conversions
      (Expr : Node_Id;
@@ -645,6 +661,25 @@ package Optional_Objects is
    --  Expand node N, an equality operator whose operands are of an optional
    --  wrapper type, possibly with one null operand.
 
+   function Exclude_Optional_Null (Ind : Node_Id) return Boolean;
+   --  Ind is the subtype mark or subtype indication of a construct with a null
+   --  exclusion, "not null S [constraint]". If S is null or V for a scalar
+   --  subtype V, the values of not null S are those of V: make the subtype
+   --  mark denote V, and return True. The construct is then processed as if
+   --  it were "V [constraint]". The null exclusion remains in the tree, with
+   --  the name of S, as for access types: a copy of the construct is analyzed
+   --  again with the same result, whether the entities are kept or reset (in
+   --  an instance, S may be another subtype than in the template). Also return
+   --  True if this has been done already, or after an error on S, which is
+   --  reported if S has predicates other than those of V: they would be lost.
+   --
+   --  Return False if S is not an optional subtype: the null exclusion is
+   --  only legal for an access type, which is checked by the caller, and not
+   --  with a constraint, which is checked here (the parser cannot tell).
+
+   procedure Exclude_Optional_Null (Ind : Node_Id);
+   --  Same as above, ignoring the result
+
    function Has_Actions (N : Node_Id) return Boolean;
    --  True if expression N contains actions (of a short-circuit control
    --  form, an if or case expression or an expression with actions), where
@@ -897,6 +932,10 @@ package Optional_Objects is
    --  or S, for another subtype S of T, is a subtype of null or T, see
    --  Optional_Value_Subtype.
 
+   function Is_Converted_Optional_Value (N : Node_Id) return Boolean;
+   --  True if N is the qualified expression S'(Val) of an implicit conversion
+   --  of the value Val to null or S (see Resolve_Optional_Conversion)
+
    function Is_Optional_Aggregate (N : Node_Id) return Boolean;
    --  True if N is an aggregate of an optional wrapper type built by the
    --  compiler, i.e. (_p => <expression>).
@@ -1066,6 +1105,20 @@ package Optional_Objects is
    --  Process subtype indication Ind, preceded by "null or", in Context (see
    --  Legal_Null_Inclusion): unless already done, check its legality and on
    --  success rewrite it as a reference to the optional wrapper of its type.
+
+   function Same_Optional_Predicates (T1, T2 : Entity_Id) return Boolean;
+   --  True if T1 and T2, two subtypes of the same inline wrapper, have the
+   --  same predicates. Unlike in Sem_Eval.Predicates_Match, they need not be
+   --  frozen: a subtype inherits the predicates of its parent when frozen.
+
+   procedure Process_Optional_Constraint (Ind : Node_Id);
+   --  Ind is a subtype indication with a constraint, "S range A .. B". If S is
+   --  null or V for a scalar subtype V, the subtype includes null and its
+   --  other values are those of V range A .. B: process Ind as the null
+   --  inclusion null or V range A .. B, i.e. rewrite it as a reference to a
+   --  subtype of the optional wrapper, and set the flag Null_Inclusion_Present
+   --  of the construct. An error is reported if this is not supported in the
+   --  construct. No effect if S is not such a subtype.
 
    function Propagate_Optional_Invariants (Typ : Entity_Id) return Boolean;
    --  Called by Freeze for the type Typ of a component of a record or array

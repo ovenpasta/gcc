@@ -2484,6 +2484,15 @@ package body Exp_Ch5 is
 
       if Is_Inline_Optional (Base_Type (Typ)) and then Nkind (Rhs) = N_Null
       then
+         --  The predicate of the target may exclude null. The null literal is
+         --  resolved again as a parameter of the predicate function.
+
+         if Predicate_Enabled (Typ) and then not Suppress_Assignment_Checks (N)
+         then
+            Set_Analyzed (Rhs, False);
+            Insert_Action (N, Make_Predicate_Check (Typ, New_Copy (Rhs)));
+         end if;
+
          Expand_Inline_Null_Assignment (N);
          return;
       end if;

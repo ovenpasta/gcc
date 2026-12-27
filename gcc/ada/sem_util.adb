@@ -30445,9 +30445,11 @@ package body Sem_Util is
          return Typ;
 
       --  GNAT extension (AI22-0152-1): the scalar subtype S of null or S is
-      --  only known to the subtype.
+      --  only known to the subtype, like its predicate.
 
-      elsif Present (Optional_Scalar_Subtype (Typ)) then
+      elsif Present (Optional_Scalar_Subtype (Typ))
+        or else (Is_Inline_Optional (Typ) and then Has_Predicates (Typ))
+      then
          return Typ;
 
       --  For other types, in particular for record subtypes, we switch to the

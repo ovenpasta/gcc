@@ -2094,6 +2094,7 @@ package body Sem_Ch6 is
 
    procedure Analyze_Return_Type (N : Node_Id) is
       Designator : constant Entity_Id := Defining_Entity (N);
+      Excluded   : Boolean;
       Typ        : Entity_Id;
 
    begin
@@ -2126,13 +2127,22 @@ package body Sem_Ch6 is
          --  Subtype_Mark case
 
          else
+            --  GNAT extension (AI22-0152-1): the result subtype may be null
+            --  or V, V scalar, whose null exclusion is V.
+
+            Excluded :=
+              Null_Exclusion_Present (N)
+                and then Exclude_Optional_Null (Result_Definition (N));
+
             Find_Type (Result_Definition (N));
             Typ := Entity (Result_Definition (N));
             Set_Etype (Designator, Typ);
 
             --  Ada 2005 (AI-231): Ensure proper usage of null exclusion
 
-            Null_Exclusion_Static_Checks (N);
+            if not Excluded then
+               Null_Exclusion_Static_Checks (N);
+            end if;
 
             --  If a null exclusion is imposed on the result type, then create
             --  a null-excluding itype (an access subtype) and use it as the
@@ -13643,6 +13653,7 @@ package body Sem_Ch6 is
 
       Context     : constant Node_Id := Parent (Parent (T));
       Default     : Node_Id;
+      Excluded    : Boolean;
       Formal      : Entity_Id;
       Formal_Type : Entity_Id;
       Param_Spec  : Node_Id;
@@ -13673,6 +13684,14 @@ package body Sem_Ch6 is
          --  Case of ordinary parameters
 
          if Nkind (Parameter_Type (Param_Spec)) /= N_Access_Definition then
+
+            --  GNAT extension (AI22-0152-1): the parameter subtype may be
+            --  null or V, V scalar, whose null exclusion is V.
+
+            Excluded :=
+              Null_Exclusion_Present (Param_Spec)
+                and then Exclude_Optional_Null (Parameter_Type (Param_Spec));
+
             Find_Type (Parameter_Type (Param_Spec));
             Ptype := Parameter_Type (Param_Spec);
 
@@ -13813,6 +13832,7 @@ package body Sem_Ch6 is
 
             if Ada_Version >= Ada_2005
               and then Null_Exclusion_Present (Param_Spec)
+              and then not Excluded
             then
                if not Is_Access_Type (Formal_Type) then
                   Error_Msg_N

@@ -23969,6 +23969,8 @@ package body Sem_Prag is
                return;
             end if;
 
+            Check_Late_Optional_Predicate (Typ, N);
+
             --  A Ghost_Predicate aspect is always Ghost with a mode inherited
             --  from the context. A Predicate pragma that applies to a Ghost
             --  entity becomes Ghost for the purposes of legality checks and

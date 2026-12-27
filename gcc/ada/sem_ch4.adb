@@ -595,6 +595,10 @@ package body Sem_Ch4 is
          Type_Id := Etype (E);
          Set_Directly_Designated_Type (Acc_Type, Type_Id);
 
+         if Null_Exclusion_Present (N) then
+            Check_Null_Exclusion_Supported (N, Subtype_Mark (E));
+         end if;
+
          --  A qualified expression requires an exact match of the type,
          --  class-wide matching is not allowed.
 

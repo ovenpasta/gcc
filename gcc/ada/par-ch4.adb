@@ -3668,7 +3668,8 @@ package body Ch4 is
       else
          Set_Expression
            (Alloc_Node,
-            P_Subtype_Indication (Type_Node, Null_Exclusion_Present));
+            P_Subtype_Indication
+              (Type_Node, Null_Exclusion_Present, Defer_Check => False));
 
          --  AI05-0104: An explicit null exclusion is not allowed for an
          --  allocator without initialization. In previous versions of the

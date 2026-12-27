@@ -979,6 +979,11 @@ package body Sem_Ch8 is
       then
          if Present (Subtype_Mark (N)) then
             Find_Type (Subtype_Mark (N));
+
+            if Null_Exclusion_Present (N) then
+               Check_Null_Exclusion_Supported (N, Subtype_Mark (N));
+            end if;
+
             T := Entity (Subtype_Mark (N));
             Analyze (Nam);
 
@@ -2226,6 +2231,11 @@ package body Sem_Ch8 is
            (Renaming : Entity_Id; Renamed : Entity_Id) return Boolean is
          begin
             return Has_Null_Exclusion (Parent (Renaming))
+
+              --  GNAT extension (AI22-0152-1): not null S is a scalar subtype,
+              --  which excludes null, as that of the renamed subprogram.
+
+              and then not Is_Scalar_Type (Etype (Renaming))
               and then
                 not (Has_Null_Exclusion (Parent (Renamed))
                       or else (Can_Never_Be_Null (Etype (Renamed))
@@ -4719,6 +4729,10 @@ package body Sem_Ch8 is
             Form_Num := Form_Num + 1;
 
             if Nkind (Parameter_Type (Param_Spec)) /= N_Access_Definition then
+               if Null_Exclusion_Present (Param_Spec) then
+                  Exclude_Optional_Null (Parameter_Type (Param_Spec));
+               end if;
+
                Find_Type (Parameter_Type (Param_Spec));
 
                --  The profile of the new entity denotes the base type (s) of
@@ -4795,6 +4809,10 @@ package body Sem_Ch8 is
          if Is_Procedure_Attribute_Name (Aname) then
             Error_Msg_N ("attribute can only be renamed as procedure", Nam);
             return;
+         end if;
+
+         if Null_Exclusion_Present (Spec) then
+            Exclude_Optional_Null (Result_Definition (Spec));
          end if;
 
          Find_Type (Result_Definition (Spec));

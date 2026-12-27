@@ -789,9 +789,13 @@ function Par (Configuration_Pragmas : Boolean) return List_Id is
       --  NULL are left to the caller.
 
       function P_Subtype_Indication
-        (Not_Null_Present : Boolean := False) return Node_Id;
+        (Not_Null_Present : Boolean := False;
+         Defer_Check      : Boolean := True) return Node_Id;
       --  Ada 2005 (AI-231): The flag Not_Null_Present indicates that the
       --  null-excluding part has been scanned out and it was present.
+      --  GNAT extension (AI22-0152-1): if Defer_Check is True, a null
+      --  exclusion with a constraint is checked by the semantic analysis, when
+      --  all the extensions are allowed.
 
       function P_Range_Or_Subtype_Mark
         (Allow_Simple_Expression : Boolean := False) return Node_Id;
@@ -812,11 +816,13 @@ function Par (Configuration_Pragmas : Boolean) return List_Id is
 
       function P_Subtype_Indication
         (Subtype_Mark     : Node_Id;
-         Not_Null_Present : Boolean := False) return Node_Id;
+         Not_Null_Present : Boolean := False;
+         Defer_Check      : Boolean := True) return Node_Id;
       --  This version of P_Subtype_Indication is called when the caller has
       --  already scanned out the subtype mark which is passed as a parameter.
       --  Ada 2005 (AI-231): The flag Not_Null_Present indicates that the
-      --  null-excluding part has been scanned out and it was present.
+      --  null-excluding part has been scanned out and it was present. See
+      --  above for Defer_Check.
 
       function P_Subtype_Mark_Attribute (Type_Node : Node_Id) return Node_Id;
       --  Parse a subtype mark attribute. The caller has already parsed the

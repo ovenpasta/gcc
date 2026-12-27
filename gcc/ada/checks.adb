@@ -2898,9 +2898,17 @@ package body Checks is
          Par := Parent (Par);
       end if;
 
+      --  GNAT extension (AI22-0152-1): a value converted to null or S is an
+      --  aggregate, but is checked before the assignment, as a value of S.
+
+      if Nkind (N) = N_Aggregate
+        and then Is_Inline_Optional (Base_Type (Typ))
+      then
+         null;
+
       --  Try to avoid creating a temporary if the expression is an aggregate
 
-      if Nkind (N) in N_Aggregate | N_Extension_Aggregate then
+      elsif Nkind (N) in N_Aggregate | N_Extension_Aggregate then
 
          --  If the expression is an aggregate in an assignment, apply the
          --  check to the LHS after the assignment, rather than create a
@@ -2953,6 +2961,12 @@ package body Checks is
 
       else
          Expr := Duplicate_Subexpr (N);
+
+         --  See Predicate_Check_In_Scope
+
+         if Is_Inline_Optional (Base_Type (Typ)) then
+            Set_Comes_From_Source (Expr, True);
+         end if;
       end if;
 
       --  Make the dereference if requested
