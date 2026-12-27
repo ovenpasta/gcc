@@ -3119,6 +3119,119 @@ package body Optional_Objects is
       end if;
    end Check_Inherited_Optional_Access;
 
+   ----------------------------------
+   -- Check_Class_Wide_Conversions --
+   ----------------------------------
+
+   procedure Check_Class_Wide_Conversions
+     (Expr : Node_Id;
+      Typ  : Entity_Id;
+      Subp : Entity_Id := Empty)
+   is
+      W : constant Entity_Id := First_Subtype_Wrapper (Typ);
+
+      function Check_Node (N : Node_Id) return Traverse_Result;
+      --  Report an error if N is the conversion of a value that depends on the
+      --  current instance or on a formal.
+
+      function Is_Descendant_Value (Val : Node_Id) return Boolean;
+      --  True if Val, of type Typ, is of the type of the descendant when the
+      --  aspect is inherited: a formal, or the result of a primitive function.
+
+      ----------------
+      -- Check_Node --
+      ----------------
+
+      function Check_Node (N : Node_Id) return Traverse_Result is
+         Val : Node_Id;
+
+      begin
+         if not Is_Optional_Aggregate (N)
+           or else No (Etype (N))
+           or else Base_Type (Etype (N)) /= W
+         then
+            return OK;
+         end if;
+
+         --  (_p => new T'(Val)), see Resolve_Optional_Conversion
+
+         Val := Expression (First (Component_Associations (N)));
+
+         if Nkind (Val) /= N_Allocator
+           or else Nkind (Expression (Val)) /= N_Qualified_Expression
+         then
+            return OK;
+         end if;
+
+         Val := Expression (Expression (Val));
+
+         if Is_Descendant_Value (Val) then
+            Error_Msg_NE
+              ("value of type & cannot be converted to an optional object in "
+               & "a class-wide aspect", Val, Typ);
+
+            if Present (Subp) then
+               Error_Msg_Sloc := Sloc (Subp);
+               Error_Msg_NE
+                 ("\\it is of a descendant type in the aspect inherited by &#",
+                  Val, Subp);
+            else
+               Error_Msg_NE
+                 ("\\it is of a descendant type when the aspect is inherited",
+                  Val, Typ);
+            end if;
+
+            Error_Msg_NE
+              ("\\use a function with a parameter of type &, or an aspect "
+               & "that is not class-wide", Val, Typ);
+
+            --  Avoid other errors where the expression is analyzed again
+
+            Rewrite (N, Make_Null (Sloc (N)));
+            Set_Etype (N, W);
+            return Skip;
+         end if;
+
+         return OK;
+      end Check_Node;
+
+      -------------------------
+      -- Is_Descendant_Value --
+      -------------------------
+
+      function Is_Descendant_Value (Val : Node_Id) return Boolean is
+      begin
+         case Nkind (Val) is
+            when N_Qualified_Expression =>
+               return Is_Descendant_Value (Expression (Val));
+
+            when N_Attribute_Reference =>
+               return Attribute_Name (Val) = Name_Result
+                 or else (Attribute_Name (Val) = Name_Old
+                           and then Is_Descendant_Value (Prefix (Val)));
+
+            when N_Function_Call =>
+               return Is_Entity_Name (Name (Val))
+                 and then Is_Dispatching_Operation (Entity (Name (Val)))
+                 and then Has_Controlling_Result (Entity (Name (Val)));
+
+            when others =>
+               return Is_Entity_Name (Val)
+                 and then Present (Entity (Val))
+                 and then Is_Formal (Entity (Val));
+         end case;
+      end Is_Descendant_Value;
+
+      procedure Check_Nodes is new Traverse_Proc (Check_Node);
+
+   --  Start of processing for Check_Class_Wide_Conversions
+
+   begin
+      if Null_Inclusions_Used and then Present (W) then
+         Check_Nodes (Expr);
+      end if;
+   end Check_Class_Wide_Conversions;
+
    -----------------------------------
    -- Check_Inherited_Optional_Call --
    -----------------------------------

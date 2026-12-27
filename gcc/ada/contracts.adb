@@ -112,6 +112,15 @@ package body Contracts is
    --  Program_Exit, Subprogram_Variant, invariants and predicates. Body_Id
    --  denotes the entity of the subprogram body.
 
+   procedure Check_Optional_Conversions
+     (Kind : Condition_Kind;
+      Subp : Entity_Id;
+      Cond : Node_Id);
+   --  GNAT extension (AI22-0152-1): Cond is the class-wide condition of Subp,
+   --  of kind Kind, which has been preanalyzed. If it is a precondition, check
+   --  that it converts no controlling formal to an optional object (see
+   --  Optional_Objects.Check_Class_Wide_Conversions).
+
    procedure Preanalyze_Condition
      (Subp : Entity_Id;
       Expr : Node_Id);
@@ -4343,6 +4352,24 @@ package body Contracts is
       end if;
    end Make_Class_Precondition_Subps;
 
+   --------------------------------
+   -- Check_Optional_Conversions --
+   --------------------------------
+
+   procedure Check_Optional_Conversions
+     (Kind : Condition_Kind;
+      Subp : Entity_Id;
+      Cond : Node_Id)
+   is
+   begin
+      if Optional_Objects_Used
+        and then Kind in Class_Precondition | Ignored_Class_Precondition
+        and then Present (Find_Dispatching_Type (Subp))
+      then
+         Check_Class_Wide_Conversions (Cond, Find_Dispatching_Type (Subp));
+      end if;
+   end Check_Optional_Conversions;
+
    ----------------------------------------------
    -- Process_Class_Conditions_At_Freeze_Point --
    ----------------------------------------------
@@ -4613,6 +4640,18 @@ package body Contracts is
 
                   Cond := Inherit_Condition (Par_Subp => Subp_Id);
 
+                  --  GNAT extension (AI22-0152-1): a formal of the type of
+                  --  Subp_Id is not convertible to an optional object here
+                  --  (a precondition has been checked for Subp_Id).
+
+                  if Optional_Objects_Used
+                    and then Kind in Class_Postcondition
+                                   | Ignored_Class_Postcondition
+                  then
+                     Check_Class_Wide_Conversions
+                       (Cond, Find_Dispatching_Type (Subp_Id), Spec_Id);
+                  end if;
+
                   if Present (Class_Cond) then
                      Merge_Conditions (Cond, Class_Cond);
                   else
@@ -4657,6 +4696,18 @@ package body Contracts is
 
                   Cond := Inherit_Condition (Par_Subp => Subp_Id);
 
+                  --  GNAT extension (AI22-0152-1): a formal of the type of
+                  --  Subp_Id is not convertible to an optional object here
+                  --  (a precondition has been checked for Subp_Id).
+
+                  if Optional_Objects_Used
+                    and then Kind in Class_Postcondition
+                                   | Ignored_Class_Postcondition
+                  then
+                     Check_Class_Wide_Conversions
+                       (Cond, Find_Dispatching_Type (Subp_Id), Spec_Id);
+                  end if;
+
                   Check_Class_Condition
                     (Cond            => Cond,
                      Subp            => Spec_Id,
@@ -4697,6 +4748,7 @@ package body Contracts is
 
          if Present (Cond) then
             Preanalyze_Condition (Spec_Id, Cond);
+            Check_Optional_Conversions (Kind, Spec_Id, Cond);
          end if;
 
          Process_Inherited_Conditions (Kind);
@@ -4723,6 +4775,7 @@ package body Contracts is
 
          if Present (Cond) then
             Preanalyze_Condition (Spec_Id, Cond);
+            Check_Optional_Conversions (Kind, Spec_Id, Cond);
          end if;
       end loop;
    end Preanalyze_Class_Conditions;

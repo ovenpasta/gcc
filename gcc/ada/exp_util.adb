@@ -3503,6 +3503,13 @@ package body Exp_Util is
                Set_Parent (Expr, Parent (Prag_Expr));
                Preanalyze_And_Resolve_Assert_Expression (Expr, Any_Boolean);
 
+               --  GNAT extension (AI22-0152-1): the current instance is not
+               --  convertible to null or T in a class-wide invariant.
+
+               if Optional_Objects_Used and then Class_Present (Prag) then
+                  Check_Class_Wide_Conversions (Expr, T);
+               end if;
+
                --  Save a copy of the expression when T is tagged to detect
                --  errors and capture the visibility of the proper package part
                --  for the generation of inherited type invariants.

@@ -247,6 +247,25 @@ package Optional_Objects is
    --  with a value of its designated type T, and the primitive equality of
    --  T is abstract, as for two values of T.
 
+   procedure Check_Class_Wide_Conversions
+     (Expr : Node_Id;
+      Typ  : Entity_Id;
+      Subp : Entity_Id := Empty);
+   --  Expr is the analyzed expression of a class-wide aspect (Type_Invariant'
+   --  Class, Pre'Class or Post'Class) that applies to tagged type Typ or to
+   --  one of its primitives. Report an error for each value of type Typ that
+   --  is converted to null or Typ (passed to a function with such a parameter)
+   --  and that is of type D when the aspect is inherited by a type D derived
+   --  from Typ: the function has no version for null or D, and the conversion
+   --  would fail there, far from the aspect. The type of the current instance
+   --  (or of the controlling formals) is not Typ but a notional descendant (RM
+   --  6.1.1(7), 7.3.2(5)). The conversion is replaced with null, to avoid more
+   --  errors.
+   --
+   --  Subp is Empty when the aspect itself is analyzed. The expression of a
+   --  Post'Class aspect has always been accepted there: it is only checked
+   --  when it is inherited by an overriding subprogram, which is then Subp.
+
    procedure Check_Optional_Actuals
      (N       : Node_Id;
       Subp    : Entity_Id;

@@ -53,6 +53,7 @@ with Lib.Xref;       use Lib.Xref;
 with Namet.Sp;       use Namet.Sp;
 with Nlists;         use Nlists;
 with Nmake;          use Nmake;
+with Optional_Objects; use Optional_Objects;
 with Output;         use Output;
 with Par_SCO;        use Par_SCO;
 with Restrict;       use Restrict;
@@ -29288,6 +29289,17 @@ package body Sem_Prag is
          else
             Disp_Typ := Find_Dispatching_Type (Spec_Id);
             Check_Class_Wide_Condition (Expr);
+
+            --  GNAT extension (AI22-0152-1): a controlling formal is not
+            --  convertible to an optional object in a class-wide condition.
+            --  A postcondition is checked when it is inherited.
+
+            if Optional_Objects_Used
+              and then Get_Pragma_Id (N) not in
+                         Pragma_Post | Pragma_Post_Class | Pragma_Postcondition
+            then
+               Check_Class_Wide_Conversions (Expr, Disp_Typ);
+            end if;
          end if;
 
       end if;
