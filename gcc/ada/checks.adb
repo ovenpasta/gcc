@@ -10247,6 +10247,13 @@ package body Checks is
          return Ret_Result;
       end if;
 
+      --  GNAT extension (AI22-0152-1): the value of an optional component
+      --  always belongs to its type, which must not be frozen here.
+
+      if Is_Known_Length_Source (Expr, Target_Typ) then
+         return Ret_Result;
+      end if;
+
       if No (Wnode) then
          Wnode := Expr;
       end if;

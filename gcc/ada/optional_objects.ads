@@ -754,6 +754,16 @@ package Optional_Objects is
    function Is_Inline_Value (N : Node_Id) return Boolean;
    --  True if N is the selection X._v of the value of a scalar optional X
 
+   function Is_Known_Length_Source
+     (N   : Node_Id;
+      Typ : Entity_Id) return Boolean;
+   --  Called by Checks.Selected_Length_Checks for expression N, whose target
+   --  is of type Typ. Return True if the check is not needed, and would freeze
+   --  type T of the values of an optional component too early, in a generated
+   --  body that belongs to another type: N is the pointer to a value of T,
+   --  which is copied or pinned, or it is the value, passed to the invariant
+   --  procedure of T (see Make_Optional_Invariant_Check).
+
    function Is_Scalar_Optional_Conversion
      (Target_Typ  : Entity_Id;
       Operand_Typ : Entity_Id) return Boolean;
