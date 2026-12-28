@@ -3082,6 +3082,18 @@ package body Sem_Res is
 
             Get_Next_Interp (I, It);
          end loop Interp_Loop;
+
+         --  GNAT extension (AI22-0152-1): an enumeration literal and a
+         --  function without parameters, homographs that differ by null
+
+         if Found
+           and then Is_Entity_Name (N)
+           and then not In_Instance
+           and then Optional_Ambiguous_Name (N, Seen, Call => N)
+         then
+            Error_Msg_N ("ambiguous name, possible interpretations:", N);
+            List_Interps (N, N);
+         end if;
       end if;
 
       --  At this stage Found indicates whether or not an acceptable
@@ -7078,6 +7090,17 @@ package body Sem_Res is
       --  one being called or not.
 
       if Is_Overloaded (Subp) then
+
+         --  GNAT extension (AI22-0152-1): homographs that differ by null
+
+         if not In_Instance
+           and then Optional_Ambiguous_Name (Subp, Nam, Call => N)
+         then
+            Error_Msg_N
+              ("ambiguous call, possible interpretations:", N);
+            List_Interps (Subp, N);
+         end if;
+
          Normalize_Actuals (N, Nam, False, Norm_OK);
          pragma Assert (Norm_OK);
       end if;

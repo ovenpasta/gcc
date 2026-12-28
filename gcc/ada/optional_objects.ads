@@ -1087,8 +1087,10 @@ package Optional_Objects is
    --  (an optional scalar type if Inline_Only is True)
 
    function Same_Profile_Without_Null (E1, E2 : Entity_Id) return Boolean;
-   --  E2 is a user-defined operator, E1 another one or a predefined operator.
-   --  True if their profiles are type conformant apart from null inclusions.
+   --  E1 and E2 are subprograms, entries or enumeration literals (E1 may also
+   --  be a predefined operator). True if their profiles are type conformant
+   --  apart from null inclusions: T, not null T and null or T are subtypes of
+   --  the same type (RM 6.3.1(15)).
 
    function Same_Type_Without_Null (T1, T2 : Entity_Id) return Boolean;
    --  True if optional objects are used and T1 and T2 have the same base type

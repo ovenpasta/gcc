@@ -50,6 +50,7 @@ with Rtsfind;        use Rtsfind;
 with Sem;            use Sem;
 with Sem_Aux;        use Sem_Aux;
 with Sem_Cat;        use Sem_Cat;
+with Sem_Ch6;        use Sem_Ch6;
 with Sem_Ch8;        use Sem_Ch8;
 with Sem_Ch13;       use Sem_Ch13;
 with Sem_Eval;       use Sem_Eval;
@@ -18899,6 +18900,17 @@ package body Optional_Objects is
    -------------------------------
 
    function Same_Profile_Without_Null (E1, E2 : Entity_Id) return Boolean is
+      function Conform (T1, T2 : Entity_Id) return Boolean is
+        (T1 = T2
+          or else Same_Type_Without_Null (T1, T2)
+          or else (if Ekind (T1) = E_Anonymous_Access_Type
+                     and then Ekind (T2) = E_Anonymous_Access_Type
+                   then Same_Type_Without_Null
+                          (Designated_Type (T1), Designated_Type (T2))
+                   else Conforming_Types (T1, T2, Type_Conformant)));
+      --  T1 and T2 are the types of the results or of formals. The result of
+      --  a procedure or entry is Standard_Void_Type.
+
       F1 : Entity_Id;
       F2 : Entity_Id;
 
@@ -18906,14 +18918,14 @@ package body Optional_Objects is
       if Ekind (E1) = E_Operator then
          return Operator_Matches_Spec (E1, E2, Ignore_Null => True);
 
-      elsif not Same_Type_Without_Null (Etype (E1), Etype (E2)) then
+      elsif not Conform (Etype (E1), Etype (E2)) then
          return False;
       end if;
 
       F1 := First_Formal (E1);
       F2 := First_Formal (E2);
       while Present (F1) and then Present (F2) loop
-         if not Same_Type_Without_Null (Etype (F1), Etype (F2)) then
+         if not Conform (Etype (F1), Etype (F2)) then
             return False;
          end if;
 

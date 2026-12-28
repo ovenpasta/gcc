@@ -136,10 +136,12 @@ package Sem_Type is
 
    function Are_Homographs (E1, E2 : Entity_Id) return Boolean;
    --  True if the profiles of overloadable entities E1 and E2, which have the
-   --  same name, are type conformant. The null inclusions are ignored in those
-   --  of user-defined operators, so "+" for T and "+" for null or T are
-   --  homographs. A predefined operator is not concerned: that of an array
-   --  type stands for all its concatenations, not only for that of the arrays.
+   --  same name, are type conformant. The null inclusions are ignored, as T
+   --  and null or T are subtypes of the same type (RM 6.3.1(15), 8.3(8)). But
+   --  predefined operators are not concerned: that of an array type stands for
+   --  all its concatenations, not only for that of the arrays. Nor are named
+   --  subprograms of the same declarative region: such declarations should be
+   --  illegal, but are accepted, and calls are resolved by the exact types.
 
    procedure Get_First_Interp
      (N  : Node_Id;
@@ -191,6 +193,20 @@ package Sem_Type is
    --  renamed, New_S has an explicit signature. If Old_S is a subprogram, as
    --  opposed to an operator, type and mode conformance are required.
 
+   function Optional_Ambiguous_Name
+     (N    : Node_Id;
+      E    : Entity_Id;
+      Call : Node_Id := Empty) return Boolean;
+   --  N is a name and E the interpretation chosen for it. True if N has some
+   --  other interpretation that is a homograph of E, from which it differs by
+   --  null inclusions: neither hides the other (both are use-visible), so the
+   --  name is ambiguous although only the profile of E matches. Two homographs
+   --  of the same declarative region are not concerned. If N is the name of a
+   --  call or is itself one without actuals, Call is this call, and the other
+   --  interpretation must be acceptable for it (the names of the formals and
+   --  the default expressions may differ). Not to be used in an
+   --  instance, where the ambiguity may be spurious (RM 8.3(26)).
+
    function Optional_Entity_Matches_Spec
      (Old_S : Entity_Id;
       New_S : Entity_Id) return Boolean;
@@ -199,6 +215,18 @@ package Sem_Type is
    --  whose profile differs from that of New_S by null inclusions only (GNAT
    --  extension, AI22-0152-1). Old_S may hide the predefined operator then,
    --  but is not an acceptable choice.
+
+   function Inherited_Homograph (Subp : Entity_Id) return Entity_Id;
+   --  Subp is declared explicitly. Return an operation inherited by a derived
+   --  type (untagged) in the same scope, whose profile differs from that of
+   --  Subp by null inclusions only: Subp overrides it. Return Empty if none.
+
+   function Is_Overridden_Without_Null (E : Entity_Id) return Boolean;
+   --  True if E is an inherited operation, and a visible subprogram declared
+   --  explicitly in the same scope has the same profile apart from the null
+   --  inclusions. It overrides E, but both are in the homonym chain, as their
+   --  profiles are not type conformant. For a tagged type, only operators are
+   --  concerned: the other operations keep their place in the dispatch table.
 
    function Find_Unique_Type (L : Node_Id; R : Node_Id) return Entity_Id;
    --  Used in type resolution for equality and comparison nodes. L and R are

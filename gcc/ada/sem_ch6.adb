@@ -3518,9 +3518,10 @@ package body Sem_Ch6 is
       procedure Verify_Overriding_Indicator is
       begin
          if Must_Override (Body_Spec) then
-            if Nkind (Spec_Id) = N_Defining_Operator_Symbol
-              and then Operator_Matches_Spec
-                         (Spec_Id, Spec_Id, Ignore_Null => True)
+            if (Nkind (Spec_Id) = N_Defining_Operator_Symbol
+                 and then Operator_Matches_Spec
+                            (Spec_Id, Spec_Id, Ignore_Null => True))
+              or else Present (Inherited_Homograph (Spec_Id))
             then
                null;
 
@@ -3551,7 +3552,9 @@ package body Sem_Ch6 is
             end if;
 
          elsif Must_Not_Override (Body_Spec) then
-            if Present (Overridden_Operation (Spec_Id)) then
+            if Present (Overridden_Operation (Spec_Id))
+              or else Present (Inherited_Homograph (Spec_Id))
+            then
                Error_Msg_NE
                  ("subprogram& overrides inherited operation",
                   Body_Spec, Spec_Id);
@@ -6950,6 +6953,9 @@ package body Sem_Ch6 is
             Style.Missing_Overriding (Decl, Subp);
          end if;
 
+      --  GNAT extension (AI22-0152-1): the profile of the inherited operation
+      --  may differ by null inclusions.
+
       --  If Subp is an operator, it may override a predefined operation, if
       --  it is defined in the same scope as the type to which it applies.
       --  In that case Overridden_Subp is empty because of our implicit
@@ -6960,6 +6966,15 @@ package body Sem_Ch6 is
       --  If the indicator is overriding, then the operator must match a
       --  predefined signature, because we know already that there is no
       --  explicit overridden operation.
+
+      elsif (Must_Override (Spec) or else Must_Not_Override (Spec))
+        and then Present (Inherited_Homograph (Subp))
+      then
+         if Must_Not_Override (Spec) then
+            Error_Msg_Sloc := Sloc (Inherited_Homograph (Subp));
+            Error_Msg_NE
+              ("subprogram & overrides inherited operation #", Spec, Subp);
+         end if;
 
       elsif Chars (Subp) in Any_Operator_Name then
          if Must_Not_Override (Spec) then
@@ -13023,7 +13038,23 @@ package body Sem_Ch6 is
          --  On exit, we know that S is a new entity
 
          Enter_Overloaded_Entity (S);
-         Check_For_Primitive_Subprogram (Is_Primitive_Subp);
+
+         --  GNAT extension (AI22-0152-1): S may still override an inherited
+         --  operation whose profile differs by null inclusions, which is then
+         --  hidden by Sem_Type. This makes it primitive in any declarative
+         --  part.
+
+         if Comes_From_Source (S)
+           and then No (Overridden_Subp)
+           and then Present (Inherited_Homograph (S))
+         then
+            Set_Overridden_Operation (S, Alias (Inherited_Homograph (S)));
+            Check_For_Primitive_Subprogram
+              (Is_Primitive_Subp, Is_Overriding => True);
+         else
+            Check_For_Primitive_Subprogram (Is_Primitive_Subp);
+         end if;
+
          Check_Overriding_Indicator
            (S, Overridden_Subp, Is_Primitive => Is_Primitive_Subp);
 

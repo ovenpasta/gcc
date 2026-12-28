@@ -8215,6 +8215,15 @@ package body Sem_Ch8 is
             Get_Next_Interp (Ind, It);
          end loop;
 
+         --  GNAT extension (AI22-0152-1): homographs that differ by null
+
+         if Old_S /= Any_Id
+           and then No (Enclosing_Instance)
+           and then Optional_Ambiguous_Name (Nam, Old_S)
+         then
+            return Report_Overload;
+         end if;
+
          Old_S := Checked (Old_S);
          Set_Entity (Nam, Old_S);
 

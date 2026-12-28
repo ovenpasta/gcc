@@ -17579,6 +17579,12 @@ package body Sem_Ch3 is
             if Ekind (Subp) = E_Enumeration_Literal then
                null;
 
+            --  GNAT extension (AI22-0152-1): likewise for an operation that
+            --  is overridden by one whose profile differs by null inclusions.
+
+            elsif Is_Overridden_Without_Null (Subp) then
+               null;
+
             --  The actual is a direct descendant and the common primitive
             --  operations appear in the same order.
 
