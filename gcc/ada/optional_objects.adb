@@ -3162,6 +3162,76 @@ package body Optional_Objects is
       end if;
    end Check_Abstract_Equality;
 
+   -----------------------------
+   -- Check_Call_Without_Null --
+   -----------------------------
+
+   function Check_Call_Without_Null
+     (N   : Node_Id;
+      Nam : Entity_Id) return Boolean
+   is
+      Called : constant Entity_Id := Called_Subprogram (Nam);
+      Actual : Node_Id;
+      F      : Entity_Id;
+      OK     : Boolean := True;
+      P      : Entity_Id;
+
+      procedure Report (Nod : Node_Id);
+      --  Null could be the value of Nod, an actual or the call
+
+      ------------
+      -- Report --
+      ------------
+
+      procedure Report (Nod : Node_Id) is
+      begin
+         Error_Msg_NE
+           ("null inclusion in the profile of inherited subprogram & is not "
+            & "yet supported for a formal derived type", Nod, Nam);
+         OK := False;
+      end Report;
+
+   --  Start of processing for Check_Call_Without_Null
+
+   begin
+      --  The result is converted to null or T (see Resolve_Optional_
+      --  Conversion).
+
+      if Is_Optional_Type (Etype (Called))
+        and then not Is_Optional_Type (Etype (Nam))
+        and then Nkind (Parent (N)) = N_Qualified_Expression
+        and then not Comes_From_Source (Parent (N))
+      then
+         Report (N);
+      end if;
+
+      F      := First_Formal (Nam);
+      P      := First_Formal (Called);
+      Actual := First_Actual (N);
+      while Present (F) and then Present (Actual) loop
+
+         --  Skip the formals whose actual is omitted
+
+         if Nkind (Parent (Actual)) /= N_Parameter_Association
+           or else Chars (Selector_Name (Parent (Actual))) = Chars (F)
+         then
+            if Is_Optional_Type (Etype (P))
+              and then not Is_Optional_Type (Etype (F))
+              and then Has_Optional_Interp (Actual)
+            then
+               Report (Actual);
+            end if;
+
+            Next_Actual (Actual);
+         end if;
+
+         Next_Formal (F);
+         Next_Formal (P);
+      end loop;
+
+      return OK and then not Inside_A_Generic;
+   end Check_Call_Without_Null;
+
    -------------------------------------
    -- Check_Inherited_Optional_Access --
    -------------------------------------
@@ -3204,7 +3274,13 @@ package body Optional_Objects is
    --  Start of processing for Check_Inherited_Optional_Access
 
    begin
-      if not Has_Inherited_Optional (Subp) then
+      if Has_Removed_Null (Subp) then
+         Error_Msg_NE
+           ("access to inherited subprogram & is not yet supported", N, Subp);
+         Error_Msg_N ("\its profile has null inclusions", N);
+         return;
+
+      elsif not Has_Inherited_Optional (Subp) then
          return;
       end if;
 
@@ -8178,6 +8254,41 @@ package body Optional_Objects is
         and then Has_Invariants (Invariant_Value_Type (Typ));
    end Has_Optional_Invariants;
 
+   ----------------------
+   -- Has_Removed_Null --
+   ----------------------
+
+   function Has_Removed_Null (Subp : Entity_Id) return Boolean is
+      Called : constant Entity_Id := Called_Subprogram (Subp);
+      F      : Entity_Id;
+      P      : Entity_Id;
+
+      function Removed (E1, E2 : Entity_Id) return Boolean is
+        (Is_Optional_Type (Etype (E2))
+          and then not Is_Optional_Type (Etype (E1)));
+
+   begin
+      if No (Called) then
+         return False;
+
+      elsif Ekind (Subp) = E_Function and then Removed (Subp, Called) then
+         return True;
+      end if;
+
+      F := First_Formal (Subp);
+      P := First_Formal (Called);
+      while Present (F) and then Present (P) loop
+         if Removed (F, P) then
+            return True;
+         end if;
+
+         Next_Formal (F);
+         Next_Formal (P);
+      end loop;
+
+      return False;
+   end Has_Removed_Null;
+
    -------------------
    -- Has_Pin_Shape --
    -------------------
@@ -8624,6 +8735,92 @@ package body Optional_Objects is
 
       return False;
    end In_Template_Scope;
+
+   -------------------------
+   -- Inheritance_Of_Null --
+   -------------------------
+
+   function Inheritance_Of_Null
+     (Subp         : Entity_Id;
+      Parent_Type  : Entity_Id;
+      Derived_Type : Entity_Id) return Null_Inheritance
+   is
+      W : constant Entity_Id := First_Subtype_Wrapper (Parent_Type);
+
+      Has_Null   : Boolean := False;
+      Has_Plain  : Boolean := False;
+      Removable  : Boolean := True;
+      --  Subp has a formal or a result of type null or Parent_Type, and of
+      --  type Parent_Type; all of the former can be replaced.
+
+      procedure Examine (E : Entity_Id);
+      --  Update the above for Subp or one of its formals
+
+      -------------
+      -- Examine --
+      -------------
+
+      procedure Examine (E : Entity_Id) is
+         Acc : constant Boolean   :=
+           Ekind (Etype (E)) = E_Anonymous_Access_Type;
+         Typ : constant Entity_Id :=
+           Base_Type (if Acc then Designated_Type (Etype (E)) else Etype (E));
+
+      begin
+         if Typ = W then
+            Has_Null := True;
+
+            if Acc
+              or else (Is_Formal (E)
+                        and then (Ekind (E) /= E_In_Parameter
+                                   or else Present (Default_Value (E))))
+            then
+               Removable := False;
+            end if;
+
+         elsif Typ = Base_Type (Parent_Type) then
+            Has_Plain := True;
+         end if;
+      end Examine;
+
+      F : Entity_Id;
+
+   --  Start of processing for Inheritance_Of_Null
+
+   begin
+      if No (W)
+        or else Is_Tagged_Type (Derived_Type)
+        or else not Is_Subprogram (Subp)
+        or else not Is_Derived_From_Formal (Derived_Type)
+      then
+         return Regular;
+      end if;
+
+      if Ekind (Subp) = E_Function then
+         Examine (Subp);
+      end if;
+
+      F := First_Formal (Subp);
+      while Present (F) loop
+         Examine (F);
+         Next_Formal (F);
+      end loop;
+
+      if not Has_Null then
+         return Regular;
+
+      --  An operator would otherwise be replaced silently by the predefined
+      --  one for operands of type Derived_Type.
+
+      elsif Removable
+        and then (not Has_Plain or else Chars (Subp) in Any_Operator_Name)
+      then
+         return Without_Null;
+
+      else
+         return (if Has_Plain then Regular else Not_Inherited);
+      end if;
+   end Inheritance_Of_Null;
 
    -------------------------------
    -- Inherited_Optional_Formal --
@@ -9491,6 +9688,18 @@ package body Optional_Objects is
 
       return False;
    end Is_Deferred_Derivation;
+
+   ----------------------------
+   -- Is_Derived_From_Formal --
+   ----------------------------
+
+   function Is_Derived_From_Formal (Typ : Entity_Id) return Boolean is
+     (Null_Inclusions_Used
+       and then (Is_Generic_Type (Typ)
+                  or else (Nkind (Parent (Typ)) = N_Subtype_Declaration
+                            and then
+                              Present (Generic_Parent_Type (Parent (Typ))))
+                  or else Present (Formal_Ancestor (Typ))));
 
    -----------------------------
    -- Is_Derived_From_Subtype --
@@ -18951,6 +19160,69 @@ package body Optional_Objects is
 
    function Type_Without_Null (T : Entity_Id) return Entity_Id is
      (if Is_Optional_Type (T) then Optional_Value_Type (T) else T);
+
+   -------------------------------
+   -- Rewrite_Call_Without_Null --
+   -------------------------------
+
+   procedure Rewrite_Call_Without_Null (N : Node_Id; Nam : Entity_Id) is
+      Loc    : constant Source_Ptr := Sloc (N);
+      Called : constant Entity_Id  := Called_Subprogram (Nam);
+      Assocs : constant List_Id    := New_List;
+      Typ    : constant Entity_Id  := Type_Without_Null (Etype (Called));
+      Actual : Node_Id;
+      F      : Entity_Id;
+      New_N  : Node_Id;
+      P      : Entity_Id;
+      P_Typ  : Entity_Id;
+
+   begin
+      F      := First_Formal (Nam);
+      P      := First_Formal (Called);
+      Actual := First_Actual (N);
+      while Present (F) and then Present (Actual) loop
+         P_Typ := Type_Without_Null (Etype (P));
+         Append_To (Assocs,
+           Make_Parameter_Association (Loc,
+             Selector_Name             => Make_Identifier (Loc, Chars (P)),
+             Explicit_Actual_Parameter =>
+               (if Base_Type (P_Typ) = Base_Type (Etype (F))
+                then Relocate_Node (Actual)
+                else Convert_To (P_Typ, Relocate_Node (Actual)))));
+
+         Next_Actual (Actual);
+         Next_Formal (F);
+         Next_Formal (P);
+      end loop;
+
+      if Nkind (N) = N_Procedure_Call_Statement then
+         Rewrite (N,
+           Make_Procedure_Call_Statement (Loc,
+             Name                   => New_Occurrence_Of (Called, Loc),
+             Parameter_Associations => Assocs));
+         Analyze (N);
+         return;
+      end if;
+
+      New_N :=
+        Make_Function_Call (Loc,
+          Name                   => New_Occurrence_Of (Called, Loc),
+          Parameter_Associations => Assocs);
+
+      if Is_Optional_Type (Etype (Called)) then
+         New_N :=
+           Make_Qualified_Expression (Loc,
+             Subtype_Mark => New_Occurrence_Of (Typ, Loc),
+             Expression   => New_N);
+      end if;
+
+      if Base_Type (Typ) /= Base_Type (Etype (Nam)) then
+         New_N := Convert_To (Etype (Nam), New_N);
+      end if;
+
+      Rewrite (N, New_N);
+      Analyze_And_Resolve (N, Etype (Nam));
+   end Rewrite_Call_Without_Null;
 
    ---------------------------------
    -- Resolve_Optional_Conversion --

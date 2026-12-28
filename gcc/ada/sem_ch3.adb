@@ -16675,6 +16675,14 @@ package body Sem_Ch3 is
 
       Visible_Subp : Entity_Id := Parent_Subp;
 
+      Remove_Null : constant Boolean :=
+        Optional_Objects_Used
+          and then No (Actual_Subp)
+          and then Inheritance_Of_Null
+                     (Parent_Subp, Parent_Type, Derived_Type) = Without_Null;
+      --  GNAT extension (AI22-0152-1): replace null or Parent_Type by the type
+      --  derived from it.
+
       function Is_Private_Overriding return Boolean;
       --  If Subp is a private overriding of a visible operation, the inherited
       --  operation derives from the overridden op (even though its body is the
@@ -16741,7 +16749,12 @@ package body Sem_Ch3 is
       ------------------
 
       procedure Replace_Type (Id, New_Id : Entity_Id) is
-         Id_Type  : constant Entity_Id := Etype (Id);
+         Id_Type  : constant Entity_Id :=
+           (if Remove_Null
+              and then Is_Optional_Type (Etype (Id))
+              and then Same_Type_Without_Null (Etype (Id), Parent_Type)
+            then Type_Without_Null (Etype (Id))
+            else Etype (Id));
          Par      : constant Node_Id := Parent (Derived_Type);
 
          Opt_Typ  : Entity_Id;
@@ -17539,7 +17552,8 @@ package body Sem_Ch3 is
       Op_List :=
         Collect_Primitive_Operations
           (Parent_Type,
-           Both_Views => Is_Deferred_Derivation (Derived_Type));
+           Both_Views => Is_Deferred_Derivation (Derived_Type)
+                           or else Is_Derived_From_Formal (Derived_Type));
 
       if Ekind (Parent_Type) = E_Record_Type_With_Private
         and then Has_Discriminants (Parent_Type)
@@ -17611,7 +17625,20 @@ package body Sem_Ch3 is
                   then Instance_Parent_Subprogram (Subp, Derived_Type)
                   else Empty);
 
-               if Present (Opt_Subp) then
+               --  Some subprograms are not inherited by a formal type
+
+               if Optional_Objects_Used
+                 and then No (Generic_Actual)
+                 and then Inheritance_Of_Null
+                            ((if Present (Opt_Subp) then Opt_Subp else Subp),
+                             (if Present (Opt_Subp)
+                              then Base_Type (Formal_Ancestor (Derived_Type))
+                              else Parent_Base),
+                             Derived_Type) = Not_Inherited
+               then
+                  null;
+
+               elsif Present (Opt_Subp) then
                   Derive_Subprogram
                     (New_Subp, Opt_Subp, Derived_Type,
                      Base_Type (Formal_Ancestor (Derived_Type)), Empty);

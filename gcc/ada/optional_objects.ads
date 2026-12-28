@@ -172,6 +172,15 @@ with Types; use Types;
 
 package Optional_Objects is
 
+   type Null_Inheritance is (Regular, Without_Null, Not_Inherited);
+   --  How a primitive subprogram of the ancestor of a formal derived type T is
+   --  inherited by T (see Inheritance_Of_Null):
+   --    Regular       : null or Ancestor, if any, is taken as another type
+   --    Without_Null  : null or Ancestor is replaced by T; null cannot be
+   --                    passed, nor be the result (see Check_Call_Without_
+   --                    Null)
+   --    Not_Inherited : not supported, T does not have the subprogram
+
    Optional_Equality_Visible : Boolean := False;
    --  True while an equality that has no other interpretation is analyzed
    --  with the operators of all the optional types visible, whatever the use
@@ -769,6 +778,17 @@ package Optional_Objects is
    --       ...
    --    end if;
 
+   function Inheritance_Of_Null
+     (Subp         : Entity_Id;
+      Parent_Type  : Entity_Id;
+      Derived_Type : Entity_Id) return Null_Inheritance;
+   --  Called by Sem_Ch3.Derive_Subprograms for a primitive subprogram Subp of
+   --  Parent_Type. For the formal derived type T of a generic unit, for the
+   --  subtype that stands for its actual in an instance, and for the types
+   --  derived from them, there may be no optional wrapper, so null or Parent_
+   --  Type cannot be replaced by null or T as it is for other derived types
+   --  (see Defer_Derivation).
+
    function Inherited_Optional_Formal (Formal : Entity_Id) return Entity_Id;
    --  Formal is a formal of a subprogram. If the subprogram is inherited and
    --  Formal is of the optional wrapper of the derived type (see Defer_
@@ -1344,6 +1364,29 @@ package Optional_Objects is
    --  operand with its own type and the second one with the designated
    --  type, and return True (N is then expanded by Expand_Mixed_Equality);
    --  otherwise return False.
+
+   function Has_Removed_Null (Subp : Entity_Id) return Boolean;
+   --  True if Subp is inherited Without_Null (see Null_Inheritance), or is a
+   --  renaming of such a subprogram
+
+   function Is_Derived_From_Formal (Typ : Entity_Id) return Boolean;
+   --  Typ is a derived type. True if it is a formal derived type, the subtype
+   --  that stands for the actual of one, or is derived from these.
+
+   function Check_Call_Without_Null
+     (N   : Node_Id;
+      Nam : Entity_Id) return Boolean;
+   --  Has_Removed_Null (Nam) is True, and N is a call to it whose actuals are
+   --  not resolved yet. Report the actuals and the contexts that would need
+   --  null. Return True if N must be replaced by a call to the subprogram of
+   --  the ancestor (see Rewrite_Call_Without_Null).
+
+   procedure Rewrite_Call_Without_Null (N : Node_Id; Nam : Entity_Id);
+   --  Replace N, a call to Nam whose actuals are resolved, by a call to the
+   --  subprogram of the ancestor, with conversions of the actuals and of the
+   --  result, and resolve it. This is also done if N is only preanalyzed: the
+   --  expansion of N must not take the result, if converted, for that of a
+   --  call, which would need no adjustment.
 
    procedure Resolve_Optional_Conversion (N : Node_Id; Typ : Entity_Id);
    --  N is an expression and Typ the type expected for it. If Typ is an

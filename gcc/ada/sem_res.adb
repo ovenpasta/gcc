@@ -7271,6 +7271,21 @@ package body Sem_Res is
          return;
       end if;
 
+      --  GNAT extension (AI22-0152-1): subprograms inherited by a formal type
+
+      if Optional_Objects_Used
+        and then Is_Subprogram (Nam)
+        and then Has_Removed_Null (Nam)
+        and then Check_Call_Without_Null (N, Nam)
+      then
+         --  The actuals that are omitted have the default expressions of Nam,
+         --  which may be a renaming, and not those of the ancestor.
+
+         Resolve_Actuals (N, Nam);
+         Rewrite_Call_Without_Null (N, Nam);
+         return;
+      end if;
+
       --  Create a transient scope if the expander is active and the resulting
       --  type requires it.
 
