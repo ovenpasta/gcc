@@ -2611,6 +2611,28 @@ package body Sem_Res is
       --  Return if already analyzed
 
       if Analyzed (N) then
+
+         --  GNAT extension (AI22-0152-1): some expressions, attributes in
+         --  particular, are resolved during their analysis, with a type that
+         --  does not depend on the context. The implicit conversion to or
+         --  from an optional wrapper type is still to be applied, as below.
+         --  A value of another type is an error here: it would be taken for
+         --  a value of the wrapper type.
+
+         if Optional_Objects_Used then
+            if Optional_Conversion_OK (Typ, N) then
+               Resolve_Optional_Conversion (N, Typ);
+
+            elsif Present (Typ)
+              and then Is_Optional_Type (Typ)
+              and then not Is_Optional_Type (Etype (N))
+              and then Etype (N) not in Any_Type | Universal_Access
+              and then not Is_Actual_Out_Or_In_Out_Parameter (N)
+            then
+               Wrong_Type (N, Typ);
+            end if;
+         end if;
+
          Debug_A_Exit ("resolving  ", N, "  (done, already analyzed)");
          Analyze_Dimension (N);
          return;

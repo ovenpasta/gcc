@@ -18885,9 +18885,12 @@ package body Optional_Objects is
       --  individually (they may be null, values of the designated type and
       --  optional objects): the conditional expression is resolved with the
       --  expected type, which is applied to each of them. Likewise for the
-      --  bounds of a range.
+      --  bounds of a range. This does not apply to the result of the expansion
+      --  of an expression that was resolved during its analysis.
 
-      if Nkind (N) in N_Case_Expression | N_If_Expression | N_Range then
+      if Nkind (N) in N_Case_Expression | N_If_Expression | N_Range
+        and then not Analyzed (N)
+      then
          Set_Is_Overloaded (N, False);
          Set_Etype (N, Typ);
          Resolve (N, Typ);
