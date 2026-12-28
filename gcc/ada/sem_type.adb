@@ -261,7 +261,12 @@ package body Sem_Type is
                  or else (Ekind (Name) = E_Operator
                            and then Ekind (It.Nam) = E_Function))
               and then Is_Immediately_Visible (It.Nam)
-              and then Type_Conformant (Name, It.Nam)
+              and then (Type_Conformant (Name, It.Nam)
+                         or else
+                           (Optional_Objects_Used
+                             and then Chars (Name) in Any_Operator_Name
+                             and then Same_Profile_Without_Null
+                                        (Name, It.Nam)))
               and then Base_Type (It.Typ) = Base_Type (T)
             then
                if Is_Universal_Operation (Name) then
@@ -1924,7 +1929,14 @@ package body Sem_Type is
       --  needs the implicit conversion of an actual to or from an optional
       --  object.
 
-      if Optional_Objects_Used and then Nkind (N) in N_Subprogram_Call then
+      --  Not for operators, whose visibility does not depend on null
+      --  inclusions, except for equality (see Sem_Ch4.Find_Optional_Equality).
+
+      if Optional_Objects_Used
+        and then Nkind (N) in N_Subprogram_Call
+        and then (Chars (Nam1) not in Any_Operator_Name
+                   or else Chars (Nam1) in Name_Op_Eq | Name_Op_Ne)
+      then
          declare
             Conv1 : constant Boolean := Needs_Optional_Conversion (N, Nam1);
             Conv2 : constant Boolean := Needs_Optional_Conversion (N, Nam2);
@@ -2311,7 +2323,8 @@ package body Sem_Type is
 
             elsif Ekind (User_Subp) = E_Function
               and then Ekind (Predef_Subp) = E_Operator
-              and then Operator_Matches_Spec (Predef_Subp, User_Subp)
+              and then Operator_Matches_Spec
+                         (Predef_Subp, User_Subp, Ignore_Null => True)
               and then Nkind (N) in N_Op
               and then not Is_Overloaded (Right_Opnd (N))
               and then
@@ -2572,7 +2585,9 @@ package body Sem_Type is
          Get_First_Interp (N, I, It);
          while Present (It.Nam) loop
             if Present (It.Abstract_Op)
-              and then Etype (It.Abstract_Op) = Typ
+              and then (Etype (It.Abstract_Op) = Typ
+                         or else Same_Type_Without_Null
+                                   (Etype (It.Abstract_Op), Typ))
             then
                return It.Abstract_Op;
             end if;
@@ -2598,9 +2613,10 @@ package body Sem_Type is
    --------------
 
    function Hides_Op (F : Entity_Id; Op : Entity_Id) return Boolean is
-      Btyp : constant Entity_Id := Base_Type (Etype (First_Formal (F)));
+      Btyp : constant Entity_Id :=
+               Base_Type (Type_Without_Null (Etype (First_Formal (F))));
    begin
-      return Operator_Matches_Spec (Op, F)
+      return Operator_Matches_Spec (Op, F, Ignore_Null => True)
         and then (In_Open_Scopes (Scope (F))
                    or else Scope (F) = Scope (Btyp)
                    or else (not In_Open_Scopes (Scope (Btyp))
@@ -3178,10 +3194,20 @@ package body Sem_Type is
    -- Operator_Matches_Spec --
    ---------------------------
 
-   function Operator_Matches_Spec (Op, New_S : Entity_Id) return Boolean is
+   function Operator_Matches_Spec
+     (Op          : Entity_Id;
+      New_S       : Entity_Id;
+      Ignore_Null : Boolean := False) return Boolean
+   is
+      function Type_Of (E : Entity_Id) return Entity_Id is
+        (if Ignore_Null and then Optional_Objects_Used
+         then Type_Without_Null (Etype (E))
+         else Etype (E));
+      --  The type of formal or function E
+
       New_First_F : constant Entity_Id := First_Formal (New_S);
       Op_Name     : constant Name_Id   := Chars (Op);
-      T           : constant Entity_Id := Etype (New_S);
+      T           : constant Entity_Id := Type_Of (New_S);
       New_F       : Entity_Id;
       Num         : Nat;
       Old_F       : Entity_Id;
@@ -3210,7 +3236,7 @@ package body Sem_Type is
       --  Unary operators
 
       elsif Num = 1 then
-         T1 := Etype (New_First_F);
+         T1 := Type_Of (New_First_F);
 
          if Op_Name in Name_Op_Subtract | Name_Op_Add | Name_Op_Abs then
             return Base_Type (T1) = Base_Type (T)
@@ -3227,8 +3253,8 @@ package body Sem_Type is
       --  Binary operators
 
       else
-         T1 := Etype (New_First_F);
-         T2 := Etype (Next_Formal (New_First_F));
+         T1 := Type_Of (New_First_F);
+         T2 := Type_Of (Next_Formal (New_First_F));
 
          if Op_Name in Name_Op_And | Name_Op_Or | Name_Op_Xor then
             return Base_Type (T1) = Base_Type (T2)

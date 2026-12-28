@@ -247,10 +247,14 @@ package Sem_Type is
    function Is_Subtype_Of (T1 : Entity_Id; T2 : Entity_Id) return Boolean;
    --  Checks whether T1 is any subtype of T2 directly or indirectly
 
-   function Operator_Matches_Spec (Op, New_S : Entity_Id) return Boolean;
+   function Operator_Matches_Spec
+     (Op          : Entity_Id;
+      New_S       : Entity_Id;
+      Ignore_Null : Boolean := False) return Boolean;
    --  Used to resolve subprograms renaming operators, and calls to user
    --  defined operators. Determines whether a given operator Op, matches
-   --  a specification, New_S.
+   --  a specification, New_S. If Ignore_Null is True, the null inclusions in
+   --  the profile of New_S do not matter (GNAT extension, AI22-0152-1).
 
    procedure Set_Abstract_Op (I : Interp_Index; V : Entity_Id);
    --  Set the abstract operation field of an interpretation

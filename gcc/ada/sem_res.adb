@@ -338,6 +338,13 @@ package body Sem_Res is
    --  exists, replace literal with a call to the corresponding function and
    --  return True, return false otherwise.
 
+   procedure Select_Optional_Operator (N : Node_Id; Typ : Entity_Id);
+   --  GNAT extension (AI22-0152-1): N is an operator, or the call of one,
+   --  expected to be of type Typ. If N is overloaded, its interpretations have
+   --  types without null, whatever Typ is. If a user-defined operator applies,
+   --  keep only the interpretation that the context selects, with its real
+   --  type. An ambiguity is reported.
+
    procedure Prepare_Optional_Conversion (N : Node_Id);
    --  N is a type conversion, about to be resolved. If its target type and its
    --  operand are scalar optionals (null or T, a GNAT extension) or one is and
@@ -2662,6 +2669,20 @@ package body Sem_Res is
 
       Check_Parameterless_Call (N);
 
+      --  GNAT extension (AI22-0152-1): user-defined operators that return an
+      --  optional type
+
+      if Optional_Objects_Used
+        and then Nkind (N) in N_Op | N_Function_Call
+      then
+         Select_Optional_Operator (N, Typ);
+
+         if Etype (N) = Any_Type then
+            Debug_A_Exit ("resolving  ", N, "  (done, ambiguous operator)");
+            return;
+         end if;
+      end if;
+
       --  The resolution of an Expression_With_Actions is determined by
       --  its Expression, but if the node comes from source it is a
       --  Declare_Expression and requires scope management.
@@ -3426,7 +3447,10 @@ package body Sem_Res is
             Get_First_Interp (N, I, It);
             while Present (It.Typ) loop
                if Present (It.Abstract_Op)
-                 and then Etype (It.Abstract_Op) = Typ
+                 and then
+                   (Etype (It.Abstract_Op) = Typ
+                     or else Same_Type_Without_Null
+                               (Etype (It.Abstract_Op), Typ))
                then
                   Nondispatching_Call_To_Abstract_Operation
                     (N, It.Abstract_Op);
@@ -13425,6 +13449,114 @@ package body Sem_Res is
          Ensure_Defined (Typ => Slice_Subtype, N => N);
       end if;
    end Set_Slice_Subtype;
+
+   ------------------------------
+   -- Select_Optional_Operator --
+   ------------------------------
+
+   procedure Select_Optional_Operator (N : Node_Id; Typ : Entity_Id) is
+      Ctx  : constant Entity_Id := Type_Without_Null (Typ);
+      Nam  : constant Node_Id   :=
+               (if Nkind (N) = N_Function_Call then Name (N) else N);
+      I    : Interp_Index;
+      I1   : Interp_Index := 0;
+      It   : Interp;
+      It1  : Interp  := No_Interp;
+      User : Boolean := False;
+
+   begin
+      if not (Nkind (Nam) in N_Op or else Is_Entity_Name (Nam))
+        or else Chars (Nam) not in Any_Operator_Name
+      then
+         return;
+
+      --  The type of a call of an operator that returns null or T is never T,
+      --  whatever the analysis has recorded.
+
+      elsif not Is_Overloaded (N) then
+         if Present (Entity (Nam))
+           and then Ekind (Entity (Nam)) = E_Function
+           and then Is_Optional_Type (Etype (Entity (Nam)))
+           and then Etype (N) =
+                      Base_Type (Type_Without_Null (Etype (Entity (Nam))))
+         then
+            Set_Etype (N, Base_Type (Etype (Entity (Nam))));
+         end if;
+
+         return;
+      end if;
+
+      Get_First_Interp (N, I, It);
+      while Present (It.Typ) loop
+         User := User
+           or else Present (It.Abstract_Op)
+           or else (Ekind (It.Nam) = E_Function
+                     and then (Is_Optional_Type (Typ)
+                                or else Is_Optional_Type (Etype (It.Nam))));
+         Get_Next_Interp (I, It);
+      end loop;
+
+      if not User then
+         return;
+      end if;
+
+      --  As in Resolve
+
+      Get_First_Interp (N, I, It);
+      while Present (It.Typ) loop
+         if Covers (Ctx, It.Typ)
+           and then not (It.Typ = Ctx
+                          and then not Is_Universal_Numeric_Type (Ctx)
+                          and then Present (It.Abstract_Op))
+         then
+            if It1 = No_Interp then
+               I1  := I;
+               It1 := It;
+
+            else
+               It1 := Disambiguate (N, I1, I, Ctx);
+               exit;
+            end if;
+         end if;
+
+         Get_Next_Interp (I, It);
+      end loop;
+
+      if It1 = No_Interp then
+
+         --  Resolve reports that the operator is ambiguous or abstract
+
+         if Is_Optional_Type (Typ) then
+            Resolve (N, Ctx);
+            Set_Etype (N, Any_Type);
+         end if;
+
+         return;
+
+      elsif Ekind (It1.Nam) = E_Function
+        and then Is_Optional_Type (Etype (It1.Nam))
+      then
+         Set_Is_Overloaded (N, False);
+         Set_Is_Overloaded (Nam, False);
+         Set_Entity (Nam, It1.Nam);
+         Set_Etype (N, Base_Type (Etype (It1.Nam)));
+
+      --  N is analyzed again if it is converted to an optional type
+
+      elsif Nkind (N) in N_Op and then Is_Optional_Type (Typ) then
+         Set_Entity (N, It1.Nam);
+
+         --  Resolve reports an abstract operator of type Ctx
+
+         if Present (It1.Abstract_Op) then
+            Resolve (N, Ctx);
+
+            if Error_Posted (N) then
+               Set_Etype (N, Any_Type);
+            end if;
+         end if;
+      end if;
+   end Select_Optional_Operator;
 
    --------------------------------
    -- Set_String_Literal_Subtype --

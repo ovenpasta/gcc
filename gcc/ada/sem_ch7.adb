@@ -3116,7 +3116,10 @@ package body Sem_Ch7 is
       -----------------
 
       function Type_In_Use (T : Entity_Id) return Boolean is
-         BT : constant Entity_Id := Base_Type (T);
+         BT : constant Entity_Id := Base_Type (Type_Without_Null (T));
+         --  The operations of null or T are operations of the type of T (GNAT
+         --  extension, AI22-0152-1), also for a use type clause.
+
       begin
          return Scope (BT) = P and then (In_Use (T) or else In_Use (BT));
       end Type_In_Use;
@@ -3135,10 +3138,16 @@ package body Sem_Ch7 is
          ---------------------
 
          function Type_In_Use_All (T : Entity_Id) return Boolean is
+            Clause : constant Node_Id :=
+                       Current_Use_Clause
+                         (if Is_Optional_Type (T) and then not In_Use (T)
+                          then Base_Type (Optional_Value_Type (T))
+                          else T);
+
          begin
             return Type_In_Use (T)
-              and then Nkind (Current_Use_Clause (T)) = N_Use_Type_Clause
-              and then All_Present (Current_Use_Clause (T));
+              and then Nkind (Clause) = N_Use_Type_Clause
+              and then All_Present (Clause);
          end Type_In_Use_All;
 
          --  Local variables

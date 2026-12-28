@@ -5393,7 +5393,7 @@ package body Sem_Ch8 is
       -----------------
 
       function Type_In_Use (T : Entity_Id; P : Entity_Id) return Boolean is
-         BT : constant Entity_Id := Base_Type (T);
+         BT : constant Entity_Id := Base_Type (Type_Without_Null (T));
       begin
          return Scope (BT) = P and then (In_Use (T) or else In_Use (BT));
       end Type_In_Use;
@@ -10936,12 +10936,16 @@ package body Sem_Ch8 is
             --  and divide) apply to universal types and do not hide anything.
 
             elsif Ekind (Prev) = E_Operator
-              and then Operator_Matches_Spec (Prev, Id)
+              and then Operator_Matches_Spec (Prev, Id, Ignore_Null => True)
               and then In_Open_Scopes
-                         (Scope (Base_Type (Etype (First_Formal (Id)))))
+                         (Scope
+                           (Base_Type
+                             (Type_Without_Null (Etype (First_Formal (Id))))))
               and then (No (Next_Formal (First_Formal (Id)))
-                         or else Etype (First_Formal (Id)) =
-                                 Etype (Next_Formal (First_Formal (Id)))
+                         or else Type_Without_Null
+                                   (Etype (First_Formal (Id))) =
+                                 Type_Without_Null
+                                   (Etype (Next_Formal (First_Formal (Id))))
                          or else Chars (Prev) = Name_Op_Expon)
             then
                goto Next_Usable_Entity;
@@ -11209,6 +11213,24 @@ package body Sem_Ch8 is
 
          else
             Op_List := Collect_Primitive_Operations (T);
+
+            --  GNAT extension (AI22-0152-1): the operations of null or T are
+            --  operations of the type of T.
+
+            if Optional_Objects_Used
+              and then Present (Optional_Wrapper (First_Subtype (T)))
+            then
+               Op_List := New_Copy_Elist (Op_List);
+               Elmt :=
+                 First_Elmt
+                   (Collect_Primitive_Operations
+                     (Optional_Wrapper (First_Subtype (T))));
+               while Present (Elmt) loop
+                  Append_Elmt (Node (Elmt), Op_List);
+                  Next_Elmt (Elmt);
+               end loop;
+            end if;
+
             Elmt := First_Elmt (Op_List);
             while Present (Elmt) loop
                if (Nkind (Node (Elmt)) = N_Defining_Operator_Symbol

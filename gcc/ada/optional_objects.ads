@@ -1070,6 +1070,33 @@ package Optional_Objects is
    --  can be converted to it (between T and null or T). Used to prefer the
    --  interpretations that need no such conversion (Sem_Type.Disambiguate).
 
+   --  For the language, T, not null T and null or T are subtypes of a single
+   --  type, so that operators whose profiles differ only by null inclusions
+   --  are homographs: a user-defined "+" for null or T hides the predefined
+   --  "+" of T (RM 8.3, 8.4). The visibility rules of the compiler are those
+   --  of operators without null inclusions, with the three functions below.
+   --  An interpretation of an operator node (or call) that is a user-defined
+   --  operator returning null or T is recorded with type T, so that it is
+   --  compared with the other ones; the node gets type null or T when it is
+   --  chosen (Sem_Res.Select_Optional_Operator).
+
+   function Has_Optional_Interp
+     (N           : Node_Id;
+      Inline_Only : Boolean := False) return Boolean;
+   --  True if N, which may be Empty, has an interpretation of an optional type
+   --  (an optional scalar type if Inline_Only is True)
+
+   function Same_Profile_Without_Null (E1, E2 : Entity_Id) return Boolean;
+   --  E2 is a user-defined operator, E1 another one or a predefined operator.
+   --  True if their profiles are type conformant apart from null inclusions.
+
+   function Same_Type_Without_Null (T1, T2 : Entity_Id) return Boolean;
+   --  True if optional objects are used and T1 and T2 have the same base type
+   --  apart from null inclusions
+
+   function Type_Without_Null (T : Entity_Id) return Entity_Id;
+   --  The type of the values of T if T is an optional type, otherwise T
+
    function Optional_Access_Type (W : Entity_Id) return Entity_Id;
    --  Given an optional wrapper type W, return the access type of its
    --  component.

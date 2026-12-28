@@ -18410,6 +18410,15 @@ package body Sem_Ch12 is
 
          procedure Save_References_In_Operator (N : Node_Id) is
          begin
+            --  GNAT extension (AI22-0152-1): see Save_References_In_Identifier
+
+            while Present
+                    (Optional_Rewritten_Operand (Get_Associated_Node (N)))
+            loop
+               Set_Associated_Node
+                 (N, Optional_Rewritten_Operand (Get_Associated_Node (N)));
+            end loop;
+
             N2 := Get_Associated_Node (N);
 
             --  The node did not undergo a transformation

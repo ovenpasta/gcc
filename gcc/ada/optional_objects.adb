@@ -262,9 +262,6 @@ package body Optional_Objects is
    function Has_Abstract_Equality (Typ : Entity_Id) return Boolean;
    --  True if the primitive equality of Typ is abstract
 
-   function Has_Inline_Interp (Op : Node_Id) return Boolean;
-   --  True if an interpretation of Op is of a scalar optional
-
    function Make_Value_Equality
      (Typ       : Entity_Id;
       Lhs, Rhs  : Node_Id;
@@ -4256,6 +4253,18 @@ package body Optional_Objects is
 
             Next_Formal (Formal);
          end loop;
+
+         --  The predefined equality would be chosen for "/=" and for optional
+         --  operands.
+
+         if Ekind (Designator) = E_Function
+           and then Is_Optional_Type (Etype (Designator))
+           and then Is_Boolean_Type (Type_Without_Null (Etype (Designator)))
+         then
+            Error_Msg_N
+              ("user-defined equality with an optional result is not yet "
+               & "supported", Designator);
+         end if;
       end if;
    end Check_Optional_Equality;
 
@@ -4501,7 +4510,7 @@ package body Optional_Objects is
 
       function Is_Optional_Only (Op : Node_Id) return Boolean is
       begin
-         return Has_Inline_Interp (Op)
+         return Has_Optional_Interp (Op, Inline_Only => True)
            and then (not Is_Overloaded (Op)
                       or else not Has_Compatible_Type (Op, Standard_Boolean));
       end Is_Optional_Only;
@@ -7880,22 +7889,31 @@ package body Optional_Objects is
       return False;
    end Has_Inherited_Optional;
 
-   -----------------------
-   -- Has_Inline_Interp --
-   -----------------------
+   -------------------------
+   -- Has_Optional_Interp --
+   -------------------------
 
-   function Has_Inline_Interp (Op : Node_Id) return Boolean is
+   function Has_Optional_Interp
+     (N           : Node_Id;
+      Inline_Only : Boolean := False) return Boolean
+   is
+      function Is_Match (T : Entity_Id) return Boolean is
+        (if Inline_Only then Is_Inline_Optional (T) else Is_Optional_Type (T));
+
       I  : Interp_Index;
       It : Interp;
 
    begin
-      if not Is_Overloaded (Op) then
-         return Present (Etype (Op)) and then Is_Inline_Optional (Etype (Op));
+      if No (N) then
+         return False;
+
+      elsif not Is_Overloaded (N) then
+         return Present (Etype (N)) and then Is_Match (Etype (N));
       end if;
 
-      Get_First_Interp (Op, I, It);
+      Get_First_Interp (N, I, It);
       while Present (It.Typ) loop
-         if Is_Inline_Optional (It.Typ) then
+         if Is_Match (It.Typ) then
             return True;
          end if;
 
@@ -7903,7 +7921,7 @@ package body Optional_Objects is
       end loop;
 
       return False;
-   end Has_Inline_Interp;
+   end Has_Optional_Interp;
 
    -------------------------
    -- Has_No_Side_Effects --
@@ -18867,6 +18885,52 @@ package body Optional_Objects is
       end if;
    end Representation_Difference;
 
+   -------------------------------
+   -- Same_Profile_Without_Null --
+   -------------------------------
+
+   function Same_Profile_Without_Null (E1, E2 : Entity_Id) return Boolean is
+      F1 : Entity_Id;
+      F2 : Entity_Id;
+
+   begin
+      if Ekind (E1) = E_Operator then
+         return Operator_Matches_Spec (E1, E2, Ignore_Null => True);
+
+      elsif not Same_Type_Without_Null (Etype (E1), Etype (E2)) then
+         return False;
+      end if;
+
+      F1 := First_Formal (E1);
+      F2 := First_Formal (E2);
+      while Present (F1) and then Present (F2) loop
+         if not Same_Type_Without_Null (Etype (F1), Etype (F2)) then
+            return False;
+         end if;
+
+         Next_Formal (F1);
+         Next_Formal (F2);
+      end loop;
+
+      return No (F1) and then No (F2);
+   end Same_Profile_Without_Null;
+
+   ----------------------------
+   -- Same_Type_Without_Null --
+   ----------------------------
+
+   function Same_Type_Without_Null (T1, T2 : Entity_Id) return Boolean is
+     (Optional_Objects_Used
+       and then Base_Type (Type_Without_Null (T1)) =
+                Base_Type (Type_Without_Null (T2)));
+
+   -----------------------
+   -- Type_Without_Null --
+   -----------------------
+
+   function Type_Without_Null (T : Entity_Id) return Entity_Id is
+     (if Is_Optional_Type (T) then Optional_Value_Type (T) else T);
+
    ---------------------------------
    -- Resolve_Optional_Conversion --
    ---------------------------------
@@ -19173,11 +19237,6 @@ package body Optional_Objects is
       R : constant Node_Id :=
         (if Nkind (N) in N_Op then Right_Opnd (N) else Empty);
 
-      procedure Add_User_Operators;
-      --  Add to N the interpretations of the user-defined operators that
-      --  apply to the operands, one of which is a scalar optional, with the
-      --  implicit conversions of the actuals of a call
-
       function Has_Value_Of (Op : Node_Id; T : Entity_Id) return Boolean;
       --  True if Op is not the null literal and has an interpretation whose
       --  type is covered by T, and the predefined operators of T are visible
@@ -19190,46 +19249,6 @@ package body Optional_Objects is
       procedure Qualify_Operand (Op : Node_Id);
       --  Rewrite Op, an operand of an optional wrapper type, as T'(Op), T
       --  being the designated type, and analyze it
-
-      ------------------------
-      -- Add_User_Operators --
-      ------------------------
-
-      procedure Add_User_Operators is
-         function Matches (Op : Node_Id; F : Entity_Id) return Boolean is
-           (Has_Compatible_Type (Op, Etype (F))
-             or else Optional_Conversion_OK (Etype (F), Op));
-         --  True if Op may be the actual of formal F
-
-         E  : Entity_Id := Get_Name_Entity_Id (Chars (N));
-         F1 : Entity_Id;
-         F2 : Entity_Id;
-
-      begin
-         while Present (E) loop
-            if Ekind (E) = E_Function
-              and then not Is_Abstract_Subprogram (E)
-              and then (Is_Immediately_Visible (E)
-                         or else Is_Potentially_Use_Visible (E))
-            then
-               F1 := First_Formal (E);
-               F2 := (if Present (F1) then Next_Formal (F1) else Empty);
-
-               if Present (F1)
-                 and then
-                   (if No (L)
-                    then No (F2) and then Matches (R, F1)
-                    else Present (F2)
-                           and then Matches (L, F1)
-                           and then Matches (R, F2))
-               then
-                  Add_One_Interp (N, E, Base_Type (Etype (E)));
-               end if;
-            end if;
-
-            E := Homonym (E);
-         end loop;
-      end Add_User_Operators;
 
       ------------------
       -- Has_Value_Of --
@@ -19308,17 +19327,11 @@ package body Optional_Objects is
       --  an error.
 
       elsif Nkind (N) not in N_Op_Eq | N_Op_Ne
-        and then ((Present (L) and then Has_Inline_Interp (L))
-                   or else Has_Inline_Interp (R))
+        and then (Has_Optional_Interp (L, Inline_Only => True)
+                   or else Has_Optional_Interp (R, Inline_Only => True))
       then
-         Add_User_Operators;
-
-         if Etype (N) = Any_Type then
-            Error_Msg_N
-              ("operator& is not yet supported for optional scalar objects",
-               N);
-         end if;
-
+         Error_Msg_N
+           ("operator& is not yet supported for optional scalar objects", N);
          return True;
 
       elsif not (Is_Optional_Operand (L) or else Is_Optional_Operand (R)) then
