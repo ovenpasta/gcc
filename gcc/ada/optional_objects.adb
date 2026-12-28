@@ -1735,9 +1735,10 @@ package body Optional_Objects is
                              | N_Generic_Subprogram_Declaration;
       --  A generic unit is compiled, which gets no code
 
-      Anchor : Node_Id;
-      Last_D : Node_Id;
-      W      : Entity_Id;
+      Anchor  : Node_Id;
+      Context : Elist_Id;
+      Last_D  : Node_Id;
+      W       : Entity_Id;
 
    --  Start of processing for Build_Foreign_Wrapper
 
@@ -1767,6 +1768,12 @@ package body Optional_Objects is
       In_Spec_Expression := False;
       Inside_A_Generic   := False;
 
+      --  Hide the entities and the use clauses that are visible at the null
+      --  inclusion: they must not be used by a run-time unit that is loaded
+      --  on demand during the analysis of these declarations. Semantics does
+      --  it for such a unit, except when the current scope is Standard.
+
+      Context := Save_Scope_Stack;
       Push_Scope (Standard_Standard);
 
       W :=
@@ -1799,6 +1806,7 @@ package body Optional_Objects is
       end if;
 
       Pop_Scope;
+      Restore_Scope_Stack (Context);
       Restore_Ghost_Region (Saved_Ghost_Config);
 
       Expander_Active    := S_Expander_Active;
