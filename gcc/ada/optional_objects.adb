@@ -832,6 +832,13 @@ package body Optional_Objects is
    --  scalar subtype) and satisfies the predicate of S. Copies of Ref are
    --  used.
 
+   procedure Rename_Current_Instance (N : Node_Id; T, V : Entity_Id);
+   --  N is an aspect expression or a pragma, not analyzed, that concerns the
+   --  values of T, a type declared with a null inclusion in the current scope.
+   --  Replace the name of T, which denotes a value in a predicate, by that of
+   --  V, the type of the values. (Its entity is set, as V is not always made
+   --  visible again when the expression is analyzed at the freeze point.)
+
    function Representation_Difference (W1, W2 : Entity_Id) return String;
    --  W1 and W2 are the optional wrappers of a derived type and of one of its
    --  ancestors, which are frozen. Return the null string if an object of one
@@ -4933,7 +4940,8 @@ package body Optional_Objects is
    ----------------------------------------
 
    procedure Complete_Optional_Type_Declaration (T : Entity_Id) is
-      V : Entity_Id;
+      Clause : Node_Id;
+      V      : Entity_Id;
 
    begin
       Set_Is_Inline_Optional (T);
@@ -4941,8 +4949,23 @@ package body Optional_Objects is
 
       --  Any_Type after an error in the type definition
 
-      if V /= Any_Type then
-         Set_Optional_Wrapper (V, T);
+      if V = Any_Type then
+         return;
+      end if;
+
+      Set_Optional_Wrapper (V, T);
+
+      --  The aspects of T that concern its values. The clauses made for them
+      --  are inserted after the declaration of V, before that of T.
+
+      if Present (Aspect_Specifications (Parent (V))) then
+         Analyze_Aspect_Specifications (Parent (V), V);
+
+         Clause := Next (Parent (V));
+         while Present (Clause) and then Clause /= Parent (T) loop
+            Analyze (Clause);
+            Next (Clause);
+         end loop;
       end if;
    end Complete_Optional_Type_Declaration;
 
@@ -18935,6 +18958,56 @@ package body Optional_Objects is
       return False;
    end Replace_Optional_Target_Names;
 
+   -----------------------------
+   -- Rename_Current_Instance --
+   -----------------------------
+
+   procedure Rename_Current_Instance (N : Node_Id; T, V : Entity_Id) is
+
+      function Is_Name_Of
+        (Nod  : Node_Id;
+         Nam  : Name_Id;
+         Scop : Entity_Id) return Boolean
+      is
+        (if Nkind (Nod) = N_Selected_Component
+         then Chars (Selector_Name (Nod)) = Nam
+                and then Is_Name_Of (Prefix (Nod), Chars (Scop), Scope (Scop))
+         else Nkind (Nod) = N_Identifier and then Chars (Nod) = Nam);
+      --  True if Nod is the direct name, or an expanded name, of the entity
+      --  Nam declared in Scop. (The scope of T may not be set yet.)
+
+      function Rename (Nod : Node_Id) return Traverse_Result;
+      --  Replace Nod if it is a name of T
+
+      ------------
+      -- Rename --
+      ------------
+
+      function Rename (Nod : Node_Id) return Traverse_Result is
+         Par : constant Node_Id := Parent (Nod);
+
+      begin
+         if Is_Name_Of (Nod, Chars (T), Scope (V))
+           and then not
+             (Nkind (Par) in N_Parameter_Association | N_Selected_Component
+               and then Selector_Name (Par) = Nod)
+         then
+            Rewrite (Nod, New_Occurrence_Of (V, Sloc (Nod)));
+            Set_Comes_From_Source (Nod);
+            return Skip;
+         end if;
+
+         return OK;
+      end Rename;
+
+      procedure Rename_All is new Traverse_Proc (Rename);
+
+   --  Start of processing for Rename_Current_Instance
+
+   begin
+      Rename_All (N);
+   end Rename_Current_Instance;
+
    -------------------------------
    -- Representation_Difference --
    -------------------------------
@@ -20546,9 +20619,10 @@ package body Optional_Objects is
 
       --  Local variables
 
-      Asp    : Node_Id;
-      V_Decl : Node_Id;
-      V_Id   : Entity_Id;
+      Asp      : Node_Id;
+      Next_Asp : Node_Id;
+      V_Decl   : Node_Id;
+      V_Id     : Entity_Id;
 
    --  Start of processing for Split_Optional_Type_Declaration
 
@@ -20581,22 +20655,6 @@ package body Optional_Objects is
          Set_Discriminant_Specifications (N, No_List);
       end if;
 
-      --  Some aspects apply to the values and others to the objects. On the
-      --  wrong type of the two, they could be ignored without an error.
-
-      if Present (Aspect_Specifications (N)) then
-         Asp := First (Aspect_Specifications (N));
-         while Present (Asp) loop
-            Error_Msg_Name_1 := Chars (Identifier (Asp));
-            Error_Msg_N
-              ("aspect % is not yet supported for a type that includes null",
-               Asp);
-            Next (Asp);
-         end loop;
-
-         Set_Aspect_Specifications (N, No_List);
-      end if;
-
       Null_Inclusions_Used := True;
 
       --  T is not declared yet when the definition is analyzed: another entity
@@ -20619,6 +20677,43 @@ package body Optional_Objects is
       Set_Is_Internal (V_Id);
 
       Set_Type_Definition (N, Make_Inline_Definition (V_Id, Loc));
+
+      --  Some aspects apply to the values: move them to V_Decl, to be analyzed
+      --  once T is declared (see Complete_Optional_Type_Declaration). The
+      --  others are, or could be, about the objects. On the wrong type of the
+      --  two, they could be ignored without an error.
+
+      if No (Aspect_Specifications (N)) then
+         return;
+      end if;
+
+      Asp := First (Aspect_Specifications (N));
+      while Present (Asp) loop
+         Next_Asp := Next (Asp);
+
+         if Get_Aspect_Id (Asp) in Aspect_Default_Value
+                                 | Aspect_Dynamic_Predicate
+                                 | Aspect_Machine_Radix
+                                 | Aspect_Predicate
+                                 | Aspect_Predicate_Failure
+                                 | Aspect_Small
+                                 | Aspect_Static_Predicate
+         then
+            Rename_Current_Instance (Expression (Asp), T, V_Id);
+
+         else
+            Error_Msg_Name_1 := Chars (Identifier (Asp));
+            Error_Msg_N
+              ("aspect % is not yet supported for a type that includes null",
+               Asp);
+            Remove (Asp);
+         end if;
+
+         Asp := Next_Asp;
+      end loop;
+
+      Set_Aspect_Specifications (V_Decl, Aspect_Specifications (N));
+      Set_Aspect_Specifications (N, No_List);
    end Split_Optional_Type_Declaration;
 
    ------------------------------------
@@ -20662,6 +20757,9 @@ package body Optional_Objects is
    ---------------------------------
 
    function Unsupported_Optional_Clause (Nam : Node_Id) return Boolean is
+      Clause : constant Node_Id := Parent (Nam);
+      V      : Entity_Id;
+
    begin
       if Is_Entity_Name (Nam)
         and then Present (Entity (Nam))
@@ -20669,6 +20767,18 @@ package body Optional_Objects is
         and then Is_Inline_Optional (Entity (Nam))
         and then Present (Declared_Optional_Type (Entity (Nam)))
       then
+         if Declared_Optional_Type (Entity (Nam)) = Entity (Nam)
+           and then
+             (Nkind (Clause) = N_Enumeration_Representation_Clause
+               or else (Nkind (Clause) = N_Attribute_Definition_Clause
+                         and then Chars (Clause) in Name_Machine_Radix
+                                                  | Name_Small))
+         then
+            V := Optional_Value_Type (Entity (Nam));
+            Rewrite (Nam, New_Occurrence_Of (V, Sloc (Nam)));
+            return V = Any_Type;
+         end if;
+
          Error_Msg_N
            ("representation clause is not yet supported for a type that "
             & "includes null", Nam);
@@ -20791,6 +20901,16 @@ package body Optional_Objects is
               and then Is_Inline_Optional (E)
               and then Declared_Optional_Type (E) = E
             then
+               --  A predicate applies to the values, like the aspect
+
+               if Prag_Id in Pragma_Predicate | Pragma_Predicate_Failure
+                 and then Arg = First (Pragma_Argument_Associations (N))
+                 and then Optional_Value_Type (E) /= Any_Type
+               then
+                  Rename_Current_Instance (N, E, Optional_Value_Type (E));
+                  return False;
+               end if;
+
                Error_Msg_Name_1 := Pragma_Name (N);
                Error_Msg_N
                  ("pragma % is not yet supported for a type that includes "

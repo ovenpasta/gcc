@@ -6676,11 +6676,16 @@ package body Sem_Ch13 is
       end if;
 
       Analyze (Nam);
+
+      --  GNAT extension (AI22-0152-1), may change the entity of Nam
+
+      if Unsupported_Optional_Clause (Nam) then
+         return;
+      end if;
+
       Ent := Entity (Nam);
 
-      if Rep_Item_Too_Early (Ent, N)
-        or else Unsupported_Optional_Clause (Nam)
-      then
+      if Rep_Item_Too_Early (Ent, N) then
          return;
       end if;
 
@@ -8675,7 +8680,9 @@ package body Sem_Ch13 is
       then
          return;
       else
-         Enumtype := Underlying_Type (Enumtype);
+         --  The entity of Ident may have been changed by the last test
+
+         Enumtype := Underlying_Type (Entity (Ident));
       end if;
 
       if not Is_Enumeration_Type (Enumtype) then
@@ -16822,7 +16829,13 @@ package body Sem_Ch13 is
         --  renamed internal entity, but we still want to be able to set copies
         --  of attribute values such as Size/Alignment.
 
-        and then Comes_From_Source (T)
+        --  GNAT extension (AI22-0152-1): the hidden type of the values of T,
+        --  for "type T is null or range ..", stands for T here.
+
+        and then (Comes_From_Source (T)
+                   or else (Optional_Objects_Used
+                             and then Is_Type (T)
+                             and then Present (Declared_Optional_Type (T))))
       then
          --  A self-referential aspect is illegal if it forces freezing the
          --  entity before the corresponding pragma has been analyzed.
@@ -17029,6 +17042,18 @@ package body Sem_Ch13 is
             if Chars (N) /= TName then
                if Present (Current_Entity (N))
                  and then Is_Type (Current_Entity (N))
+
+                 --  GNAT extension (AI22-0152-1): N may have the name of the
+                 --  optional type of T but another meaning, for example that
+                 --  of a selector. This type cannot be frozen before T, the
+                 --  type of its component.
+
+                 and then not
+                   (Optional_Objects_Used
+                     and then Is_First_Subtype (T)
+                     and then Present (Optional_Wrapper (T))
+                     and then Base_Type (Optional_Wrapper (T)) =
+                                Base_Type (Current_Entity (N)))
                then
                   Freeze_Before (Freeze_Node (T), Current_Entity (N));
                end if;

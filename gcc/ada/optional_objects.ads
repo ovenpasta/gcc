@@ -115,9 +115,12 @@
 --  Optional_Wrapper denotes T): "not null T" is TNV, and "null or (subtype of
 --  TNV)" is a subtype of T, with all that is said above. The enumeration
 --  literals belong to TNV. The user must never see TNV (see Errout), nor lose
---  what is specified for T: aspects, representation clauses, pragmas and some
---  attributes are rejected. Sem_Aux.Declared_Optional_Type returns T for a
---  subtype of T or of TNV.
+--  what is specified for T. The predicates, Default_Value (that of "not null
+--  T"), Small, Machine_Radix and the representation of the literals concern
+--  the values, and are given to TNV, whose name replaces that of T in these
+--  specifications. All other aspects, representation clauses and pragmas, and
+--  some attributes, are rejected. Sem_Aux.Declared_Optional_Type returns T for
+--  a subtype of T or of TNV.
 
 --  The attributes of a subtype null or V that concern its values, such as
 --  First or Succ, are those of V (Use_Optional_Value_Prefix), and a use type
@@ -467,7 +470,8 @@ package Optional_Objects is
    procedure Complete_Optional_Type_Declaration (T : Entity_Id);
    --  Called by Sem_Ch3.Analyze_Full_Type_Declaration for a declaration made
    --  by Split_Optional_Type_Declaration, once its type T is declared: record
-   --  that T is the optional type of the type of its values.
+   --  that T is the optional type of the type of its values, and analyze the
+   --  aspects of the latter.
 
    procedure Convert_Inherited_Optional_Actual
      (Actual : Node_Id;
@@ -1477,18 +1481,21 @@ package Optional_Objects is
    --  "type T is null or <scalar type definition>" that is not analyzed yet.
    --  Declare the type of the values before N, and make N the declaration of
    --  a record type (see the beginning of this package). Report an error for
-   --  what is not supported: aspects, and the completion of a private or
-   --  incomplete type (the null inclusion is then ignored).
+   --  what is not supported: the aspects that do not concern the values, and
+   --  the completion of a private or incomplete type (the null inclusion is
+   --  then ignored).
 
    function Unsupported_Optional_Clause (Nam : Node_Id) return Boolean;
    --  Nam is the analyzed name of a representation clause. If it denotes a
    --  type declared with a null inclusion, or a subtype of such a type, report
-   --  an error and return True.
+   --  an error and return True. A clause that concerns the values of the type
+   --  is supported: replace Nam by the name of the type of the values.
 
    function Unsupported_Optional_Pragma (N : Node_Id) return Boolean;
    --  If an argument of pragma N is the name of a type declared with a null
    --  inclusion in the current scope, report an error and return True, unless
-   --  the pragma only concerns warnings or external tools.
+   --  the pragma only concerns warnings or external tools. A predicate of the
+   --  type is supported: it becomes that of the type of the values.
 
    function Unsupported_Optional_Attribute (N : Node_Id) return Boolean;
    --  True if attribute reference N, which has been analyzed, is one of the

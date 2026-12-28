@@ -17275,7 +17275,15 @@ package body Sem_Util is
             if Nkind (P) in N_Full_Type_Declaration
                           | N_Private_Type_Declaration
                           | N_Subtype_Declaration
-              and then Comes_From_Source (P)
+
+              --  GNAT extension (AI22-0152-1): the hidden type of the values
+              --  of T, for "type T is null or range ..", has the aspects of T.
+
+              and then (Comes_From_Source (P)
+                         or else (Optional_Objects_Used
+                                   and then Present
+                                     (Declared_Optional_Type
+                                        (Defining_Entity (P)))))
 
               --  If the type has a previous incomplete declaration, the
               --  reference in the type definition may have the incomplete
