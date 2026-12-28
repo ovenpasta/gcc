@@ -491,15 +491,18 @@ package body Sem_Ch8 is
    --  N_Use_Package_Clause nodes and N_Use_Type_Clause nodes.
 
    function Find_Renamed_Entity
-     (N         : Node_Id;
-      Nam       : Node_Id;
-      New_S     : Entity_Id;
-      Is_Actual : Boolean := False) return Entity_Id;
+     (N          : Node_Id;
+      Nam        : Node_Id;
+      New_S      : Entity_Id;
+      Is_Actual  : Boolean := False;
+      Check_Null : Boolean := True) return Entity_Id;
    --  Find the renamed entity that corresponds to the given parameter profile
    --  in a subprogram renaming declaration. The renamed entity may be an
    --  operator, a subprogram, an entry, or a protected operation. Is_Actual
    --  indicates that the renaming is the one generated for an actual subpro-
-   --  gram in an instance, for which special visibility checks apply.
+   --  gram in an instance, for which special visibility checks apply. If the
+   --  profile of the entity differs by null inclusions, this is an error if
+   --  Check_Null is True (GNAT extension, AI22-0152-1).
 
    function Has_Implicit_Character_Literal (N : Node_Id) return Boolean;
    --  Find a type derived from Character or Wide_Character in the prefix of N.
@@ -3392,7 +3395,8 @@ package body Sem_Ch8 is
                      Set_Entity (Name (Decl), Empty);
                      Analyze (Name (Decl));
                      Hidden :=
-                       Find_Renamed_Entity (Decl, Name (Decl), New_S, True);
+                       Find_Renamed_Entity
+                         (Decl, Name (Decl), New_S, True, Check_Null => False);
 
                      if Present (Hidden)
                        and then In_Open_Scopes (Scope (Hidden))
@@ -4135,7 +4139,12 @@ package body Sem_Ch8 is
          --  worth mentioning that operators for the type are not declared in
          --  the scope given by the prefix.
 
-         if Nkind (Nam) = N_Expanded_Name
+         --  Nothing to do if Find_Renamed_Entity has rejected null inclusions
+
+         if Optional_Objects_Used and then Error_Posted (Nam) then
+            null;
+
+         elsif Nkind (Nam) = N_Expanded_Name
            and then Nkind (Selector_Name (Nam)) = N_Operator_Symbol
            and then Scope (Entity (Nam)) = Standard_Standard
          then
@@ -7855,10 +7864,11 @@ package body Sem_Ch8 is
    -------------------------
 
    function Find_Renamed_Entity
-     (N         : Node_Id;
-      Nam       : Node_Id;
-      New_S     : Entity_Id;
-      Is_Actual : Boolean := False) return Entity_Id
+     (N          : Node_Id;
+      Nam        : Node_Id;
+      New_S      : Entity_Id;
+      Is_Actual  : Boolean := False;
+      Check_Null : Boolean := True) return Entity_Id
    is
       Ind   : Interp_Index;
       I1    : Interp_Index := 0; -- Suppress junk warnings
@@ -7866,6 +7876,12 @@ package body Sem_Ch8 is
       It1   : Interp;
       Old_S : Entity_Id;
       Inst  : Entity_Id;
+
+      function Checked (S : Entity_Id) return Entity_Id;
+      --  Return S, the chosen entity, but Any_Id with an error message if S is
+      --  an operator whose profile does not have the null inclusions of New_S
+      --  (GNAT extension, AI22-0152-1): the predefined operator that it hides
+      --  is not renamed instead.
 
       function Find_Nearer_Entity
         (New_S  : Entity_Id;
@@ -7890,6 +7906,25 @@ package body Sem_Ch8 is
       function Within (Inner, Outer : Entity_Id) return Boolean;
       --  Determine whether a candidate subprogram is defined within the
       --  enclosing instance. If yes, it has precedence over outer candidates.
+
+      -------------
+      -- Checked --
+      -------------
+
+      function Checked (S : Entity_Id) return Entity_Id is
+      begin
+         if S = Any_Id
+           or else not Check_Null
+           or else Entity_Matches_Spec (S, New_S)
+         then
+            return S;
+         end if;
+
+         Error_Msg_Sloc := Sloc (S);
+         Error_Msg_NE
+           ("null inclusion in the profile of & # does not match", Nam, S);
+         return Any_Id;
+      end Checked;
 
       --------------------------
       --  Find_Nearer_Entity  --
@@ -8097,7 +8132,7 @@ package body Sem_Ch8 is
       if Is_Overloaded (Nam) then
          Get_First_Interp (Nam, Ind, It);
          while Present (It.Nam) loop
-            if Entity_Matches_Spec (It.Nam, New_S)
+            if Optional_Entity_Matches_Spec (It.Nam, New_S)
               and then Is_Visible_Operation (It.Nam)
             then
                if Old_S /= Any_Id then
@@ -8125,9 +8160,9 @@ package body Sem_Ch8 is
                                  --  would hide the outer one in the generic.
 
                                  if Old_D > It_D then
-                                    return Old_S;
+                                    return Checked (Old_S);
                                  elsif It_D > Old_D then
-                                    return It.Nam;
+                                    return Checked (It.Nam);
                                  end if;
 
                                  --  Otherwise, if we can determine that one
@@ -8138,15 +8173,15 @@ package body Sem_Ch8 is
                                  N_Ent :=
                                      Find_Nearer_Entity (New_S, Old_S, It.Nam);
                                  if Present (N_Ent) then
-                                    return N_Ent;
+                                    return Checked (N_Ent);
                                  else
-                                    return It.Nam;
+                                    return Checked (It.Nam);
                                  end if;
                               end;
                            end if;
 
                         elsif Within (Old_S, Inst) then
-                           return Old_S;
+                           return Checked (Old_S);
 
                         else
                            return Report_Overload;
@@ -8180,6 +8215,7 @@ package body Sem_Ch8 is
             Get_Next_Interp (Ind, It);
          end loop;
 
+         Old_S := Checked (Old_S);
          Set_Entity (Nam, Old_S);
 
          if Old_S /= Any_Id then
@@ -10872,7 +10908,7 @@ package body Sem_Ch8 is
             if Is_Immediately_Visible (Prev)
               and then (not Is_Overloadable (Prev)
                          or else not Is_Overloadable (Id)
-                         or else Type_Conformant (Id, Prev))
+                         or else Are_Homographs (Id, Prev))
             then
                if No (Current_Instance) then
 

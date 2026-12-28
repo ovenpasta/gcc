@@ -3519,7 +3519,8 @@ package body Sem_Ch6 is
       begin
          if Must_Override (Body_Spec) then
             if Nkind (Spec_Id) = N_Defining_Operator_Symbol
-              and then Operator_Matches_Spec (Spec_Id, Spec_Id)
+              and then Operator_Matches_Spec
+                         (Spec_Id, Spec_Id, Ignore_Null => True)
             then
                null;
 
@@ -3556,7 +3557,8 @@ package body Sem_Ch6 is
                   Body_Spec, Spec_Id);
 
             elsif Nkind (Spec_Id) = N_Defining_Operator_Symbol
-              and then Operator_Matches_Spec (Spec_Id, Spec_Id)
+              and then Operator_Matches_Spec
+                         (Spec_Id, Spec_Id, Ignore_Null => True)
             then
                Error_Msg_NE
                  ("subprogram& overrides predefined operator",
@@ -8220,11 +8222,12 @@ package body Sem_Ch6 is
          return False;
 
       else
-         Typ := Base_Type (Etype (First_Formal (Subp)));
+         Typ :=
+           Base_Type (Type_Without_Null (Etype (First_Formal (Subp))));
 
          --  Check explicitly that the operation is a primitive of the type
 
-         return Operator_Matches_Spec (Subp, Subp)
+         return Operator_Matches_Spec (Subp, Subp, Ignore_Null => True)
            and then not Is_Generic_Type (Typ)
            and then Scope (Subp) = Scope (Typ)
            and then not Is_Class_Wide_Type (Typ);

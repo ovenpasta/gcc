@@ -4267,7 +4267,8 @@ package body Optional_Objects is
 
          if Ekind (Designator) = E_Function
            and then Is_Optional_Type (Etype (Designator))
-           and then Is_Boolean_Type (Type_Without_Null (Etype (Designator)))
+           and then Base_Type (Type_Without_Null (Etype (Designator))) =
+                    Standard_Boolean
          then
             Error_Msg_N
               ("user-defined equality with an optional result is not yet "

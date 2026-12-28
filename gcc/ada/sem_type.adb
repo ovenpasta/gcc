@@ -208,6 +208,12 @@ package body Sem_Type is
       --  not hidden by previous one, and remove previous one if hidden by
       --  new one.
 
+      function Is_Overridden_Without_Null (Op : Entity_Id) return Boolean;
+      --  True if Op is an inherited operator, and a visible operator declared
+      --  explicitly in the same scope has the same profile apart from the
+      --  null inclusions. It overrides Op, but both are in the homonym chain,
+      --  as their profiles are not type conformant.
+
       function Is_Universal_Operation (Op : Entity_Id) return Boolean;
       --  True if the entity is a predefined operator and the operands have
       --  a universal Interpretation.
@@ -261,10 +267,10 @@ package body Sem_Type is
                  or else (Ekind (Name) = E_Operator
                            and then Ekind (It.Nam) = E_Function))
               and then Is_Immediately_Visible (It.Nam)
-              and then (Type_Conformant (Name, It.Nam)
+              and then (Are_Homographs (Name, It.Nam)
                          or else
                            (Optional_Objects_Used
-                             and then Chars (Name) in Any_Operator_Name
+                             and then Ekind (Name) = E_Operator
                              and then Same_Profile_Without_Null
                                         (Name, It.Nam)))
               and then Base_Type (It.Typ) = Base_Type (T)
@@ -315,6 +321,39 @@ package body Sem_Type is
          All_Interp.Table (All_Interp.Last) := (Name, Typ, Opnd_Typ, Abstr_Op);
          All_Interp.Append (No_Interp);
       end Add_Entry;
+
+      --------------------------------
+      -- Is_Overridden_Without_Null --
+      --------------------------------
+
+      function Is_Overridden_Without_Null (Op : Entity_Id) return Boolean is
+         H : Entity_Id;
+
+      begin
+         if Ekind (Op) /= E_Function
+           or else Chars (Op) not in Any_Operator_Name
+           or else not Is_Inherited_Operation (Op)
+         then
+            return False;
+         end if;
+
+         H := Current_Entity (Op);
+         while Present (H) loop
+            if H /= Op
+              and then Scope (H) = Scope (Op)
+              and then Ekind (H) = E_Function
+              and then (Is_Immediately_Visible (H) or else not Is_Hidden (H))
+              and then not Is_Inherited_Operation (H)
+              and then Same_Profile_Without_Null (H, Op)
+            then
+               return True;
+            end if;
+
+            H := Homonym (H);
+         end loop;
+
+         return False;
+      end Is_Overridden_Without_Null;
 
       ----------------------------
       -- Is_Universal_Operation --
@@ -439,6 +478,9 @@ package body Sem_Type is
 
       elsif Is_RACW_Stub_Type_Operation (E) then
          return;
+
+      elsif Optional_Objects_Used and then Is_Overridden_Without_Null (E) then
+         return;
       end if;
 
       --  If this is the first interpretation of N, N has type Any_Type.
@@ -549,6 +591,20 @@ package body Sem_Type is
          Write_Eol;
       end loop;
    end All_Overloads;
+
+   --------------------
+   -- Are_Homographs --
+   --------------------
+
+   function Are_Homographs (E1, E2 : Entity_Id) return Boolean is
+   begin
+      return Type_Conformant (E1, E2)
+        or else (Optional_Objects_Used
+                  and then Chars (E1) in Any_Operator_Name
+                  and then Ekind (E1) = E_Function
+                  and then Ekind (E2) = E_Function
+                  and then Same_Profile_Without_Null (E1, E2));
+   end Are_Homographs;
 
    --------------------------------------
    -- Binary_Op_Interp_Has_Abstract_Op --
@@ -669,7 +725,7 @@ package body Sem_Type is
 
                   --  Homograph is hidden, unless it is a predefined operator
 
-                  elsif Type_Conformant (H, All_Interp.Table (J).Nam) then
+                  elsif Are_Homographs (H, All_Interp.Table (J).Nam) then
 
                      --  A homograph in the same scope can occur within an
                      --  instantiation, the resulting ambiguity has to be
@@ -722,7 +778,7 @@ package body Sem_Type is
                   if not Is_Immediately_Visible (All_Interp.Table (J).Nam) then
                      exit;
 
-                  elsif Type_Conformant (H, All_Interp.Table (J).Nam) then
+                  elsif Are_Homographs (H, All_Interp.Table (J).Nam) then
                      goto Next_Use_Homograph;
                   end if;
                end loop;
@@ -3337,7 +3393,7 @@ package body Sem_Type is
 
          elsif Op_Name = Name_Op_Concat then
             return Is_Array_Type (T)
-              and then Base_Type (T) = Base_Type (Etype (Op))
+              and then Base_Type (T) = Base_Type (Type_Of (Op))
               and then (Base_Type (T1) = Base_Type (T)
                           or else
                         Base_Type (T1) = Base_Type (Component_Type (T)))
@@ -3350,6 +3406,23 @@ package body Sem_Type is
          end if;
       end if;
    end Operator_Matches_Spec;
+
+   ----------------------------------
+   -- Optional_Entity_Matches_Spec --
+   ----------------------------------
+
+   function Optional_Entity_Matches_Spec
+     (Old_S : Entity_Id;
+      New_S : Entity_Id) return Boolean
+   is
+   begin
+      return Entity_Matches_Spec (Old_S, New_S)
+        or else (Optional_Objects_Used
+                  and then Ekind (Old_S) = E_Function
+                  and then Ekind (New_S) = E_Function
+                  and then Chars (Old_S) in Any_Operator_Name
+                  and then Same_Profile_Without_Null (New_S, Old_S));
+   end Optional_Entity_Matches_Spec;
 
    -------------------
    -- Remove_Interp --

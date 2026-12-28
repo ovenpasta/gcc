@@ -4223,7 +4223,7 @@ package body Sem_Ch12 is
                Subp := Any_Id;
                Get_First_Interp (Def, I, It);
                while Present (It.Nam) loop
-                  if Entity_Matches_Spec (It.Nam, Nam) then
+                  if Optional_Entity_Matches_Spec (It.Nam, Nam) then
                      if Subp /= Any_Id then
                         It1 := Disambiguate (Def, I1, I, Etype (Subp));
 
@@ -4254,6 +4254,12 @@ package body Sem_Ch12 is
 
                if Subp = Nam then
                   Error_Msg_N ("premature usage of formal subprogram", Def);
+
+               elsif not Entity_Matches_Spec (Subp, Nam) then
+                  Error_Msg_Sloc := Sloc (Subp);
+                  Error_Msg_NE
+                    ("null inclusion in the profile of & # does not match",
+                     Def, Subp);
 
                elsif Ekind (Subp) /= E_Operator then
                   Check_Mode_Conformant (Subp, Nam);

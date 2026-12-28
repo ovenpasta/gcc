@@ -522,6 +522,19 @@ package body Sem_Ch4 is
 
             E := Homonym (E);
          end loop;
+
+         --  In 2 ** X, the literal may also be of a predefined type, whose
+         --  operator is not hidden, but not supported for an optional exponent
+
+         if Chars (Op_Id) = Name_Op_Expon
+           and then Has_Optional_Interp (R)
+           and then Present (Universal_Interpretation (L))
+           and then not Error_Posted (N)
+         then
+            Error_Msg_NE
+              ("ambiguous operator&, the left operand must be qualified",
+               N, Op_Id);
+         end if;
       end if;
 
       Add_One_Interp

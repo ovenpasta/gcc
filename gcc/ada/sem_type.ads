@@ -134,6 +134,13 @@ package Sem_Type is
    --  always Boolean, and we use Opnd_Typ, which is a candidate type for one
    --  of the operands of N, to check visibility.
 
+   function Are_Homographs (E1, E2 : Entity_Id) return Boolean;
+   --  True if the profiles of overloadable entities E1 and E2, which have the
+   --  same name, are type conformant. The null inclusions are ignored in those
+   --  of user-defined operators, so "+" for T and "+" for null or T are
+   --  homographs. A predefined operator is not concerned: that of an array
+   --  type stands for all its concatenations, not only for that of the arrays.
+
    procedure Get_First_Interp
      (N  : Node_Id;
       I  : out Interp_Index;
@@ -183,6 +190,15 @@ package Sem_Type is
    --  definitions. Old_S is a possible interpretation of the entity being
    --  renamed, New_S has an explicit signature. If Old_S is a subprogram, as
    --  opposed to an operator, type and mode conformance are required.
+
+   function Optional_Entity_Matches_Spec
+     (Old_S : Entity_Id;
+      New_S : Entity_Id) return Boolean;
+   --  Same as Entity_Matches_Spec for the names of operators in renamings and
+   --  generic associations, but True also if Old_S is a user-defined operator
+   --  whose profile differs from that of New_S by null inclusions only (GNAT
+   --  extension, AI22-0152-1). Old_S may hide the predefined operator then,
+   --  but is not an acceptable choice.
 
    function Find_Unique_Type (L : Node_Id; R : Node_Id) return Entity_Id;
    --  Used in type resolution for equality and comparison nodes. L and R are
