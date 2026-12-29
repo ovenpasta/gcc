@@ -1749,6 +1749,13 @@ package body Sem_Res is
          Act1 := Right_Opnd (Op_Node);
       end if;
 
+      --  GNAT extension (AI22-0152-1): the operands of the operators that
+      --  denote an intrinsic function are values
+
+      if Optional_Objects_Used and then Ekind (Op_Id) = E_Function then
+         Qualify_Intrinsic_Operands (Op_Node, Op_Id);
+      end if;
+
       --  If the operator is denoted by an expanded name, and the prefix is
       --  not Standard, but the operator is a predefined one whose scope is
       --  Standard, then this is an implicit_operator, inserted as an
@@ -3499,6 +3506,18 @@ package body Sem_Res is
                Set_Etype (N, Universal_Real);
                Ctx_Type := Universal_Real;
             end if;
+         end if;
+
+         --  GNAT extension (AI22-0152-1): the operands of the operators that
+         --  denote an intrinsic function are values
+
+         if Optional_Objects_Used
+           and then Nkind (N) in N_Op
+           and then Present (Entity (N))
+           and then Ekind (Entity (N)) = E_Function
+           and then Is_Predefined_Op (Entity (N))
+         then
+            Qualify_Intrinsic_Operands (N, Entity (N));
          end if;
 
          --  A user-defined operator is transformed into a function call at

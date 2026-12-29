@@ -32,6 +32,7 @@ with Errout;         use Errout;
 with Lib;            use Lib;
 with Namet;          use Namet;
 with Opt;            use Opt;
+with Optional_Objects; use Optional_Objects;
 with Sem_Aux;        use Sem_Aux;
 with Sem_Eval;       use Sem_Eval;
 with Sem_Util;       use Sem_Util;
@@ -308,6 +309,30 @@ package body Sem_Intr is
       Spec : constant Node_Id := Specification (Unit_Declaration_Node (E));
       Nam  : Name_Id;
 
+      function Has_Optional_Profile return Boolean;
+      --  True if the result or a formal parameter of E is of an optional type
+
+      --------------------------
+      -- Has_Optional_Profile --
+      --------------------------
+
+      function Has_Optional_Profile return Boolean is
+         Formal : Entity_Id := First_Formal (E);
+
+      begin
+         while Present (Formal) loop
+            if Is_Optional_Type (Etype (Formal)) then
+               return True;
+            end if;
+
+            Next_Formal (Formal);
+         end loop;
+
+         return Is_Optional_Type (Etype (E));
+      end Has_Optional_Profile;
+
+   --  Start of processing for Check_Intrinsic_Subprogram
+
    begin
       if Present (Spec)
         and then Present (Generic_Parent (Spec))
@@ -335,6 +360,18 @@ package body Sem_Intr is
                    Name_Shift_Right | Name_Shift_Right_Arithmetic
       then
          Check_Shift (E, N);
+
+      --  GNAT extension (AI22-0152-1): the operands and the result of an
+      --  intrinsic operator are values. This is checked here as the operators
+      --  imported by an aspect are not checked below.
+
+      elsif Optional_Objects_Used
+        and then Nkind (E) = N_Defining_Operator_Symbol
+        and then Has_Optional_Profile
+      then
+         Errint
+           ("intrinsic operator cannot have a null inclusion in its profile",
+            E, N);
 
       --  We always allow intrinsic specifications in language defined units
       --  and in expanded code. We assume that the GNAT implementors know what

@@ -1392,6 +1392,14 @@ package Optional_Objects is
    --  expansion of N must not take the result, if converted, for that of a
    --  call, which would need no adjustment.
 
+   procedure Qualify_Intrinsic_Operands (N : Node_Id; Nam : Entity_Id);
+   --  N is an operator that denotes the intrinsic function Nam and is about to
+   --  be resolved. The operands of such an operator are converted without any
+   --  check of their types (see Resolve_Intrinsic_Operator in Sem_Res): first
+   --  qualify the optional ones by the types of the formal parameters, so that
+   --  they are values (with a null check). They are not resolved here, as the
+   --  resolution of N reports the operands whose type is not the right one.
+
    procedure Resolve_Optional_Conversion (N : Node_Id; Typ : Entity_Id);
    --  N is an expression and Typ the type expected for it. If Typ is an
    --  optional wrapper type, rewrite N as the aggregate (_p => new T'(N)),

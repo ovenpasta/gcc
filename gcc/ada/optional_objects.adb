@@ -19297,6 +19297,57 @@ package body Optional_Objects is
       Analyze_And_Resolve (N, Etype (Nam));
    end Rewrite_Call_Without_Null;
 
+   --------------------------------
+   -- Qualify_Intrinsic_Operands --
+   --------------------------------
+
+   procedure Qualify_Intrinsic_Operands (N : Node_Id; Nam : Entity_Id) is
+      Formal : Entity_Id := First_Formal (Nam);
+
+      procedure Qualify_Operand (Op : Node_Id);
+      --  Rewrite operand Op as T'(Op), T being the type of Formal, if it may
+      --  be optional, and set Formal to the next formal parameter
+
+      ---------------------
+      -- Qualify_Operand --
+      ---------------------
+
+      procedure Qualify_Operand (Op : Node_Id) is
+         Loc : constant Source_Ptr := Sloc (Op);
+      begin
+         if not Has_Optional_Interp (Op) then
+            null;
+
+         --  In a template, the operator must keep its entity, which would be
+         --  lost with a qualified operand (see Save_References_In_Operator in
+         --  Sem_Ch12). The operand is resolved, but resolved again with N.
+
+         elsif Inside_A_Generic then
+            Resolve (Op, Base_Type (Etype (Formal)));
+            Set_Analyzed (Op, False);
+
+         else
+            Rewrite (Op,
+              Make_Qualified_Expression (Loc,
+                Subtype_Mark =>
+                  New_Occurrence_Of (Base_Type (Etype (Formal)), Loc),
+                Expression   => Relocate_Node (Op)));
+            Analyze (Op);
+         end if;
+
+         Next_Formal (Formal);
+      end Qualify_Operand;
+
+   --  Start of processing for Qualify_Intrinsic_Operands
+
+   begin
+      if Nkind (N) in N_Binary_Op then
+         Qualify_Operand (Left_Opnd (N));
+      end if;
+
+      Qualify_Operand (Right_Opnd (N));
+   end Qualify_Intrinsic_Operands;
+
    ---------------------------------
    -- Resolve_Optional_Conversion --
    ---------------------------------
