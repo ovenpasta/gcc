@@ -855,6 +855,10 @@ package Optional_Objects is
    --  through an optional object), but the warning for an assignment of an
    --  object to itself does not apply to them (X := (if C then X else null)).
 
+   function Is_Inline_Check (N : Node_Id) return Boolean;
+   --  True if N is the null check of a scalar optional X, i.e. the raise node
+   --  of Constraint_Error if not X._h (see Expand_Inline_Check)
+
    function Is_Inline_Value (N : Node_Id) return Boolean;
    --  True if N is the selection X._v of the value of a scalar optional X
 
@@ -1018,6 +1022,10 @@ package Optional_Objects is
    --  or S, for another subtype S of T, is a subtype of null or T, see
    --  Optional_Value_Subtype.
 
+   function Has_Inline_Value (N : Node_Id) return Boolean;
+   --  True if expression N contains the value X._v of a scalar optional X, so
+   --  that its evaluation makes a null check
+
    function Is_Converted_Optional_Value (N : Node_Id) return Boolean;
    --  True if N is the qualified expression S'(Val) of an implicit conversion
    --  of the value Val to null or S (see Resolve_Optional_Conversion)
@@ -1122,6 +1130,11 @@ package Optional_Objects is
 
    function Type_Without_Null (T : Entity_Id) return Entity_Id;
    --  The type of the values of T if T is an optional type, otherwise T
+
+   function Operand_Type_Without_Null (T : Entity_Id) return Entity_Id;
+   --  The type of an operand of type T of a predefined operator other than
+   --  "=" and "/=": the type of its values if T is the type of a scalar
+   --  optional, otherwise T.
 
    function Optional_Access_Type (W : Entity_Id) return Entity_Id;
    --  Given an optional wrapper type W, return the access type of its
@@ -1408,6 +1421,21 @@ package Optional_Objects is
    --  Typ, and is rewritten as N._p.all (with an access check). In both
    --  cases the result is analyzed and resolved with type Typ.
 
+   procedure Check_Static_Null_Operand (N : Node_Id);
+   --  N is a resolved operator. Report an error if it is a static expression
+   --  with an operand that is a static constant whose value is null: it is
+   --  illegal, as it raises Constraint_Error (RM 4.9(34)). There is no error,
+   --  but the check at run time, in an instance and where N may be not
+   --  evaluated, such as (if C = null then 0 else C + 1).
+
+   procedure Resolve_Optional_Operands (N : Node_Id);
+   --  N is a predefined operator other than "=" and "/=" that is about to be
+   --  resolved: replace the operands that are scalar optionals by their value
+   --  (with a null check), so that N is resolved as if they were declared
+   --  without null. An overloaded operand is converted later, when it is
+   --  resolved with the type given by N. The type of N is set to Any_Type
+   --  after an error.
+
    procedure Resolve_Optional_Null (N : Node_Id; Typ : Entity_Id);
    --  Resolve the null literal N, expected to be of optional wrapper type
    --  Typ. N is rewritten as the aggregate (_p => null), except as operand
@@ -1434,9 +1462,10 @@ package Optional_Objects is
    --    returned: X = V is False if X is null, otherwise the equality of the
    --    values, in both operand orders.
 
-   --  * No other predefined operator is supported yet on scalar optionals: N
-   --    gets the interpretations of the user-defined operators that apply,
-   --    otherwise an error is reported.
+   --  * For another predefined operator with scalar optionals, none of the
+   --    operators of their values applies (see Operand_Type_Without_Null).
+   --    The operands are replaced by their values, for the usual message. "&"
+   --    is not supported yet.
 
    --  * For another operator ("&", relational and logical operators), each
    --    such operand is rewritten as its value (with an access check, as for

@@ -1749,11 +1749,16 @@ package body Sem_Res is
          Act1 := Right_Opnd (Op_Node);
       end if;
 
-      --  GNAT extension (AI22-0152-1): the operands of the operators that
-      --  denote an intrinsic function are values
+      --  GNAT extension (AI22-0152-1): the type of the operands is that of
+      --  their values
 
-      if Optional_Objects_Used and then Ekind (Op_Id) = E_Function then
-         Qualify_Intrinsic_Operands (Op_Node, Op_Id);
+      if Optional_Objects_Used then
+         if Ekind (Op_Id) = E_Function then
+            Qualify_Intrinsic_Operands (Op_Node, Op_Id);
+
+         elsif Op_Name not in Name_Op_Concat | Name_Op_Eq | Name_Op_Ne then
+            Resolve_Optional_Operands (Op_Node);
+         end if;
       end if;
 
       --  If the operator is denoted by an expanded name, and the prefix is
@@ -3552,6 +3557,21 @@ package body Sem_Res is
             end if;
          end if;
 
+         --  GNAT extension (AI22-0152-1): the operands of the predefined
+         --  operators, except equality, are values
+
+         if Optional_Objects_Used
+           and then Nkind (N) in N_Op
+           and then Nkind (N) not in N_Op_Concat | N_Op_Eq | N_Op_Ne
+           and then Ekind (Entity (N)) = E_Operator
+         then
+            Resolve_Optional_Operands (N);
+
+            if Etype (N) = Any_Type then
+               return;
+            end if;
+         end if;
+
          case N_Subexpr'(Nkind (N)) is
             when N_Aggregate =>
                Resolve_Aggregate                 (N, Ctx_Type);
@@ -3726,6 +3746,16 @@ package body Sem_Res is
             when N_Unchecked_Type_Conversion =>
                Resolve_Unchecked_Type_Conversion (N, Ctx_Type);
          end case;
+
+         --  Not for the equality operators, whose operands may be null: they
+         --  are already expanded here, with the values as operands
+
+         if Optional_Objects_Used
+           and then Nkind (N) in N_Op
+           and then Nkind (N) not in N_Op_Eq | N_Op_Ne
+         then
+            Check_Static_Null_Operand (N);
+         end if;
 
          --  Mark relevant use-type and use-package clauses as effective using
          --  the original node because constant folding may have occurred and

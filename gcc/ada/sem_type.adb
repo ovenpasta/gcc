@@ -2393,7 +2393,9 @@ package body Sem_Type is
               and then Nkind (N) in N_Op
               and then not Is_Overloaded (Right_Opnd (N))
               and then
-                Is_Immediately_Visible (Base_Type (Etype (Right_Opnd (N))))
+                Is_Immediately_Visible
+                  (Base_Type
+                     (Operand_Type_Without_Null (Etype (Right_Opnd (N)))))
               and then Is_Potentially_Use_Visible (User_Subp)
             then
                if It1.Nam = Predef_Subp then

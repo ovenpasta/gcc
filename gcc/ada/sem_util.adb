@@ -12954,8 +12954,12 @@ package body Sem_Util is
             when N_Null_Statement | N_Call_Marker =>
                null;
 
+            --  GNAT extension (AI22-0152-1): the null check of a scalar
+            --  optional is kept, as the exception may be the only effect of a
+            --  condition such as X * 0 = 0 in a quantified expression.
+
             when N_Raise_xxx_Error =>
-               if Comes_From_Source (Node) then
+               if Comes_From_Source (Node) or else Is_Inline_Check (Node) then
                   return False;
                end if;
 

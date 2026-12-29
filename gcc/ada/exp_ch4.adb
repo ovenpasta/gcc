@@ -2173,7 +2173,14 @@ package body Exp_Ch4 is
       --  We can only do this if we in fact have full range information (which
       --  won't be the case if either operand is bignum at this stage).
 
-      if Present (Llo) and then Present (Rlo) then
+      --  GNAT extension (AI22-0152-1): not if an operand has a null check, see
+      --  Expand_N_Op_Multiply.
+
+      if Present (Llo)
+        and then Present (Rlo)
+        and then not Has_Inline_Value (Left_Opnd (N))
+        and then not Has_Inline_Value (Right_Opnd (N))
+      then
          case N_Op_Compare (Nkind (N)) is
             when N_Op_Eq =>
                if Llo = Lhi and then Rlo = Rhi and then Llo = Rlo then
@@ -9194,7 +9201,12 @@ package body Exp_Ch4 is
          --  the folding of the exponentiation for the opposite (positive)
          --  exponent, as required by RM 4.5.6(11/3).
 
-         if abs Expv <= 4 then
+         --  GNAT extension (AI22-0152-1): X ** 0 is not folded if X has a null
+         --  check, see Expand_N_Op_Multiply.
+
+         if abs Expv <= 4
+           and then not (Expv = 0 and then Has_Inline_Value (Base))
+         then
 
             --  X ** 0 = 1 (or 1.0)
 
@@ -9943,6 +9955,7 @@ package body Exp_Ch4 is
          if Is_Integer_Type (Etype (N))
            and then Compile_Time_Known_Value (Right)
            and then Expr_Value (Right) = Uint_1
+           and then not Has_Inline_Value (Left)
          then
             --  Call Remove_Side_Effects to ensure that any side effects in
             --  the ignored left operand (in particular function calls to
@@ -10059,8 +10072,14 @@ package body Exp_Ch4 is
 
          --  N * 0 = 0 for integer types
 
+         --  GNAT extension (AI22-0152-1): not if N contains the value of a
+         --  scalar optional. Its null check becomes an action of the enclosing
+         --  conditional expression, if any, which is lost if the latter is
+         --  folded as well because its result is a literal.
+
          if Compile_Time_Known_Value (Rop)
            and then Expr_Value (Rop) = Uint_0
+           and then not Has_Inline_Value (Lop)
          then
             --  Call Remove_Side_Effects to ensure that any side effects in
             --  the ignored left operand (in particular function calls to
@@ -10077,6 +10096,7 @@ package body Exp_Ch4 is
 
          if Compile_Time_Known_Value (Lop)
            and then Expr_Value (Lop) = Uint_0
+           and then not Has_Inline_Value (Rop)
          then
             Remove_Side_Effects (Rop);
             Rewrite (N, Make_Integer_Literal (Loc, Uint_0));
@@ -10666,6 +10686,7 @@ package body Exp_Ch4 is
       if Is_Integer_Type (Etype (N))
         and then Compile_Time_Known_Value (Right)
         and then Expr_Value (Right) = Uint_1
+        and then not Has_Inline_Value (Left)
       then
          --  Call Remove_Side_Effects to ensure that any side effects in the
          --  ignored left operand (in particular function calls to user defined

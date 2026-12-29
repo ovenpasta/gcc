@@ -7327,6 +7327,12 @@ package body Sem_Eval is
       Fold     : out Boolean;
       CRT_Safe : Boolean := False)
    is
+      function Can_Be_Ignored (Op : Node_Id) return Boolean is
+        (Side_Effect_Free (Op) and then not Has_Inline_Value (Op));
+      --  True if operand Op need not be evaluated. This is not the case of the
+      --  value of a scalar optional, which raises Constraint_Error if it is
+      --  null (GNAT extension, AI22-0152-1).
+
       Rstat : constant Boolean := Is_Static_Expression (Op1)
                                     and then
                                   Is_Static_Expression (Op2);
@@ -7409,10 +7415,10 @@ package body Sem_Eval is
                   Fold :=
                     (Compile_Time_Known_Value (Op1)
                        and then Is_False (Expr_Value (Op1))
-                       and then Side_Effect_Free (Op2))
+                       and then Can_Be_Ignored (Op2))
                       or else (Compile_Time_Known_Value (Op2)
                                 and then Is_False (Expr_Value (Op2))
-                                and then Side_Effect_Free (Op1));
+                                and then Can_Be_Ignored (Op1));
 
                when N_Op_Or =>
 
@@ -7421,10 +7427,10 @@ package body Sem_Eval is
                   Fold :=
                     (Compile_Time_Known_Value (Op1)
                        and then Is_True (Expr_Value (Op1))
-                       and then Side_Effect_Free (Op2))
+                       and then Can_Be_Ignored (Op2))
                       or else (Compile_Time_Known_Value (Op2)
                                 and then Is_True (Expr_Value (Op2))
-                                and then Side_Effect_Free (Op1));
+                                and then Can_Be_Ignored (Op1));
 
                when others => null;
             end case;

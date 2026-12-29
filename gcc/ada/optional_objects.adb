@@ -7998,6 +7998,20 @@ package body Optional_Objects is
       return False;
    end Has_Inherited_Optional;
 
+   ----------------------
+   -- Has_Inline_Value --
+   ----------------------
+
+   function Has_Inline_Value (N : Node_Id) return Boolean is
+      function Check_Node (Nod : Node_Id) return Traverse_Result is
+        (if Is_Inline_Value (Nod) then Abandon else OK);
+
+      function Check_Tree is new Traverse_Func (Check_Node);
+
+   begin
+      return Optional_Objects_Used and then Check_Tree (N) = Abandon;
+   end Has_Inline_Value;
+
    -------------------------
    -- Has_Optional_Interp --
    -------------------------
@@ -9958,6 +9972,31 @@ package body Optional_Objects is
 
       return OK (Typ) and then OK (First_Subtype (Typ));
    end Is_Inline_Candidate;
+
+   ---------------------
+   -- Is_Inline_Check --
+   ---------------------
+
+   function Is_Inline_Check (N : Node_Id) return Boolean is
+      Cond : Node_Id;
+
+   begin
+      if not Optional_Objects_Used
+        or else Nkind (N) /= N_Raise_Constraint_Error
+        or else No (Condition (N))
+      then
+         return False;
+      end if;
+
+      Cond := Original_Node (Condition (N));
+
+      if Nkind (Cond) = N_Op_Not then
+         Cond := Original_Node (Right_Opnd (Cond));
+      end if;
+
+      return Nkind (Cond) = N_Selected_Component
+        and then Chars (Selector_Name (Cond)) = Name_Find ("_h");
+   end Is_Inline_Check;
 
    ---------------------
    -- Is_Inline_Value --
@@ -14334,6 +14373,15 @@ package body Optional_Objects is
 
       return Checks;
    end Make_Value_Checks;
+
+   -------------------------------
+   -- Operand_Type_Without_Null --
+   -------------------------------
+
+   function Operand_Type_Without_Null (T : Entity_Id) return Entity_Id is
+     (if Optional_Objects_Used and then Is_Inline_Optional (T)
+      then Optional_Value_Type (T)
+      else T);
 
    --------------------------
    -- Optional_Access_Type --
@@ -19535,6 +19583,176 @@ package body Optional_Objects is
       Analyze_And_Resolve (N, Typ);
    end Resolve_Optional_Conversion;
 
+   -------------------------------
+   -- Check_Static_Null_Operand --
+   -------------------------------
+
+   procedure Check_Static_Null_Operand (N : Node_Id) is
+      function Is_Static_Null (Op : Node_Id) return Boolean;
+      --  True if Op is the converted value of a static constant that is null.
+      --  Null is static for numeric subtypes only (RM 4.9).
+
+      function May_Be_Unevaluated return Boolean;
+      --  True if N is in a part of an expression that is evaluated only under
+      --  some condition, which may exclude null. The condition is not static
+      --  (Max /= null, with a constant Max), so this includes more than the
+      --  parts that are statically unevaluated (RM 4.9(32.1/3)).
+
+      --------------------
+      -- Is_Static_Null --
+      --------------------
+
+      function Is_Static_Null (Op : Node_Id) return Boolean is
+         Val : Node_Id;
+
+      begin
+         if not Is_Inline_Value (Op)
+           or else not Is_Entity_Name (Prefix (Op))
+           or else Ekind (Entity (Prefix (Op))) /= E_Constant
+           or else not Is_Numeric_Type (Etype (Op))
+           or else not Is_Static_Subtype
+                         (Optional_Value_Subtype (Etype (Prefix (Op))))
+         then
+            return False;
+         end if;
+
+         Val := Constant_Value (Entity (Prefix (Op)));
+
+         --  (_h => False), possibly with an association for _v
+
+         return Present (Val)
+           and then Nkind (Val) = N_Aggregate
+           and then Is_Entity_Name
+                      (Expression (First (Component_Associations (Val))))
+           and then Entity
+                      (Expression (First (Component_Associations (Val)))) =
+                                                               Standard_False;
+      end Is_Static_Null;
+
+      ------------------------
+      -- May_Be_Unevaluated --
+      ------------------------
+
+      function May_Be_Unevaluated return Boolean is
+         Child : Node_Id := N;
+         Par   : Node_Id := Parent (N);
+
+      begin
+         while Present (Par) loop
+            case Nkind (Par) is
+               when N_Short_Circuit =>
+                  if Child = Right_Opnd (Par) then
+                     return True;
+                  end if;
+
+               when N_If_Expression =>
+                  if Child /= First (Expressions (Par)) then
+                     return True;
+                  end if;
+
+               --  A declare expression, or the expansion of a quantified one,
+               --  but not the left operand of a short circuit, which Resolve_
+               --  Short_Circuit wraps in such a node.
+
+               when N_Expression_With_Actions =>
+                  if Nkind (Original_Node (Par)) in
+                       N_Expression_With_Actions | N_Quantified_Expression
+                  then
+                     return True;
+                  end if;
+
+               when N_Case_Expression_Alternative
+                  | N_Iterated_Component_Association
+                  | N_Iterated_Element_Association
+                  | N_Quantified_Expression
+               =>
+                  return True;
+
+               when others =>
+                  --  Not the end of the search for the statements that result
+                  --  from the expansion of an expression, such as the loop
+                  --  that replaces a quantified expression, nor for the
+                  --  declarations of a declare expression.
+
+                  exit when Comes_From_Source (Par)
+                    and then (Is_Statement (Par) or else Is_Declaration (Par))
+                    and then Nkind (Parent (Par)) /= N_Expression_With_Actions;
+            end case;
+
+            Child := Par;
+            Par   := Parent (Par);
+         end loop;
+
+         return False;
+      end May_Be_Unevaluated;
+
+      --  Local variables
+
+      R : constant Node_Id := Right_Opnd (N);
+      L : constant Node_Id :=
+        (if Nkind (N) in N_Binary_Op then Left_Opnd (N) else R);
+
+   --  Start of processing for Check_Static_Null_Operand
+
+   begin
+      if (Is_Static_Null (L)
+           and then (Is_Static_Null (R) or else Is_OK_Static_Expression (R)))
+        or else (Is_Static_Null (R) and then Is_OK_Static_Expression (L))
+      then
+         if not (In_Instance or else May_Be_Unevaluated) then
+            Error_Msg_N
+              ("static expression with null operand raises Constraint_Error",
+               N);
+         end if;
+      end if;
+   end Check_Static_Null_Operand;
+
+   -------------------------------
+   -- Resolve_Optional_Operands --
+   -------------------------------
+
+   procedure Resolve_Optional_Operands (N : Node_Id) is
+      procedure Convert_Operand (Op : Node_Id);
+      --  Replace operand Op by its value if it is a scalar optional
+
+      ---------------------
+      -- Convert_Operand --
+      ---------------------
+
+      procedure Convert_Operand (Op : Node_Id) is
+      begin
+         if not Is_Overloaded (Op) then
+            if Is_Inline_Optional (Etype (Op)) then
+               Resolve_Optional_Conversion
+                 (Op, Base_Type (Optional_Value_Type (Etype (Op))));
+            end if;
+
+         --  The operators of fixed-point types do not give the type of their
+         --  operands, whose interpretations are examined by the resolution.
+
+         elsif Nkind (N) in N_Op_Divide | N_Op_Multiply
+           and then Present (Etype (N))
+           and then (Is_Fixed_Point_Type (Etype (N))
+                      or else Etype (N) in Any_Fixed | Universal_Fixed)
+           and then Has_Optional_Interp (Op, Inline_Only => True)
+         then
+            Error_Msg_N
+              ("ambiguous optional operand of fixed-point operator must be "
+               & "qualified", Op);
+            Set_Etype (N, Any_Type);
+         end if;
+      end Convert_Operand;
+
+   --  Start of processing for Resolve_Optional_Operands
+
+   begin
+      if Nkind (N) in N_Binary_Op then
+         Convert_Operand (Left_Opnd (N));
+      end if;
+
+      Convert_Operand (Right_Opnd (N));
+   end Resolve_Optional_Operands;
+
    ---------------------------
    -- Resolve_Optional_Null --
    ---------------------------
@@ -19665,7 +19883,7 @@ package body Optional_Objects is
 
       procedure Qualify_Operand (Op : Node_Id);
       --  Rewrite Op, an operand of an optional wrapper type, as T'(Op), T
-      --  being the designated type, and analyze it
+      --  being the type of its value, and analyze it, but do not resolve it
 
       ------------------
       -- Has_Value_Of --
@@ -19717,7 +19935,7 @@ package body Optional_Objects is
 
       procedure Qualify_Operand (Op : Node_Id) is
          Loc : constant Source_Ptr := Sloc (Op);
-         Typ : constant Entity_Id  := Optional_Designated_Type (Etype (Op));
+         Typ : constant Entity_Id  := Optional_Value_Type (Etype (Op));
       begin
          Rewrite (Op,
            Make_Qualified_Expression (Loc,
@@ -19736,20 +19954,38 @@ package body Optional_Objects is
       then
          return False;
 
-      --  No predefined operator other than "=" and "/=" is supported yet on
-      --  scalar optionals. The operator must be rejected here: Operator_Check
-      --  reports some of the other mismatches by resolving an operand with
-      --  the type of the other one, which succeeds for an optional (implicit
-      --  conversion) and would leave the operator without a type and without
-      --  an error.
+      --  No predefined operator of the values of the scalar optionals applies.
+      --  They are replaced by their values for the error messages: Operator_
+      --  Check reports some of the mismatches by resolving an operand with the
+      --  type of the other one. The values are not resolved here: there would
+      --  be no error in Operator_Check for an operand that is resolved.
 
       elsif Nkind (N) not in N_Op_Eq | N_Op_Ne
         and then (Has_Optional_Interp (L, Inline_Only => True)
                    or else Has_Optional_Interp (R, Inline_Only => True))
       then
-         Error_Msg_N
-           ("operator& is not yet supported for optional scalar objects", N);
-         return True;
+         if Nkind (N) = N_Op_Concat then
+            Error_Msg_N
+              ("operator& is not yet supported for optional scalar objects",
+               N);
+            return True;
+
+         elsif (Present (L) and then Is_Overloaded (L))
+           or else Is_Overloaded (R)
+         then
+            Error_Msg_N ("invalid operand types for operator&", N);
+            return True;
+         end if;
+
+         if Is_Optional_Operand (L) then
+            Qualify_Operand (L);
+         end if;
+
+         if Is_Optional_Operand (R) then
+            Qualify_Operand (R);
+         end if;
+
+         return False;
 
       elsif not (Is_Optional_Operand (L) or else Is_Optional_Operand (R)) then
          return False;
