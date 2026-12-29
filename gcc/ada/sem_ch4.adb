@@ -235,14 +235,15 @@ package body Sem_Ch4 is
    --  True if Opnd has not the type of Formal, a formal of user-defined
    --  operator Op_Id, but can be converted to it, to or from an optional type
 
-   function Is_Index_Value (Exp : Node_Id; Typ : Entity_Id) return Boolean
+   function Is_Operand_Value (Exp : Node_Id; Typ : Entity_Id) return Boolean
    is (Has_Compatible_Type (Exp, Typ)
         or else (Optional_Objects_Used
                   and then Has_Optional_Interp (Exp, Inline_Only => True)
                   and then Optional_Conversion_OK
                              (Typ, Exp, Overloaded_Val => True)));
-   --  True if Exp may be an index of type Typ: the value of a scalar optional
-   --  is converted to the index type.
+   --  True if Exp may be an index of type Typ, or an operand of a short
+   --  circuit or a choice of a membership test of this type: the value of a
+   --  scalar optional is converted to it.
 
    procedure Set_Optional_Operator_Type (N : Node_Id);
    --  N is an operator or a call of one. Remove the predefined operators that
@@ -1863,34 +1864,7 @@ package body Sem_Ch4 is
    --  Start of processing for Analyze_Case_Expression
 
    begin
-      --  GNAT extension (AI22-0152-1): case on an optional object is not
-      --  supported yet. A scalar optional would otherwise be converted to
-      --  its value by the resolution below (the other ones are rejected by
-      --  it as not discrete).
-
-      if Optional_Objects_Used then
-         Analyze (Expr);
-
-         if not Is_Overloaded (Expr)
-           and then Present (Etype (Expr))
-           and then Is_Inline_Optional (Etype (Expr))
-         then
-            Error_Msg_N
-              ("case on an optional object is not yet supported", Expr);
-            Set_Etype (N, Any_Type);
-            return;
-         end if;
-      end if;
-
       Analyze_And_Resolve (Expr, Any_Discrete);
-
-      --  An overloaded selector converted to the value of a scalar optional
-
-      if Optional_Objects_Used and then Is_Inline_Value (Expr) then
-         Error_Msg_N ("case on an optional object is not yet supported", Expr);
-         Set_Etype (N, Any_Type);
-         return;
-      end if;
 
       Check_Unset_Reference (Expr);
       Exp_Type := Etype (Expr);
@@ -3030,7 +3004,7 @@ package body Sem_Ch4 is
                Analyze (Exp);
                Set_Etype (N, Any_Type);
 
-               if not Is_Index_Value (Exp, Entry_Index_Type (Pent)) then
+               if not Is_Operand_Value (Exp, Entry_Index_Type (Pent)) then
                   Error_Msg_N ("invalid index type in entry name", N);
 
                elsif Present (Next (Exp)) then
@@ -3092,7 +3066,7 @@ package body Sem_Ch4 is
 
             Index := First_Index (Array_Type);
             while Present (Index) and then Present (Exp) loop
-               if not Is_Index_Value (Exp, Etype (Index)) then
+               if not Is_Operand_Value (Exp, Etype (Index)) then
                   Wrong_Type (Exp, Etype (Index));
                   Set_Etype (N, Any_Type);
                   return;
@@ -3194,7 +3168,7 @@ package body Sem_Ch4 is
                Found := True;
                Exp := First (Exprs);
                while Present (Index) and then Present (Exp) loop
-                  if Is_Index_Value (Exp, Etype (Index)) then
+                  if Is_Operand_Value (Exp, Etype (Index)) then
                      null;
                   else
                      Found := False;
@@ -3485,6 +3459,13 @@ package body Sem_Ch4 is
          Candidate_Interps : Node_Id;
          Common_Type       : Entity_Id := Empty;
 
+         function Is_Compatible (E : Node_Id; Typ : Entity_Id) return Boolean
+         is (Has_Compatible_Type (E, Typ)
+              or else Is_Operand_Value
+                        (E, Operand_Type_Without_Null (Typ)));
+         --  True if E can be tested against type Typ, apart from null
+         --  inclusions.
+
       begin
          Analyze (L);
          Candidate_Interps := L;
@@ -3496,8 +3477,8 @@ package body Sem_Ch4 is
             while Present (Alt) loop
                Analyze (Alt);
 
-               if not Has_Compatible_Type (Alt, Common_Type) then
-                  Wrong_Type (Alt, Common_Type);
+               if not Is_Compatible (Alt, Common_Type) then
+                  Wrong_Type (Alt, Operand_Type_Without_Null (Common_Type));
                end if;
 
                Next (Alt);
@@ -3507,15 +3488,21 @@ package body Sem_Ch4 is
             Alt := First (Alternatives (N));
             while Present (Alt) loop
                Analyze (Alt);
-               if not Is_Overloaded (Alt) then
+
+               --  Null gives no type if L may be optional
+
+               if Nkind (Alt) = N_Null
+                 and then Has_Optional_Interp (L, Inline_Only => True)
+               then
+                  null;
+
+               elsif not Is_Overloaded (Alt) then
                   Common_Type := Etype (Alt);
 
                else
                   Get_First_Interp (Alt, Index, It);
                   while Present (It.Typ) loop
-                     if not
-                       Has_Compatible_Type (Candidate_Interps, It.Typ)
-                     then
+                     if not Is_Compatible (Candidate_Interps, It.Typ) then
                         Remove_Interp (Index);
                      end if;
 
@@ -3687,7 +3674,17 @@ package body Sem_Ch4 is
          return Covers (T1 => T1, T2 => T2)
            or else Covers (T1 => T2, T2 => T1)
            or else Is_User_Defined_Literal (L, T2)
-           or else Is_User_Defined_Literal (R, T1);
+           or else Is_User_Defined_Literal (R, T1)
+
+           --  Scalar optionals are tested without regard to null inclusions
+           --  (GNAT extension, AI22-0152-1).
+
+           or else (Operand_Type_Without_Null (T1) /= T1
+                     and then Is_Valid_Pair
+                                (Operand_Type_Without_Null (T1), T2))
+           or else (Operand_Type_Without_Null (T2) /= T2
+                     and then Is_Valid_Pair
+                                (T1, Operand_Type_Without_Null (T2)));
       end Is_Valid_Pair;
 
       --  Local variables
@@ -3770,6 +3767,23 @@ package body Sem_Ch4 is
             end if;
 
          elsif Ada_Version >= Ada_2012 and then Find_Interp then
+
+            --  GNAT extension (AI22-0152-1): a test with a scalar optional is
+            --  kept for its expansion, as a list of one choice.
+
+            if Nkind (R) /= N_Null
+              and then Optional_Objects_Used
+              and then Etype (L) /= Any_Type
+              and then Etype (R) /= Any_Type
+              and then (Has_Optional_Interp (L, Inline_Only => True)
+                         or else Has_Optional_Interp (R, Inline_Only => True))
+            then
+               Set_Right_Opnd (N, Empty);
+               Set_Alternatives (N, New_List (R));
+               Set_Etype (N, Standard_Boolean);
+               return;
+            end if;
+
             Op := Make_Op_Eq (Loc, Left_Opnd => L, Right_Opnd => R);
             Resolve_Membership_Equality (Op, Etype (L));
 
@@ -5060,14 +5074,6 @@ package body Sem_Ch4 is
       I1, I2   : Interp_Index;
       It1, It2 : Interp;
 
-      function Bound_Type (T : Entity_Id) return Entity_Id is
-        (if Nkind (Parent (N)) in N_Membership_Test
-         then T
-         else Operand_Type_Without_Null (T));
-      --  The type of a bound whose interpretation has type T: the bounds are
-      --  converted to the type of the range, which does not include null (GNAT
-      --  extension, AI22-0152-1). Not supported yet in a membership test.
-
       procedure Check_Common_Type (T1, T2 : Entity_Id);
       --  Verify the compatibility of two types,  and choose the
       --  non universal one if the other is universal.
@@ -5111,11 +5117,11 @@ package body Sem_Ch4 is
       procedure Check_High_Bound (T : Entity_Id) is
       begin
          if not Is_Overloaded (H) then
-            Check_Common_Type (T, Bound_Type (Etype (H)));
+            Check_Common_Type (T, Operand_Type_Without_Null (Etype (H)));
          else
             Get_First_Interp (H, I2, It2);
             while Present (It2.Typ) loop
-               Check_Common_Type (T, Bound_Type (It2.Typ));
+               Check_Common_Type (T, Operand_Type_Without_Null (It2.Typ));
                Get_Next_Interp (I2, It2);
             end loop;
          end if;
@@ -5143,16 +5149,19 @@ package body Sem_Ch4 is
       Analyze_Expression (L);
       Analyze_Expression (H);
 
+      --  The bounds are converted to the type of the range, which does not
+      --  include null (GNAT extension, AI22-0152-1).
+
       if Etype (L) = Any_Type or else Etype (H) = Any_Type then
          return;
 
       else
          if not Is_Overloaded (L) then
-            Check_High_Bound (Bound_Type (Etype (L)));
+            Check_High_Bound (Operand_Type_Without_Null (Etype (L)));
          else
             Get_First_Interp (L, I1, It1);
             while Present (It1.Typ) loop
-               Check_High_Bound (Bound_Type (It1.Typ));
+               Check_High_Bound (Operand_Type_Without_Null (It1.Typ));
                Get_Next_Interp (I1, It1);
             end loop;
          end if;
@@ -6556,33 +6565,34 @@ package body Sem_Ch4 is
       R   : constant Node_Id := Right_Opnd (N);
       Ind : Interp_Index;
       It  : Interp;
+      T   : Entity_Id;
 
    begin
       Set_Etype (N, Any_Type);
       Analyze_Expression (L);
       Analyze_Expression (R);
 
-      --  GNAT extension (AI22-0152-1): the resolution of the operands below
-      --  would convert a scalar optional to its value
-
-      if Optional_Objects_Used and then Check_Optional_Short_Circuit (N) then
-         return;
-      end if;
+      --  An operand may be an optional Boolean (GNAT extension, AI22-0152-1),
+      --  whose value is taken when it is resolved, with a null check.
 
       if not Is_Overloaded (L) then
-         if Root_Type (Etype (L)) = Standard_Boolean
-           and then Has_Compatible_Type (R, Etype (L))
+         T := Operand_Type_Without_Null (Etype (L));
+
+         if Root_Type (T) = Standard_Boolean
+           and then Is_Operand_Value (R, T)
          then
-            Add_One_Interp (N, Etype (L), Etype (L));
+            Add_One_Interp (N, T, T);
          end if;
 
       else
          Get_First_Interp (L, Ind, It);
          while Present (It.Typ) loop
-            if Root_Type (It.Typ) = Standard_Boolean
-              and then Has_Compatible_Type (R, It.Typ)
+            T := Operand_Type_Without_Null (It.Typ);
+
+            if Root_Type (T) = Standard_Boolean
+              and then Is_Operand_Value (R, T)
             then
-               Add_One_Interp (N, It.Typ, It.Typ);
+               Add_One_Interp (N, T, T);
             end if;
 
             Get_Next_Interp (Ind, It);

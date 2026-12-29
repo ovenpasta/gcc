@@ -3105,6 +3105,18 @@ package body Sem_Res is
          then
             Error_Msg_N ("ambiguous name, possible interpretations:", N);
             List_Interps (N, N);
+
+         --  Likewise for a condition or the selector of a case that may also
+         --  be an optional of another type.
+
+         elsif Found
+           and then Typ in Any_Boolean | Any_Discrete
+           and then not In_Instance
+           and then Has_Other_Optional_Interp (N, Typ, Expr_Type)
+         then
+            Error_Msg_N
+              ("ambiguous expression, possible interpretations:", N);
+            List_Interps (N, N);
          end if;
       end if;
 
@@ -10649,6 +10661,11 @@ package body Sem_Res is
 
    begin
       if L = Error or else R = Error then
+         return;
+
+      --  GNAT extension (AI22-0152-1)
+
+      elsif Optional_Objects_Used and then Resolve_Optional_Membership (N) then
          return;
       end if;
 

@@ -1633,7 +1633,8 @@ package body Sem_Ch5 is
       --  the type of the selecting expression is not discrete).
 
       elsif All_Extensions_Allowed
-         and then not Is_Discrete_Type (Etype (Exp))
+         and then not Is_Discrete_Type
+                        (Operand_Type_Without_Null (Etype (Exp)))
       then
          Resolve (Exp, Etype (Exp));
          Exp_Type := Etype (Exp);

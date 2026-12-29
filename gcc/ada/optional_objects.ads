@@ -412,11 +412,6 @@ package Optional_Objects is
    --  such a part. Renaming the optional object itself, or an optional
    --  component of an object that is not optional, is allowed.
 
-   function Check_Optional_Short_Circuit (N : Node_Id) return Boolean;
-   --  Called by Sem_Ch4.Analyze_Short_Circuit, the operands being analyzed.
-   --  If one of them is a scalar optional (not supported yet), report an
-   --  error and return True.
-
    procedure Check_Optional_Conformance (Designator : Entity_Id);
    --  Called when no declaration has been found for the body of subprogram
    --  Designator. If a declaration of the same scope without completion
@@ -629,6 +624,14 @@ package Optional_Objects is
    procedure Expand_Inline_Null_Assignment (N : Node_Id);
    --  Expand assignment statement N, "X := null" where X is of an inline
    --  wrapper type, as X._h := False.
+
+   function Expand_Optional_Membership (N : Node_Id) return Boolean;
+   --  N is a resolved membership test. If it involves a scalar optional (see
+   --  Resolve_Optional_Membership), expand it and return True. The tested
+   --  value X is evaluated once, then the choices in order, as long as none of
+   --  them holds (RM 4.5.2(27.1/4)). A null X belongs to the choice null, to
+   --  the optional choices that are null and to the subtypes that include
+   --  null, whose predicate is not evaluated (AI22-0152-1, 4.5.2(28)).
 
    procedure Expand_Move_Attribute (N : Node_Id);
    --  Expand N, a reference X'Move to attribute Move whose prefix X is of an
@@ -1118,6 +1121,14 @@ package Optional_Objects is
    --  True if N, which may be Empty, has an interpretation of an optional type
    --  (an optional scalar type if Inline_Only is True)
 
+   function Has_Other_Optional_Interp
+     (N     : Node_Id;
+      Typ   : Entity_Id;
+      Found : Entity_Id) return Boolean;
+   --  N is overloaded, its context accepts the types covered by Typ and its
+   --  interpretation of type Found has been chosen. True if N may also be a
+   --  scalar optional whose values are of another acceptable type.
+
    function Same_Profile_Without_Null (E1, E2 : Entity_Id) return Boolean;
    --  E1 and E2 are subprograms, entries or enumeration literals (E1 may also
    --  be a predefined operator). True if their profiles are type conformant
@@ -1428,6 +1439,12 @@ package Optional_Objects is
    --  but the check at run time, in an instance and where N may be not
    --  evaluated, such as (if C = null then 0 else C + 1).
 
+   function Resolve_Optional_Membership (N : Node_Id) return Boolean;
+   --  N is an analyzed membership test. If its left operand or a choice (value
+   --  or subtype mark) is a scalar optional, or if one of several choices has
+   --  such an operand, resolve the operands and return True: an optional one
+   --  is resolved with its own type, the others with the type of its values.
+
    procedure Resolve_Optional_Operands (N : Node_Id);
    --  N is a predefined operator other than "=" and "/=" that is about to be
    --  resolved: replace the operands that are scalar optionals by their value
@@ -1487,7 +1504,7 @@ package Optional_Objects is
    function Rewrite_Optional_Membership (N : Node_Id) return Boolean;
    --  N is a membership test whose left operand has been analyzed and whose
    --  right operand is a subtype mark. If the left operand is of an optional
-   --  wrapper type and the subtype mark denotes the designated type (or a
+   --  type that is not scalar and the mark denotes the designated type (or a
    --  subtype of it without constraint or predicate), rewrite N as L /= null
    --  (L = null for not in), analyze it and return True: the subtype
    --  excludes null and every value of the designated type satisfies it (AI22-
@@ -1496,12 +1513,12 @@ package Optional_Objects is
 
    function Rewrite_Optional_Set_Membership (N : Node_Id) return Boolean;
    --  N is a membership test with several choices whose left operand has
-   --  been analyzed. If the left operand is of an optional wrapper type and
-   --  a choice is a subtype mark that denotes its designated type (as for
-   --  Rewrite_Optional_Membership), rewrite N as the disjunction of the
-   --  tests of its choices (L /= null for such a subtype mark, L = null for
-   --  null, L = C for another choice C), negated for not in, analyze it and
-   --  return True. Otherwise return False.
+   --  been analyzed. If the left operand is of an optional type that is not
+   --  scalar and a choice is a subtype mark that denotes its designated type
+   --  (as for Rewrite_Optional_Membership), rewrite N as the disjunction of
+   --  the tests of its choices (L /= null for such a subtype mark, L = null
+   --  for null, L = C for another choice C), negated for not in, analyze it
+   --  and return True. Otherwise return False.
 
    function Source_May_Be_Owned (N : Node_Id) return Boolean;
    --  N is an assignment statement whose target is of a type with optional

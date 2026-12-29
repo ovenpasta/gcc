@@ -6838,6 +6838,10 @@ package body Exp_Ch4 is
    --  Start of processing for Expand_N_In
 
    begin
+      if Optional_Objects_Used and then Expand_Optional_Membership (N) then
+         return;
+      end if;
+
       --  If set membership case, expand with separate procedure
 
       if Present (Alternatives (N)) then
@@ -7886,6 +7890,10 @@ package body Exp_Ch4 is
       Cfs : constant Boolean    := Comes_From_Source (N);
 
    begin
+      if Optional_Objects_Used and then Expand_Optional_Membership (N) then
+         return;
+      end if;
+
       Rewrite (N,
         Make_Op_Not (Loc,
           Right_Opnd =>
