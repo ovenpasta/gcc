@@ -701,8 +701,9 @@ package body Optional_Objects is
    function Has_Default_Optional_Part
      (Typ  : Entity_Id;
       Attr : Attribute_Id) return Boolean;
-   --  True if Typ is an optional wrapper type, or a record or array type with
-   --  a component for which Has_Default_Optional_Part holds, unless image or
+   --  True if Typ is an optional wrapper type (for a scalar optional, only if
+   --  Attr is a stream attribute), or a record or array type with a component
+   --  for which Has_Default_Optional_Part holds, unless image or
    --  stream attribute Attr (whose implementation calls itself recursively
    --  on the components) is specified for Typ.
 
@@ -7622,6 +7623,43 @@ package body Optional_Objects is
       return True;
    end Expand_Optional_Membership;
 
+   -------------------------------
+   -- Expand_Optional_Put_Image --
+   -------------------------------
+
+   procedure Expand_Optional_Put_Image (N : Node_Id) is
+      Loc  : constant Source_Ptr := Sloc (N);
+      Sink : constant Node_Id    := First (Expressions (N));
+      Item : constant Node_Id    := Next (Sink);
+
+   begin
+      Remove_Side_Effects (Sink);
+      Capture_Optional_Operand (Item);
+
+      Rewrite (N,
+        Make_If_Statement (Loc,
+          Condition       => Make_Inline_Has (New_Copy_Tree (Item)),
+          Then_Statements => New_List (
+            Make_Attribute_Reference (Loc,
+              Prefix         =>
+                New_Occurrence_Of (Optional_Value_Type (Etype (Item)), Loc),
+              Attribute_Name => Name_Put_Image,
+              Expressions    => New_List (
+                New_Copy_Tree (Sink),
+                Make_Inline_Value
+                  (New_Copy_Tree (Item), Checked => False)))),
+          Else_Statements => New_List (
+            Make_Procedure_Call_Statement (Loc,
+              Name                   =>
+                New_Occurrence_Of (RTE (RE_Put_UTF_8), Loc),
+              Parameter_Associations => New_List (
+                Convert_To
+                  (Class_Wide_Type (RTE (RE_Root_Buffer_Type)),
+                   New_Copy_Tree (Sink)),
+                Make_String_Literal (Loc, "NULL"))))));
+      Analyze (N);
+   end Expand_Optional_Put_Image;
+
    ------------------------------
    -- Expand_Optional_Equality --
    ------------------------------
@@ -8029,6 +8067,12 @@ package body Optional_Objects is
    begin
       if No (T) then
          return False;
+
+      elsif Is_Inline_Optional (T) then
+         return Attr in Attribute_Input
+                      | Attribute_Output
+                      | Attribute_Read
+                      | Attribute_Write;
 
       elsif Is_Optional_Type (T) then
          return True;

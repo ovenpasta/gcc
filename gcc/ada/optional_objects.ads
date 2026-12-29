@@ -436,9 +436,10 @@ package Optional_Objects is
    --    Input and Output of a type that has an optional part (or of an
    --    optional object), unless the attribute is specified for the type or
    --    for the enclosing types of that part: the default implementation
-   --    would show or stream the internal pointer. In an instance, no error
-   --    is reported and the attribute raises Program_Error (see
-   --    Unsupported_Optional_Attribute).
+   --    would show or stream the internal pointer. The images of scalar
+   --    optionals are supported (see Expand_Optional_Put_Image). In an
+   --    instance, no error is reported and the attribute raises Program_Error
+   --    (see Unsupported_Optional_Attribute).
 
    --  Return True otherwise.
 
@@ -717,6 +718,10 @@ package Optional_Objects is
    procedure Expand_Optional_Equality (N : Node_Id);
    --  Expand node N, an equality operator whose operands are of an optional
    --  wrapper type, possibly with one null operand.
+
+   procedure Expand_Optional_Put_Image (N : Node_Id);
+   --  N is T'Put_Image (S, X), where T is a scalar optional subtype, null or
+   --  V. Expand it as V'Put_Image if X is not null, otherwise put "NULL".
 
    function Exclude_Optional_Null (Ind : Node_Id) return Boolean;
    --  Ind is the subtype mark or subtype indication of a construct with a null

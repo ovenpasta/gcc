@@ -6643,6 +6643,12 @@ package body Exp_Attr is
                Analyze (N);
                return;
 
+            --  GNAT extension (AI22-0152-1)
+
+            elsif Is_Inline_Optional (U_Type) then
+               Expand_Optional_Put_Image (N);
+               return;
+
             --  For elementary types, we call the routine in System.Put_Images
             --  directly.
 

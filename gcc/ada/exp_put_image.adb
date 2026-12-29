@@ -37,6 +37,7 @@ with Namet;          use Namet;
 with Nlists;         use Nlists;
 with Nmake;          use Nmake;
 with Opt;            use Opt;
+with Optional_Objects; use Optional_Objects;
 with Output;         use Output;
 with Rtsfind;        use Rtsfind;
 with Sem_Aux;        use Sem_Aux;
@@ -291,9 +292,13 @@ package body Exp_Put_Image is
          begin
             --  For a one-dimensional array of elementary type, use
             --  RE_Simple_Array_Between. The same applies to the last
-            --  dimension of a multidimensional array.
+            --  dimension of a multidimensional array. A scalar optional has
+            --  the image of its value or "NULL", so treat it in the same way
+            --  (GNAT extension, AI22-0152-1).
 
-            if Is_Elementary_Type (Ctyp) and then Dim = Ndim then
+            if (Is_Elementary_Type (Ctyp) or else Is_Inline_Optional (Ctyp))
+              and then Dim = Ndim
+            then
                Between_Proc := RE_Simple_Array_Between;
             else
                Between_Proc := RE_Array_Between;
