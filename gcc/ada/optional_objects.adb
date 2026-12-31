@@ -772,10 +772,6 @@ package body Optional_Objects is
    --  has been analyzed as a subtype of V: a predicate given to S later by a
    --  pragma would be lost.
 
-   Predicate_Subtypes : Elist_Id := No_Elist;
-   --  The subtypes declared by Prepare_Optional_Derivation for the predicates
-   --  of optional subtypes.
-
    Split_Value_Type : Entity_Id := Empty;
    --  The type of the values of a type that includes null, while it is being
    --  declared by Split_Optional_Type_Declaration.
@@ -4668,6 +4664,15 @@ package body Optional_Objects is
       if Is_Optional_Type (Typ) then
          Error ("null inclusion not allowed for subtype that includes null");
 
+      --  The values of the private type include a null of their own
+
+      elsif Is_Private_Type (Typ)
+        and then Is_Inline_Optional (Implementation_Base_Type (Typ))
+      then
+         Error
+           ("null inclusion is not yet supported for a type whose full "
+            & "view includes null");
+
       elsif Is_Class_Wide_Type (Typ) then
          Error ("null inclusion is not yet supported for class-wide types");
 
@@ -4911,10 +4916,26 @@ package body Optional_Objects is
 
    procedure Complete_Optional_Type_Declaration (T : Entity_Id) is
       Clause : Node_Id;
+      Subp   : Entity_Id;
       V      : Entity_Id;
 
    begin
       Set_Is_Inline_Optional (T);
+
+      --  An equality declared for the partial view, before it was known that
+      --  T includes null
+
+      if Has_Private_Declaration (T) or else Present (Incomplete_View (T)) then
+         Subp := First_Entity (Scope (T));
+         while Present (Subp) loop
+            if Ekind (Subp) = E_Function then
+               Check_Optional_Equality (Subp);
+            end if;
+
+            Next_Entity (Subp);
+         end loop;
+      end if;
+
       V := Optional_Value_Type (T);
 
       --  Any_Type after an error in the type definition
@@ -5178,6 +5199,20 @@ package body Optional_Objects is
          Analyze (Conv);
       end if;
    end Convert_Scalar_Optional_Operand;
+
+   ------------------------------
+   -- Convert_To_Full_Optional --
+   ------------------------------
+
+   procedure Convert_To_Full_Optional (N : Node_Id) is
+      Full : constant Entity_Id := Implementation_Base_Type (Etype (N));
+
+   begin
+      if Is_Private_Type (Etype (N)) and then Is_Inline_Optional (Full) then
+         Rewrite (N, Unchecked_Convert_To (Full, Relocate_Node (N)));
+         Analyze (N);
+      end if;
+   end Convert_To_Full_Optional;
 
    ---------------------------------
    -- Declare_Constrained_Subtype --
@@ -7651,6 +7686,7 @@ package body Optional_Objects is
 
    begin
       Remove_Side_Effects (Sink);
+      Convert_To_Full_Optional (Item);
       Capture_Optional_Operand (Item);
 
       Rewrite (N,
@@ -7690,6 +7726,9 @@ package body Optional_Objects is
       Value_Eq : Node_Id;
 
    begin
+      Convert_To_Full_Optional (L);
+      Convert_To_Full_Optional (R);
+
       --  A scalar optional: not L._h, or the comparison of the two records
 
       if Is_Inline_Optional (Base_Type (Etype (L))) then
@@ -7926,6 +7965,15 @@ package body Optional_Objects is
       Analyze_And_Resolve (N, Typ);
       return True;
    end Expand_Scalar_Optional_Conversion;
+
+   -------------------------------
+   -- First_Operation_Candidate --
+   -------------------------------
+
+   function First_Operation_Candidate (T : Entity_Id) return Entity_Id is
+     (if Null_Inclusions_Used and then Present (First_Subtype_Wrapper (T))
+      then First_Entity (Scope (T))
+      else Empty);
 
    ---------------------------
    -- First_Subtype_Wrapper --
@@ -8571,7 +8619,11 @@ package body Optional_Objects is
 
       function Removed (E1, E2 : Entity_Id) return Boolean is
         (Is_Optional_Type (Etype (E2))
-          and then not Is_Optional_Type (Etype (E1)));
+          and then not Is_Optional_Type (Etype (E1))
+          and then not Is_Inline_Optional
+                         (Implementation_Base_Type (Etype (E1))));
+      --  A type derived from a private type stays private where the full view
+      --  of its parent is visible, and still includes null.
 
    begin
       if No (Called) then
@@ -14645,27 +14697,6 @@ package body Optional_Objects is
       then Optional_Value_Type (T)
       else T);
 
-   -----------------------
-   -- Operations_Parent --
-   -----------------------
-
-   function Operations_Parent (T : Entity_Id) return Entity_Id is
-      Ind : Node_Id;
-
-   begin
-      if No (Predicate_Subtypes)
-        or else not Contains (Predicate_Subtypes, T)
-      then
-         return T;
-      end if;
-
-      Ind := Subtype_Indication (Parent (T));
-      return
-        Entity (if Nkind (Ind) = N_Subtype_Indication
-                then Subtype_Mark (Ind)
-                else Ind);
-   end Operations_Parent;
-
    --------------------------
    -- Optional_Access_Type --
    --------------------------
@@ -15398,7 +15429,6 @@ package body Optional_Objects is
          --  analyzed when the declarations of a package are installed again
          --  for its body.
 
-         Append_New_Elmt (Sub, Predicate_Subtypes);
          return Sub;
       end Declare_Predicate_Subtype;
 
@@ -21452,18 +21482,18 @@ package body Optional_Objects is
            ("null inclusion is not supported in formal verification mode", N);
          Set_Null_Inclusion_Present (N, False);
          return;
+      end if;
 
-      --  The null inclusions and the private operations of the partial view
-      --  are analyzed without knowing that T includes null.
+      --  A null or T for the partial view was accepted before it was known
+      --  that T includes null (see Check_Wrapped_Type).
 
-      elsif Present (Prev)
-        and then (Is_Private_Type (Prev) or else Is_Incomplete_Type (Prev))
+      if Present (Prev)
+        and then Is_Incomplete_Or_Private_Type (Prev)
+        and then Present (Optional_Wrapper (Prev))
       then
-         Error_Msg_N
-           ("null inclusion is not yet supported in the completion of a "
-            & "private or incomplete type", T);
-         Set_Null_Inclusion_Present (N, False);
-         return;
+         Error_Msg
+           ("null inclusion is not yet supported for a type whose full "
+            & "view includes null", Sloc (Optional_Wrapper (Prev)));
       end if;
 
       if Present (Discriminant_Specifications (N)) then

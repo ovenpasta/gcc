@@ -281,6 +281,10 @@ package Optional_Objects is
    --  with a null check; if the target is null or S2 and X is of a scalar
    --  type, X is replaced by its conversion to S2:
 
+   procedure Convert_To_Full_Optional (N : Node_Id);
+   --  If the type of N is private, and is a scalar optional in its full view,
+   --  convert N to the full view: the partial view has no _h and _v.
+
    --    T2 (X)              ==>   T2 (X._v)
    --    <null or S2> (X)    ==>   <null or S2> (S2 (X))
 
@@ -567,6 +571,14 @@ package Optional_Objects is
    --  dead stack slot, which may then hold another object, and the release
    --  of the block whose address it holds). If an exception is propagated
    --  by the actions, they are still finalized by the enclosing scope.
+
+   function First_Operation_Candidate (T : Entity_Id) return Entity_Id;
+   --  T is a base type. If it has an optional type, return the first entity
+   --  of its scope, otherwise Empty. The primitive operations of T, and those
+   --  that only have parameters or a result of the optional type, are found
+   --  by a search that starts there, whatever views of the two types they
+   --  have been declared for: nothing that precedes all of them has a
+   --  profile that matches.
 
    function Formal_Ancestor (Derived_Type : Entity_Id) return Entity_Id;
    --  If Derived_Type is derived from a formal type or, in an instance, from
@@ -1158,13 +1170,6 @@ package Optional_Objects is
    --  The type of an operand of type T of a predefined operator other than
    --  "=" and "/=": the type of its values if T is the type of a scalar
    --  optional, otherwise T.
-
-   function Operations_Parent (T : Entity_Id) return Entity_Id;
-   --  T is the parent subtype of a derived type. If it has been declared by
-   --  Prepare_Optional_Derivation for the predicate of an optional subtype,
-   --  return the subtype it is made from, which precedes the primitive
-   --  operations of the type as the parent subtype in the source does.
-   --  Otherwise return T.
 
    function Optional_Access_Type (W : Entity_Id) return Entity_Id;
    --  Given an optional wrapper type W, return the access type of its

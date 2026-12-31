@@ -8608,6 +8608,13 @@ package body Sem_Ch3 is
          Set_Is_Public             (Full_Der, Is_Public (Derived_Type));
          Set_Is_Implicit_Full_View (Full_Der);
 
+         --  GNAT extension (AI22-0152-1): the full view of the parent is a
+         --  scalar optional, i.e. a record whose value is not to be read (in a
+         --  comparison, an image or a stream) if it is null.
+
+         Set_Is_Inline_Optional
+           (Full_Der, Is_Inline_Optional (Full_Parent));
+
          --  The convention on the base type may be set in the private part
          --  and not propagated to the subtype until later, so we obtain the
          --  convention from the base type of the parent.
@@ -8942,7 +8949,14 @@ package body Sem_Ch3 is
       --  visible subsequently (in a nested private part, a body, or in a
       --  further child unit).
 
-      if Is_Private_Type (Par_Base) and then In_Open_Scopes (Par_Scope) then
+      --  GNAT extension (AI22-0152-1): but not that of a scalar optional. Its
+      --  values are those of the parent type, not of a type derived from it:
+      --  the values of one type would be accepted for the other.
+
+      if Is_Private_Type (Par_Base)
+        and then In_Open_Scopes (Par_Scope)
+        and then not Is_Inline_Optional (Full_Der)
+      then
          Append_Elmt (Derived_Type, Private_Dependents (Parent_Type));
 
          --  Check for unusual case where a type completed by a private

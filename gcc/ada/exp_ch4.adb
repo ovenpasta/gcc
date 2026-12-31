@@ -2428,6 +2428,15 @@ package body Exp_Ch4 is
       --  scalar types (no equality function) or deep
 
       if Is_Inline_Optional (Base_Type (Full_Type)) then
+         if Is_Private_Type (Comp_Type) then
+            return
+              Make_Inline_Equality
+                (Full_Type,
+                 Unchecked_Convert_To (Full_Type, Lhs),
+                 Unchecked_Convert_To (Full_Type, Rhs),
+                 Outer => Outer_Type);
+         end if;
+
          return
            Make_Inline_Equality (Full_Type, Lhs, Rhs, Outer => Outer_Type);
 

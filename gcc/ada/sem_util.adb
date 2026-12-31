@@ -5851,11 +5851,19 @@ package body Sem_Util is
          --  operations may appear before the base type, and the list of
          --  candidates starts after the type.
 
-         if In_Open_Scopes (B_Scope)
+         --  GNAT extension (AI22-0152-1): the operations of a type whose
+         --  optional type has a partial view may appear before the type and
+         --  its base type, which is that of the values, and an internal
+         --  subtype of the type after them.
+
+         if Present (First_Operation_Candidate (B_Type)) then
+            Id := First_Operation_Candidate (B_Type);
+
+         elsif In_Open_Scopes (B_Scope)
            and then Scope (T) = B_Scope
            and then In_Private_Part (B_Scope)
          then
-            Id := Next_Entity (Operations_Parent (T));
+            Id := Next_Entity (T);
 
          --  In Ada 2012, If the type has an incomplete partial view, there may
          --  be primitive operations declared before the full view, so we need

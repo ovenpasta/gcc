@@ -2202,7 +2202,13 @@ package body Sem_Ch7 is
          --  operations that now need to be made visible. Ditto if the entity
          --  is a formal derived type in a child unit.
 
-         if ((Is_Derived_Type (E) and then not Is_Private_Type (E))
+         --  GNAT extension (AI22-0152-1): a type derived from a private type
+         --  that includes null in its full view stays private.
+
+         if ((Is_Derived_Type (E)
+               and then (not Is_Private_Type (E)
+                          or else Is_Inline_Optional
+                                    (Implementation_Base_Type (E))))
                or else
                  (Nkind (Parent (E)) = N_Private_Extension_Declaration
                    and then Is_Generic_Type (E)))
@@ -2377,14 +2383,12 @@ package body Sem_Ch7 is
                   --  a derived scalar type). Further declarations cannot
                   --  include inherited operations of the type.
 
-                  --  GNAT extension (AI22-0152-1): if the type of null or E
-                  --  has been declared, they come after it.
+                  --  GNAT extension (AI22-0152-1): if they are derived for
+                  --  null or E, they come after the declaration of that type.
 
                   exit when Present (Prim_Op)
                     and then not Is_Overloadable (Prim_Op)
                     and then not (Optional_Objects_Used
-                                   and then Is_Type (Prim_Op)
-                                   and then not Comes_From_Source (Prim_Op)
                                    and then Is_Deferred_Derivation (E));
                end loop;
             end if;

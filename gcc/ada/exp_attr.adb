@@ -820,17 +820,19 @@ package body Exp_Attr is
 
             --    or else (Obj_Id._h and then not Obj_Id._v'Valid)
 
-            if Is_Inline_Optional (Base_Type (Rec_Typ))
+            if Is_Inline_Optional (Implementation_Base_Type (Rec_Typ))
               and then Present (Cond)
             then
                Test :=
                  Make_And_Then (Loc,
                    Left_Opnd  =>
                      Make_Selected_Component (Loc,
-                       Prefix        => New_Occurrence_Of (Obj_Id, Loc),
+                       Prefix        =>
+                         Unchecked_Convert_To (Rec_Typ,
+                           New_Occurrence_Of (Obj_Id, Loc)),
                        Selector_Name =>
                          Make_Identifier (Loc,
-                           Chars (First_Component (Base_Type (Rec_Typ))))),
+                           Chars (First_Component (Rec_Typ)))),
                    Right_Opnd => Test);
             end if;
 
@@ -6643,9 +6645,10 @@ package body Exp_Attr is
                Analyze (N);
                return;
 
-            --  GNAT extension (AI22-0152-1)
+            --  GNAT extension (AI22-0152-1): the base type of the subtype
+            --  that stands for a private actual type is the partial view.
 
-            elsif Is_Inline_Optional (U_Type) then
+            elsif Is_Inline_Optional (Implementation_Base_Type (U_Type)) then
                Expand_Optional_Put_Image (N);
                return;
 
@@ -8561,7 +8564,7 @@ package body Exp_Attr is
          --  is that of the base type, null or T, without predicates.
 
          elsif Present (Optional_Scalar_Subtype (Val_Typ))
-           or else (Is_Inline_Optional (Val_Typ)
+           or else (Is_Inline_Optional (Implementation_Base_Type (Val_Typ))
                      and then Has_Predicates (Val_Typ))
          then
             Expr := Make_Optional_Subtype_Valid (Pref, Val_Typ);

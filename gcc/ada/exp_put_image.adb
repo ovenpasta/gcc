@@ -1337,6 +1337,8 @@ package body Exp_Put_Image is
    --  Start of processing for Build_Image_Call
 
    begin
+      Convert_To_Full_Optional (Image_Prefix);
+
       if Is_Class_Wide_Type (U_Typ) then
          Actions := New_List (Sink_Decl);
 
