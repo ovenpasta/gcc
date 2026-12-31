@@ -46,6 +46,7 @@ with Namet;          use Namet;
 with Nlists;         use Nlists;
 with Nmake;          use Nmake;
 with Opt;            use Opt;
+with Optional_Objects; use Optional_Objects;
 with Restrict;       use Restrict;
 with Rident;         use Rident;
 with Rtsfind;        use Rtsfind;
@@ -286,6 +287,19 @@ package body Exp_Ch9 is
    --  Index is the entry family index.
    --  Note that N might be expanded into an N_Block_Statement if it gets
    --  inlined.
+
+   procedure Capture_Optional_Actuals
+     (Call   : Node_Id;
+      Callee : Entity_Id);
+   --  GNAT extension (AI22-0152-1): Call is a call of the entry Callee, or a
+   --  dispatching call in a select statement. For each scalar optional actual
+   --  of mode out or in out that is copied, replace the name of the object,
+   --  which would be evaluated both before and after the call, with a renaming
+   --  of this object declared before the call or the select statement: the
+   --  copy back goes to the object denoted by the name before the call,
+   --  whatever the callee does to the variables in the name (RM 6.4.1(17)),
+   --  and the pins of the enclosing optional objects are held during the call.
+   --  The same is done by Exp_Ch6.Expand_Actuals for the other calls.
 
    function Build_Task_Proc_Specification (T : Entity_Id) return Node_Id;
    --  This routine constructs a specification for the procedure that we will
@@ -3963,6 +3977,10 @@ package body Exp_Ch9 is
       Index   : Node_Id)
    is
    begin
+      if Is_Entry (Entity (Ename)) then
+         Capture_Optional_Actuals (N, Entity (Ename));
+      end if;
+
       Expand_Call (N);
 
       --  If call has been inlined, nothing left to do
@@ -3995,6 +4013,7 @@ package body Exp_Ch9 is
          Parm3     : Node_Id;
          Pdecl     : Node_Id;
          Plist     : List_Id;
+         Vol_Copy  : List_Id;
          X         : Entity_Id;
          Xdecl     : Node_Id;
 
@@ -4103,7 +4122,9 @@ package body Exp_Ch9 is
                --  If it is a by-copy type, copy it to a new variable. The
                --  packaged record has a field that points to this variable.
 
-               if Is_By_Copy_Type (Etype (Actual)) then
+               if Is_By_Copy_Type (Etype (Actual))
+                 or else Optional_Copy_Needed (Actual, Formal)
+               then
                   N_Node :=
                     Make_Object_Declaration (Loc,
                       Defining_Identifier => Make_Temporary (Loc, 'J'),
@@ -4125,8 +4146,14 @@ package body Exp_Ch9 is
                   --  but no constraint, predicate, or null-exclusion check is
                   --  applied before the call.
 
+                  --  GNAT extension (AI22-0152-1): null or S, where S is a
+                  --  scalar subtype, is passed by copy if checks are needed,
+                  --  which are made by the assignments. The initial value of an
+                  --  out formal is not checked, as for an access type.
+
                   if Ekind (Formal) /= E_Out_Parameter
                     or else Is_Access_Type (Etype (Formal))
+                    or else Optional_Copy_Needed (Actual, Formal)
                     or else
                       (Is_Scalar_Type (Etype (Formal))
                         and then
@@ -4138,7 +4165,9 @@ package body Exp_Ch9 is
                      Append_To (Stats,
                        Make_Assignment_Statement (Loc,
                          Name       => N_Var,
-                         Expression => Relocate_Node (Actual)));
+                         Expression =>
+                           Optional_Initial_Value
+                             (Relocate_Node (Actual), Formal)));
 
                      --  Mark the object as internal, so we don't later reset
                      --  No_Initialization flag in Default_Initialize_Object,
@@ -4154,7 +4183,10 @@ package body Exp_Ch9 is
                      --  Suppress_Assignment_Checks on the generated statement
                      --  that assigns the actual to the parameter block.
 
-                     Set_Suppress_Assignment_Checks (Last (Stats));
+                     Set_Suppress_Assignment_Checks
+                       (Last (Stats),
+                        Ekind (Formal) = E_Out_Parameter
+                          or else not Optional_Copy_Needed (Actual, Formal));
                   end if;
 
                   Append (N_Node, Decls);
@@ -4319,7 +4351,8 @@ package body Exp_Ch9 is
 
             Set_Assignment_OK (Actual);
             while Present (Actual) loop
-               if Is_By_Copy_Type (Etype (Actual))
+               if (Is_By_Copy_Type (Etype (Actual))
+                    or else Optional_Copy_Needed (Actual, Formal))
                  and then Ekind (Formal) /= E_In_Parameter
                then
                   N_Node :=
@@ -4331,6 +4364,11 @@ package body Exp_Ch9 is
                             Prefix        => New_Occurrence_Of (P, Loc),
                             Selector_Name =>
                               Make_Identifier (Loc, Chars (Formal)))));
+
+                  Vol_Copy :=
+                    (if Optional_Objects_Used
+                     then Volatile_Copy_Back (Actual)
+                     else No_List);
 
                   --  In all cases (including limited private types) we want
                   --  the assignment to be valid.
@@ -4354,9 +4392,20 @@ package body Exp_Ch9 is
                         Set_Statements (Parent (N), New_List);
                      end if;
 
+                     --  GNAT extension (AI22-0152-1): the object that Actual
+                     --  is a copy of is written after Actual.
+
+                     if Present (Vol_Copy) then
+                        Prepend_List (Vol_Copy, Statements (Parent (N)));
+                     end if;
+
                      Prepend (N_Node, Statements (Parent (N)));
 
                   else
+                     if Present (Vol_Copy) then
+                        Insert_List_After (Call, Vol_Copy);
+                     end if;
+
                      Insert_After (Call, N_Node);
                   end if;
                end if;
@@ -4674,6 +4723,47 @@ package body Exp_Ch9 is
           Handled_Statement_Sequence => Handled_Statement_Sequence (N),
           At_End_Proc                => At_End_Proc (N));
    end Build_Unprotected_Subprogram_Body;
+
+   ------------------------------
+   -- Capture_Optional_Actuals --
+   ------------------------------
+
+   procedure Capture_Optional_Actuals
+     (Call   : Node_Id;
+      Callee : Entity_Id)
+   is
+      Loc    : constant Source_Ptr := Sloc (Call);
+      Actual : Node_Id             := First_Actual (Call);
+      Formal : Entity_Id           := First_Formal (Callee);
+      Obj    : Node_Id;
+      Var    : Entity_Id;
+
+   begin
+      while Present (Actual) and then Present (Formal) loop
+         if Ekind (Formal) /= E_In_Parameter
+           and then Optional_Copy_Needed (Actual, Formal)
+         then
+            Obj := Actual;
+            while Nkind (Obj) = N_Type_Conversion loop
+               Obj := Expression (Obj);
+            end loop;
+
+            if not Is_Entity_Name (Obj) then
+               Var := Make_Temporary (Loc, 'T', Obj);
+               Insert_Action (Call,
+                 Make_Object_Renaming_Declaration (Loc,
+                   Defining_Identifier => Var,
+                   Subtype_Mark        => New_Occurrence_Of (Etype (Obj), Loc),
+                   Name                => Relocate_Node (Obj)));
+               Rewrite (Obj, New_Occurrence_Of (Var, Sloc (Obj)));
+               Analyze (Obj);
+            end if;
+         end if;
+
+         Next_Actual (Actual);
+         Next_Formal (Formal);
+      end loop;
+   end Capture_Optional_Actuals;
 
    ----------------------------
    -- Collect_Entry_Families --
@@ -6552,6 +6642,14 @@ package body Exp_Ch9 is
 
       Ensure_Statement_Present (Sloc (Ecall), Trig);
 
+      --  Exp_Ch6.Insert_Post_Call_Actions replaces an empty list of statements
+      --  of Trig, after Tstats has been set: the copy back of an actual would
+      --  be lost (see also Expand_N_Timed_Entry_Call).
+
+      if Optional_Objects_Used and then Is_Empty_List (Statements (Trig)) then
+         Set_Statements (Trig, New_List (Make_Null_Statement (Loc)));
+      end if;
+
       --  Retrieve Astats and Tstats now because the finalization machinery may
       --  wrap them in blocks.
 
@@ -6582,6 +6680,7 @@ package body Exp_Ch9 is
                or else Nkind (Original_Node (Ecall)) not in N_Delay_Statement)
          then
             Extract_Dispatching_Call (Ecall, Call_Ent, Obj, Actuals, Formals);
+            Capture_Optional_Actuals (Ecall, Call_Ent);
 
             Rewrite_Abortable_Part;
             Decls := New_List;
@@ -7428,6 +7527,7 @@ package body Exp_Ch9 is
         and then Nkind (Blk) = N_Procedure_Call_Statement
       then
          Extract_Dispatching_Call (Blk, Call_Ent, Obj, Actuals, Formals);
+         Capture_Optional_Actuals (Blk, Call_Ent);
 
          Decls := New_List;
          Stmts := New_List;
@@ -12264,6 +12364,14 @@ package body Exp_Ch9 is
 
       Ensure_Statement_Present (Sloc (D_Stat), D_Alt);
 
+      --  Exp_Ch6.Insert_Post_Call_Actions replaces an empty list of statements
+      --  of E_Alt, after E_Stats has been set below: the copy back of an
+      --  actual would be lost. GNAT does this also without optional objects.
+
+      if Optional_Objects_Used and then Is_Empty_List (Statements (E_Alt)) then
+         Set_Statements (E_Alt, New_List (Make_Null_Statement (Loc)));
+      end if;
+
       --  Retrieve E_Stats and D_Stats now because the finalization machinery
       --  may wrap them in blocks.
 
@@ -12290,6 +12398,7 @@ package body Exp_Ch9 is
 
       if Is_Disp_Select then
          Extract_Dispatching_Call (E_Call, Call_Ent, Obj, Actuals, Formals);
+         Capture_Optional_Actuals (E_Call, Call_Ent);
          Decls := New_List;
 
          Stmts := New_List;
@@ -14484,7 +14593,9 @@ package body Exp_Ch9 is
       Formal := Defining_Identifier (First (Formals));
       Params := New_List;
       while Present (Actual) loop
-         if Is_By_Copy_Type (Etype (Actual)) then
+         if Is_By_Copy_Type (Etype (Actual))
+           or else Optional_Copy_Needed (Actual, Formal)
+         then
             --  Generate:
             --    Jnn : aliased <formal-type>
 
@@ -14503,7 +14614,9 @@ package body Exp_Ch9 is
 
             Set_No_Initialization (Last (Decls));
 
-            if Ekind (Formal) /= E_Out_Parameter then
+            if Ekind (Formal) /= E_Out_Parameter
+              or else Optional_Copy_Needed (Actual, Formal)
+            then
 
                --  Generate:
                --    Jnn := <actual>
@@ -14516,7 +14629,14 @@ package body Exp_Ch9 is
                Append_To (Stmts,
                  Make_Assignment_Statement (Loc,
                    Name       => Temp_Asn,
-                   Expression => New_Copy_Tree (Actual)));
+                   Expression =>
+                     Optional_Initial_Value (New_Copy_Tree (Actual), Formal)));
+
+               --  (no check on an optional object for mode out)
+
+               if Ekind (Formal) = E_Out_Parameter then
+                  Set_Suppress_Assignment_Checks (Last (Stmts));
+               end if;
             end if;
 
             --  If the actual is not controlling, generate:
@@ -14587,12 +14707,14 @@ package body Exp_Ch9 is
       Formal    : Entity_Id;
       Has_Asnmt : Boolean := False;
       Result    : constant List_Id := New_List;
+      Vol_Copy  : List_Id;
 
    begin
       Actual := First (Actuals);
       Formal := Defining_Identifier (First (Formals));
       while Present (Actual) loop
-         if Is_By_Copy_Type (Etype (Actual))
+         if (Is_By_Copy_Type (Etype (Actual))
+              or else Optional_Copy_Needed (Actual, Formal))
            and then Ekind (Formal) /= E_In_Parameter
          then
             --  Generate:
@@ -14612,6 +14734,17 @@ package body Exp_Ch9 is
 
             Set_Assignment_OK (Name (Asnmt));
             Append_To (Result, Asnmt);
+
+            --  GNAT extension (AI22-0152-1): <actual> is a part of the copy of
+            --  a volatile object, which is now written as a whole.
+
+            if Optional_Objects_Used then
+               Vol_Copy := Volatile_Copy_Back (Actual);
+
+               if Present (Vol_Copy) then
+                  Append_List_To (Result, Vol_Copy);
+               end if;
+            end if;
 
             Has_Asnmt := True;
          end if;

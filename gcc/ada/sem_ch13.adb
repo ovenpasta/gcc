@@ -49,6 +49,7 @@ with Namet;            use Namet;
 with Nlists;           use Nlists;
 with Nmake;            use Nmake;
 with Opt;              use Opt;
+with Optional_Objects; use Optional_Objects;
 with Par_SCO;          use Par_SCO;
 with Restrict;         use Restrict;
 with Rident;           use Rident;
@@ -6675,6 +6676,13 @@ package body Sem_Ch13 is
       end if;
 
       Analyze (Nam);
+
+      --  GNAT extension (AI22-0152-1), may change the entity of Nam
+
+      if Unsupported_Optional_Clause (Nam) then
+         return;
+      end if;
+
       Ent := Entity (Nam);
 
       if Rep_Item_Too_Early (Ent, N) then
@@ -8668,10 +8676,13 @@ package body Sem_Ch13 is
 
       if Enumtype = Any_Type
         or else Rep_Item_Too_Early (Enumtype, N)
+        or else Unsupported_Optional_Clause (Ident)
       then
          return;
       else
-         Enumtype := Underlying_Type (Enumtype);
+         --  The entity of Ident may have been changed by the last test
+
+         Enumtype := Underlying_Type (Entity (Ident));
       end if;
 
       if not Is_Enumeration_Type (Enumtype) then
@@ -9049,7 +9060,10 @@ package body Sem_Ch13 is
       Find_Type (Ident);
       Rectype := Entity (Ident);
 
-      if Rectype = Any_Type or else Rep_Item_Too_Early (Rectype, N) then
+      if Rectype = Any_Type
+        or else Rep_Item_Too_Early (Rectype, N)
+        or else Unsupported_Optional_Clause (Ident)
+      then
          return;
       else
          Rectype := Underlying_Type (Rectype);
@@ -11311,8 +11325,15 @@ package body Sem_Ch13 is
                      function Check_Node_Parent (Parent_Node, Node : Node_Id)
                        return Traverse_Result is
                      begin
+                        --  GNAT extension (AI22-0152-1): the operands of a
+                        --  conditional expression are in a list, which would
+                        --  not be copied. This is corrected for the subtypes
+                        --  that include null.
+
                         if Parent_Node = PF_Expr
-                          and then not Is_List_Member (Node)
+                          and then (not Is_List_Member (Node)
+                                     or else Is_Optional_Type
+                                               (Base_Type (Typ)))
                         then
                            pragma Assert
                              (Nkind (PF_Expr) = Nkind (Parent (Node)));
@@ -11336,9 +11357,17 @@ package body Sem_Ch13 is
                   --  can find them. So we preanalyze. Just for purposes of
                   --  calls to Is_Current_Instance during this preanalysis,
                   --  we set the Parent field.
-                  Set_Parent (PF_Expr_Copy, Parent (PF_Expr));
-                  Preanalyze (PF_Expr_Copy);
-                  Set_Parent (PF_Expr_Copy, Empty);
+
+                  --  GNAT extension (AI22-0152-1): but not for a subtype that
+                  --  includes null. An implicit conversion of its name to the
+                  --  type of its values would remain in the expression: they
+                  --  are found by name, as in the predicate.
+
+                  if not Is_Optional_Type (Base_Type (Typ)) then
+                     Set_Parent (PF_Expr_Copy, Parent (PF_Expr));
+                     Preanalyze (PF_Expr_Copy);
+                     Set_Parent (PF_Expr_Copy, Empty);
+                  end if;
 
                   Replace_Current_Instance_References
                     (PF_Expr_Copy, Typ => Typ, New_Entity => Object_Entity);
@@ -11402,6 +11431,16 @@ package body Sem_Ch13 is
                                    (RE_Assert_Failure), Loc),
                                  PF_Expr_Copy)))));
                   end if;
+               end if;
+
+               --  GNAT extension (AI22-0152-1): null satisfies the predicates
+               --  of any subtype that includes it (RM 3.2.4(29.2)), without
+               --  evaluation of their expressions.
+
+               if Is_Optional_Type (Base_Type (Typ)) then
+                  Result_Expr :=
+                    Make_Null_Or_Else
+                      (Make_Identifier (Loc, Object_Name), Typ, Result_Expr);
                end if;
 
                FBody :=
@@ -16815,7 +16854,13 @@ package body Sem_Ch13 is
         --  renamed internal entity, but we still want to be able to set copies
         --  of attribute values such as Size/Alignment.
 
-        and then Comes_From_Source (T)
+        --  GNAT extension (AI22-0152-1): the hidden type of the values of T,
+        --  for "type T is null or range ..", stands for T here.
+
+        and then (Comes_From_Source (T)
+                   or else (Optional_Objects_Used
+                             and then Is_Type (T)
+                             and then Present (Declared_Optional_Type (T))))
       then
          --  A self-referential aspect is illegal if it forces freezing the
          --  entity before the corresponding pragma has been analyzed.
@@ -17022,6 +17067,18 @@ package body Sem_Ch13 is
             if Chars (N) /= TName then
                if Present (Current_Entity (N))
                  and then Is_Type (Current_Entity (N))
+
+                 --  GNAT extension (AI22-0152-1): N may have the name of the
+                 --  optional type of T but another meaning, for example that
+                 --  of a selector. This type cannot be frozen before T, the
+                 --  type of its component.
+
+                 and then not
+                   (Optional_Objects_Used
+                     and then Is_First_Subtype (T)
+                     and then Present (Optional_Wrapper (T))
+                     and then Base_Type (Optional_Wrapper (T)) =
+                                Base_Type (Current_Entity (N)))
                then
                   Freeze_Before (Freeze_Node (T), Current_Entity (N));
                end if;

@@ -1157,6 +1157,12 @@ package body Sem_Ch3 is
 
             if Null_Inclusion_In_Return_Present (T_Def) then
                Process_Null_Inclusion (Result_Definition (T_Def), T_Def);
+
+            --  Likewise for a null exclusion (no effect if it applies to an
+            --  access type).
+
+            elsif Null_Exclusion_In_Return_Present (T_Def) then
+               Exclude_Optional_Null (Result_Definition (T_Def));
             end if;
 
             Analyze (Result_Definition (T_Def));
@@ -1404,6 +1410,10 @@ package body Sem_Ch3 is
          --  If the access definition is of the form: ACCESS NOT NULL ..
          --  the subtype indication must be of an access type. Create
          --  a null-excluding subtype of it.
+
+         if Null_Excluding_Subtype (Def) and then Is_Entity_Name (S) then
+            Check_Null_Exclusion_Supported (Def, S);
+         end if;
 
          if Null_Excluding_Subtype (Def) then
             if not Is_Access_Type (Entity (S)) then
@@ -2072,15 +2082,11 @@ package body Sem_Ch3 is
       Generate_Definition (Id);
       Enter_Name (Id);
 
-      --  GNAT extension (AI22-0152-1): the subtype indication of a null
-      --  inclusion in a record component has been replaced by its optional
-      --  wrapper, or rejected, by the first pass on the components (see
-      --  Check_Anonymous_Access_Component). Other components (of protected
-      --  types) are rejected here.
+      --  GNAT extension (AI22-0152-1): null or the type being declared has
+      --  been replaced by its optional wrapper, or rejected, by the first pass
+      --  on the components (see Check_Anonymous_Access_Component).
 
-      if Null_Inclusion_Present (Component_Definition (N))
-        and then not Is_Record_Type (Current_Scope)
-      then
+      if Null_Inclusion_Present (Component_Definition (N)) then
          Process_Null_Inclusion (Ind, N);
       end if;
 
@@ -2463,6 +2469,12 @@ package body Sem_Ch3 is
                        or else Present (Underlying_Full_View (Typ)))
                     and then Has_Private_Declaration (Typ)
                     and then Has_Invariants (Typ)
+
+                    --  GNAT extension (AI22-0152-1): not for a type that is
+                    --  given invariants by its components before its freezing
+
+                    and then not (Optional_Objects_Used
+                                   and then Is_Component_Invariant_Type (Typ))
                   then
                      Build_Invariant_Procedure_Body (Typ);
                   end if;
@@ -3215,6 +3227,22 @@ package body Sem_Ch3 is
    --  Start of processing for Analyze_Full_Type_Declaration
 
    begin
+      --  GNAT extension (AI22-0152-1): "type T is null or range 1 .. 5" is
+      --  replaced by the declarations of two types, unless this has been done
+      --  already (N is then a copy of an analyzed declaration). Likewise "type
+      --  D is new S", if S is an optional scalar subtype.
+
+      if Nkind (Def) = N_Derived_Type_Definition then
+         Prepare_Optional_Derivation (N);
+      end if;
+
+      if Null_Inclusion_Present (N) and then Nkind (Def) /= N_Record_Definition
+      then
+         Split_Optional_Type_Declaration (N);
+         Analyze_Full_Type_Declaration (N);
+         return;
+      end if;
+
       if Present (Aspect_Specifications (Parent (Def))) then
          declare
             Asp : Node_Id;
@@ -3532,6 +3560,27 @@ package body Sem_Ch3 is
 
       elsif Present (Optional_Wrapper (T)) then
          Complete_Optional_Wrapper (T, Empty);
+
+      elsif Null_Inclusion_Present (N) then
+         Complete_Optional_Type_Declaration (T);
+      end if;
+
+      --  Likewise, derive now the subprograms of a type D derived from a type
+      --  whose primitives use its optional wrapper: they need that of D, which
+      --  can be declared from here on (see Optional_Objects.Defer_Derivation).
+
+      if Optional_Objects_Used then
+         declare
+            Parent_Type : constant Entity_Id := Begin_Deferred_Derivation (T);
+         begin
+            if Present (Parent_Type) then
+               Derive_Subprograms
+                 (Parent_Type,
+                  (if Is_Inline_Optional (T)
+                   then Optional_Value_Type (T)
+                   else T));
+            end if;
+         end;
       end if;
 
       if Chars (Scope (Def_Id)) = Name_System
@@ -6052,6 +6101,13 @@ package body Sem_Ch3 is
                   Set_Cloned_Subtype    (Id, T);
                end if;
 
+               --  GNAT extension (AI22-0152-1): a subtype of null or S
+
+               if Is_Optional_Type (T) then
+                  Set_Optional_Scalar_Subtype
+                    (Id, Optional_Scalar_Subtype (T));
+               end if;
+
                Set_First_Entity         (Id, First_Entity       (T));
                Set_Last_Entity          (Id, Last_Entity        (T));
                Set_Has_Discriminants    (Id, Has_Discriminants  (T));
@@ -8552,6 +8608,13 @@ package body Sem_Ch3 is
          Set_Is_Public             (Full_Der, Is_Public (Derived_Type));
          Set_Is_Implicit_Full_View (Full_Der);
 
+         --  GNAT extension (AI22-0152-1): the full view of the parent is a
+         --  scalar optional, i.e. a record whose value is not to be read (in a
+         --  comparison, an image or a stream) if it is null.
+
+         Set_Is_Inline_Optional
+           (Full_Der, Is_Inline_Optional (Full_Parent));
+
          --  The convention on the base type may be set in the private part
          --  and not propagated to the subtype until later, so we obtain the
          --  convention from the base type of the parent.
@@ -8886,7 +8949,14 @@ package body Sem_Ch3 is
       --  visible subsequently (in a nested private part, a body, or in a
       --  further child unit).
 
-      if Is_Private_Type (Par_Base) and then In_Open_Scopes (Par_Scope) then
+      --  GNAT extension (AI22-0152-1): but not that of a scalar optional. Its
+      --  values are those of the parent type, not of a type derived from it:
+      --  the values of one type would be accepted for the other.
+
+      if Is_Private_Type (Par_Base)
+        and then In_Open_Scopes (Par_Scope)
+        and then not Is_Inline_Optional (Full_Der)
+      then
          Append_Elmt (Derived_Type, Private_Dependents (Parent_Type));
 
          --  Check for unusual case where a type completed by a private
@@ -12351,11 +12421,12 @@ package body Sem_Ch3 is
 
    begin
       --  GNAT extension (AI22-0152-1): a component whose subtype indication
-      --  has a null inclusion denotes an optional wrapper. It is processed
-      --  here, before the scope of the record is entered, so that the wrapper
-      --  is declared in the enclosing scope, before the type declaration.
-      --  If the component designates the type being declared, the access
-      --  type of the wrapper designates its incomplete view, as above.
+      --  has a null inclusion denotes an optional wrapper. If the component
+      --  designates the type being declared, it is processed here, before the
+      --  scope of the record is entered: the access type of the wrapper
+      --  designates the incomplete view of the type, as above. Otherwise, see
+      --  Analyze_Component_Declaration, where the names of the components and
+      --  discriminants declared so far are visible.
 
       if Nkind (Comp_Def) = N_Component_Definition
         and then Null_Inclusion_Present (Comp_Def)
@@ -12382,9 +12453,6 @@ package body Sem_Ch3 is
                else
                   Rewrite (Ind, New_Occurrence_Of (Any_Type, Sloc (Ind)));
                end if;
-
-            else
-               Process_Null_Inclusion (Ind, Typ_Decl);
             end if;
          end;
 
@@ -13972,6 +14040,10 @@ package body Sem_Ch3 is
       Obj_Def : constant Node_Id := Object_Definition (N);
       New_T   : Entity_Id;
 
+      Excluded : Boolean := False;
+      --  GNAT extension (AI22-0152-1): True if N is declared with not null S,
+      --  S being an optional scalar subtype.
+
       procedure Check_Possible_Deferred_Completion
         (Prev_Id      : Entity_Id;
          Curr_Obj_Def : Node_Id);
@@ -14008,8 +14080,9 @@ package body Sem_Ch3 is
                Def_Id : constant Entity_Id  := Make_Temporary (Loc, 'S');
                Decl   : constant Node_Id    :=
                           Make_Subtype_Declaration (Loc,
-                            Defining_Identifier => Def_Id,
-                            Subtype_Indication  =>
+                            Defining_Identifier    => Def_Id,
+                            Null_Exclusion_Present => Excluded,
+                            Subtype_Indication     =>
                               Relocate_Node (Curr_Obj_Def));
 
             begin
@@ -14032,8 +14105,13 @@ package body Sem_Ch3 is
             --  ??? Another check needed: mismatch if disagreement
             --  between designated types/profiles .
          else
+            --  GNAT extension (AI22-0152-1): null or V is constrained if V is
+
             Mismatch :=
-              Is_Constrained (Prev_Typ)
+              Is_Constrained
+                (if Is_Optional_Type (Prev_Typ)
+                 then Optional_Value_Subtype (Prev_Typ)
+                 else Prev_Typ)
                 and then not Subtypes_Statically_Match (Prev_Typ, Curr_Typ);
          end if;
 
@@ -14080,6 +14158,13 @@ package body Sem_Ch3 is
 
    begin
       if Nkind (Parent (Prev)) = N_Object_Declaration then
+         if Optional_Objects_Used
+           and then Null_Exclusion_Present (N)
+           and then Nkind (Obj_Def) in N_Has_Entity | N_Subtype_Indication
+         then
+            Excluded := Exclude_Optional_Null (Obj_Def);
+         end if;
+
          if Nkind (Object_Definition
                      (Parent (Prev))) = N_Subtype_Indication
          then
@@ -14167,6 +14252,11 @@ package body Sem_Ch3 is
       elsif
         Null_Exclusion_Present (Parent (Prev))
           and then not Null_Exclusion_Present (N)
+
+          --  GNAT extension (AI22-0152-1): not null S is a scalar subtype
+
+          and then not (Optional_Objects_Used
+                         and then Is_Scalar_Type (Etype (Prev)))
       then
          Error_Msg_Sloc := Sloc (Prev);
          Error_Msg_N ("null-exclusion does not match declaration#", N);
@@ -16608,6 +16698,14 @@ package body Sem_Ch3 is
 
       Visible_Subp : Entity_Id := Parent_Subp;
 
+      Remove_Null : constant Boolean :=
+        Optional_Objects_Used
+          and then No (Actual_Subp)
+          and then Inheritance_Of_Null
+                     (Parent_Subp, Parent_Type, Derived_Type) = Without_Null;
+      --  GNAT extension (AI22-0152-1): replace null or Parent_Type by the type
+      --  derived from it.
+
       function Is_Private_Overriding return Boolean;
       --  If Subp is a private overriding of a visible operation, the inherited
       --  operation derives from the overridden op (even though its body is the
@@ -16674,8 +16772,18 @@ package body Sem_Ch3 is
       ------------------
 
       procedure Replace_Type (Id, New_Id : Entity_Id) is
-         Id_Type  : constant Entity_Id := Etype (Id);
+         Id_Type  : constant Entity_Id :=
+           (if Remove_Null
+              and then Is_Optional_Type (Etype (Id))
+              and then Same_Type_Without_Null (Etype (Id), Parent_Type)
+            then Type_Without_Null (Etype (Id))
+            else Etype (Id));
          Par      : constant Node_Id := Parent (Derived_Type);
+
+         Opt_Typ  : Entity_Id;
+         --  GNAT extension (AI22-0152-1): optional wrapper of Derived_Type,
+         --  if the type of Id is null or Parent_Type (or designates it), and
+         --  otherwise Empty.
 
       begin
          --  When the type is an anonymous access type, create a new access
@@ -16697,7 +16805,11 @@ package body Sem_Ch3 is
                   Desig_Typ := Full_View (Desig_Typ);
                end if;
 
+               Opt_Typ :=
+                 Derived_Optional_Type (Desig_Typ, Parent_Type, Derived_Type);
+
                if Base_Type (Desig_Typ) = Base_Type (Parent_Type)
+                 or else Present (Opt_Typ)
 
                   --  Ada 2005 (AI-251): Handle also derivations of abstract
                   --  interface primitives.
@@ -16727,14 +16839,19 @@ package body Sem_Ch3 is
                   --  Set remaining characterstics of anonymous access type
 
                   Reinit_Alignment (Acc_Type);
-                  Set_Directly_Designated_Type (Acc_Type, Derived_Type);
+                  Set_Directly_Designated_Type
+                    (Acc_Type,
+                     (if Present (Opt_Typ) then Opt_Typ else Derived_Type));
 
                   Set_Etype (New_Id, Acc_Type);
                   Set_Scope (New_Id, New_Subp);
 
-                  --  Create a reference to it
+                  --  Create a reference to it, after its designated type
 
-                  Build_Itype_Reference (Acc_Type, Parent (Derived_Type));
+                  Build_Itype_Reference
+                    (Acc_Type,
+                     Parent
+                       (if Present (Opt_Typ) then Opt_Typ else Derived_Type));
 
                else
                   Set_Etype (New_Id, Id_Type);
@@ -16792,8 +16909,18 @@ package body Sem_Ch3 is
                Set_Etype (New_Id, Base_Type (Derived_Type));
             end if;
 
+         --  The constraint of null or S, S a subtype of Parent_Type, is
+         --  checked by the call, like that of a formal of subtype S.
+
          else
-            Set_Etype (New_Id, Id_Type);
+            Opt_Typ :=
+              Derived_Optional_Type (Id_Type, Parent_Type, Derived_Type);
+
+            if Present (Opt_Typ) then
+               Set_Etype (New_Id, Opt_Typ);
+            else
+               Set_Etype (New_Id, Id_Type);
+            end if;
          end if;
       end Replace_Type;
 
@@ -17270,8 +17397,7 @@ package body Sem_Ch3 is
       Derived_Type   : Entity_Id;
       Generic_Actual : Entity_Id := Empty)
    is
-      Op_List : constant Elist_Id :=
-                  Collect_Primitive_Operations (Parent_Type);
+      Op_List : Elist_Id;
 
       function Check_Derived_Type return Boolean;
       --  Check that all the entities derived from Parent_Type are found in
@@ -17427,12 +17553,31 @@ package body Sem_Ch3 is
       Elmt        : Elmt_Id;
       Need_Search : Boolean   := False;
       New_Subp    : Entity_Id;
+      Opt_Subp    : Entity_Id;
       Parent_Base : Entity_Id;
       Subp        : Entity_Id;
 
    --  Start of processing for Derive_Subprograms
 
    begin
+      --  GNAT extension (AI22-0152-1): the derivation is made later if it
+      --  needs the optional wrapper of Derived_Type, and then includes the
+      --  operations that only have parameters or a result of type null or
+      --  Parent_Type.
+
+      if No (Generic_Actual)
+        and then Optional_Objects_Used
+        and then Defer_Derivation (Parent_Type, Derived_Type)
+      then
+         return;
+      end if;
+
+      Op_List :=
+        Collect_Primitive_Operations
+          (Parent_Type,
+           Both_Views => Is_Deferred_Derivation (Derived_Type)
+                           or else Is_Derived_From_Formal (Derived_Type));
+
       if Ekind (Parent_Type) = E_Record_Type_With_Private
         and then Has_Discriminants (Parent_Type)
         and then Present (Full_View (Parent_Type))
@@ -17471,6 +17616,12 @@ package body Sem_Ch3 is
             if Ekind (Subp) = E_Enumeration_Literal then
                null;
 
+            --  GNAT extension (AI22-0152-1): likewise for an operation that
+            --  is overridden by one whose profile differs by null inclusions.
+
+            elsif Is_Overridden_Without_Null (Subp) then
+               null;
+
             --  The actual is a direct descendant and the common primitive
             --  operations appear in the same order.
 
@@ -17488,8 +17639,37 @@ package body Sem_Ch3 is
                                (Subp, Node (Act_Elmt),
                                 Skip_Controlling_Formals => True)));
 
-               Derive_Subprogram
-                 (New_Subp, Subp, Derived_Type, Parent_Base, Node (Act_Elmt));
+               --  GNAT extension (AI22-0152-1): in an instance, a type derived
+               --  from a formal type inherits null or A, A being the ancestor
+               --  of the latter, although the actual does not have it.
+
+               Opt_Subp :=
+                 (if Optional_Objects_Used and then No (Generic_Actual)
+                  then Instance_Parent_Subprogram (Subp, Derived_Type)
+                  else Empty);
+
+               --  Some subprograms are not inherited by a formal type
+
+               if Optional_Objects_Used
+                 and then No (Generic_Actual)
+                 and then Inheritance_Of_Null
+                            ((if Present (Opt_Subp) then Opt_Subp else Subp),
+                             (if Present (Opt_Subp)
+                              then Base_Type (Formal_Ancestor (Derived_Type))
+                              else Parent_Base),
+                             Derived_Type) = Not_Inherited
+               then
+                  null;
+
+               elsif Present (Opt_Subp) then
+                  Derive_Subprogram
+                    (New_Subp, Opt_Subp, Derived_Type,
+                     Base_Type (Formal_Ancestor (Derived_Type)), Empty);
+               else
+                  Derive_Subprogram
+                    (New_Subp, Subp, Derived_Type, Parent_Base,
+                     Node (Act_Elmt));
+               end if;
 
                if Present (Act_Elmt) then
                   Next_Elmt (Act_Elmt);
@@ -17960,13 +18140,70 @@ package body Sem_Ch3 is
       Iface_Def    : Node_Id;
       Indic        : constant Node_Id := Subtype_Indication (Def);
       Extension    : constant Node_Id := Record_Extension_Part (Def);
+      Excluded     : Boolean := False;
       Parent_Node  : Node_Id;
       Taggd        : Boolean;
 
    --  Start of processing for Derived_Type_Declaration
 
    begin
+      --  GNAT extension (AI22-0152-1): "new not null S" is derived from the
+      --  scalar subtype of S.
+
+      if Null_Exclusion_Present (Def) then
+         Excluded := Exclude_Optional_Null (Indic);
+
+      --  Report an error for "new S range A .. B"
+
+      elsif Nkind (Indic) = N_Subtype_Indication
+        and then Nkind (Constraint (Indic)) = N_Range_Constraint
+      then
+         Process_Optional_Constraint (Indic);
+      end if;
+
       Parent_Type := Find_Type_Of_Subtype_Indic (Indic);
+
+      --  GNAT extension (AI22-0152-1): the derivation of an ordinary type from
+      --  an optional scalar subtype has been replaced (see Prepare_Optional_
+      --  Derivation). This is a formal type or a record extension: the derived
+      --  type would be a record without the operations of an optional type.
+
+      if Is_Inline_Optional (Parent_Type) then
+         Error_Msg_NE
+           ("derivation from & is not yet supported", Indic, Parent_Type);
+         Parent_Type := Any_Type;
+
+      --  A formal type derived from null or S, S constrained: its values would
+      --  not be checked.
+
+      elsif Present (Optional_Scalar_Subtype (Parent_Type))
+        and then Is_Generic_Type (T)
+      then
+         Error_Msg_NE
+           ("derivation from & is not yet supported", Indic, Parent_Type);
+         Error_Msg_N
+           ("\the values would not be checked against its constraint", Indic);
+         Parent_Type := Any_Type;
+
+      --  The derived type would be a record with the same pointer, copied
+      --  without a call to Adjust: two objects would own the same value. In
+      --  an instance, Parent_Type may be the actual of a formal type. But a
+      --  formal derived type is not a new type: it denotes its actual in the
+      --  instance, i.e. the optional type itself.
+
+      elsif Is_Optional_Wrapper (Parent_Type)
+        and then not Is_Generic_Type (T)
+      then
+         Error_Msg_NE
+           ("derivation from & is not yet supported", Indic, Parent_Type);
+         Error_Msg_N
+           ("\its objects would share the value of the optional object",
+            Indic);
+
+         --  Processed below as an illegal parent, to avoid cascaded errors
+
+         Parent_Type := Any_Type;
+      end if;
 
       --  Ada 2005 (AI-251): In case of interface derivation check that the
       --  parent is also an interface.
@@ -18400,6 +18637,7 @@ package body Sem_Ch3 is
       end if;
 
       if Null_Exclusion_Present (Def)
+        and then not Excluded
         and then not Is_Access_Type (Parent_Type)
       then
          Error_Msg_N ("null exclusion can only apply to an access type", N);
@@ -19203,6 +19441,7 @@ package body Sem_Ch3 is
       Related_Nod : Node_Id) return Entity_Id
    is
       Def_Kind : constant Node_Kind := Nkind (Obj_Def);
+      Excluded : Boolean := False;
       P        : Node_Id := Parent (Obj_Def);
       T        : Entity_Id;
       Nam      : Name_Id;
@@ -19235,6 +19474,23 @@ package body Sem_Ch3 is
          if Error_Posted (P) then
             Analyze (Subtype_Mark (Obj_Def));
             return Entity (Subtype_Mark (Obj_Def));
+         end if;
+
+         --  GNAT extension (AI22-0152-1): the subtype mark may denote null or
+         --  V, V scalar. With a null exclusion, it denotes V from now on.
+         --  Without one, the subtype indication is replaced by the subtype
+         --  mark of an optional wrapper.
+
+         if Nkind (P) = N_Object_Declaration
+           and then Null_Exclusion_Present (P)
+         then
+            Excluded := Exclude_Optional_Null (Obj_Def);
+         else
+            Process_Optional_Constraint (Obj_Def);
+         end if;
+
+         if Nkind (Obj_Def) /= N_Subtype_Indication then
+            return Find_Type_Of_Object (Obj_Def, Related_Nod);
          end if;
 
          Nam :=
@@ -19287,8 +19543,9 @@ package body Sem_Ch3 is
 
          Insert_Action (Obj_Def,
            Make_Subtype_Declaration (Sloc (P),
-             Defining_Identifier => T,
-             Subtype_Indication  => Relocate_Node (Obj_Def)));
+             Defining_Identifier    => T,
+             Null_Exclusion_Present => Excluded,
+             Subtype_Indication     => Relocate_Node (Obj_Def)));
 
          --  This subtype may need freezing, and this will not be done
          --  automatically if the object declaration is not in declarative
@@ -21534,6 +21791,12 @@ package body Sem_Ch3 is
             end if;
          else
             Find_Type (Discriminant_Type (Discr));
+
+            if Null_Exclusion_Present (Discr) then
+               Check_Null_Exclusion_Supported
+                 (Discr, Discriminant_Type (Discr));
+            end if;
+
             Discr_Type := Etype (Discriminant_Type (Discr));
 
             if Error_Posted (Discriminant_Type (Discr)) then
@@ -23034,6 +23297,7 @@ package body Sem_Ch3 is
       P               : constant Node_Id := Parent (S);
       Mark            : Node_Id;
       Def_Id          : Entity_Id;
+      Excl_Null       : Boolean := Excludes_Null;
       Error_Node      : Node_Id;
       Full_View_Id    : Entity_Id;
       Subtype_Mark_Id : Entity_Id;
@@ -23045,6 +23309,13 @@ package body Sem_Ch3 is
          Mark := Subtype_Mark (S);
       else
          Mark := S;
+      end if;
+
+      --  GNAT extension (AI22-0152-1): if the mark denotes null or V, V being
+      --  scalar, it denotes V from now on: there is no null left to exclude.
+
+      if Excludes_Null and then Exclude_Optional_Null (S) then
+         Excl_Null := False;
       end if;
 
       Find_Type (Mark);
@@ -23060,10 +23331,17 @@ package body Sem_Ch3 is
 
       Check_Incomplete (Mark);
 
+      --  GNAT extension (AI22-0152-1): a constraint on null or V applies to V.
+      --  S is then replaced by the subtype mark of an optional wrapper.
+
+      if Nkind (S) = N_Subtype_Indication then
+         Process_Optional_Constraint (S);
+      end if;
+
       --  Case of no constraints present
 
       if Nkind (S) /= N_Subtype_Indication then
-         if Excludes_Null then
+         if Excl_Null then
             --  Create an Itype that is a duplicate of Entity (S) but with the
             --  null-exclusion attribute.
             if Is_Access_Type (Entity (S)) then
@@ -23183,7 +23461,7 @@ package body Sem_Ch3 is
                  Related_Nod,
                  Related_Id,
                  Suffix,
-                 Excludes_Null,
+                 Excl_Null,
                  Incomplete_Type_OK);
          end if;
 

@@ -39,6 +39,7 @@ with Lib;            use Lib;
 with Nlists;         use Nlists;
 with Nmake;          use Nmake;
 with Opt;            use Opt;
+with Optional_Objects; use Optional_Objects;
 with Output;         use Output;
 with Restrict;       use Restrict;
 with Rident;         use Rident;
@@ -1333,6 +1334,11 @@ package body Checks is
 
       if Is_Scalar_Type (Typ) then
          Apply_Scalar_Range_Check (N, Typ);
+
+      --  GNAT extension (AI22-0152-1): null or S, S being a subtype
+
+      elsif Present (Optional_Scalar_Subtype (Typ)) then
+         Apply_Optional_Subtype_Check (N, Typ, No_Sliding);
 
       elsif Is_Array_Type (Typ) then
 
@@ -2892,9 +2898,17 @@ package body Checks is
          Par := Parent (Par);
       end if;
 
+      --  GNAT extension (AI22-0152-1): a value converted to null or S is an
+      --  aggregate, but is checked before the assignment, as a value of S.
+
+      if Nkind (N) = N_Aggregate
+        and then Is_Inline_Optional (Base_Type (Typ))
+      then
+         null;
+
       --  Try to avoid creating a temporary if the expression is an aggregate
 
-      if Nkind (N) in N_Aggregate | N_Extension_Aggregate then
+      elsif Nkind (N) in N_Aggregate | N_Extension_Aggregate then
 
          --  If the expression is an aggregate in an assignment, apply the
          --  check to the LHS after the assignment, rather than create a
@@ -2943,10 +2957,22 @@ package body Checks is
       if Is_Entity_Name (N) and then not Is_Actual_Subtype (Typ) then
          Expr := New_Occurrence_Of (Entity (N), Loc);
 
+         --  GNAT extension (AI22-0152-1): see Predicate_Check_In_Scope
+
+         if Is_Optional_Wrapper (Typ) then
+            Preserve_Comes_From_Source (Expr, N);
+         end if;
+
       --  If the expression is not an entity, it may have side effects
 
       else
          Expr := Duplicate_Subexpr (N);
+
+         --  See Predicate_Check_In_Scope
+
+         if Is_Inline_Optional (Base_Type (Typ)) then
+            Set_Comes_From_Source (Expr, True);
+         end if;
       end if;
 
       --  Make the dereference if requested
@@ -10238,6 +10264,13 @@ package body Checks is
         or else Target_Typ = Any_Composite
         or else Raises_Constraint_Error (Expr)
       then
+         return Ret_Result;
+      end if;
+
+      --  GNAT extension (AI22-0152-1): the value of an optional component
+      --  always belongs to its type, which must not be frozen here.
+
+      if Is_Known_Length_Source (Expr, Target_Typ) then
          return Ret_Result;
       end if;
 

@@ -10851,6 +10851,12 @@ assoc_to_constructor (Entity_Id gnat_entity, Node_Id gnat_assoc, tree gnu_type)
     {
       const Node_Id gnat_field = First (Choices (gnat_assoc));
       const Node_Id gnat_expr = Expression (gnat_assoc);
+
+      /* The expander may leave the box of the value of a null scalar optional
+	 (see Optional_Objects) in the aggregate: the field is left unset.  */
+      if (Box_Present (gnat_assoc) && Is_Inline_Optional (gnat_entity))
+	continue;
+
       tree gnu_field = gnat_to_gnu_field_decl (Entity (gnat_field));
       tree gnu_expr = gnat_to_gnu (Expression (gnat_assoc));
 

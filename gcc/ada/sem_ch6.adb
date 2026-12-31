@@ -2094,6 +2094,7 @@ package body Sem_Ch6 is
 
    procedure Analyze_Return_Type (N : Node_Id) is
       Designator : constant Entity_Id := Defining_Entity (N);
+      Excluded   : Boolean;
       Typ        : Entity_Id;
 
    begin
@@ -2126,13 +2127,22 @@ package body Sem_Ch6 is
          --  Subtype_Mark case
 
          else
+            --  GNAT extension (AI22-0152-1): the result subtype may be null
+            --  or V, V scalar, whose null exclusion is V.
+
+            Excluded :=
+              Null_Exclusion_Present (N)
+                and then Exclude_Optional_Null (Result_Definition (N));
+
             Find_Type (Result_Definition (N));
             Typ := Entity (Result_Definition (N));
             Set_Etype (Designator, Typ);
 
             --  Ada 2005 (AI-231): Ensure proper usage of null exclusion
 
-            Null_Exclusion_Static_Checks (N);
+            if not Excluded then
+               Null_Exclusion_Static_Checks (N);
+            end if;
 
             --  If a null exclusion is imposed on the result type, then create
             --  a null-excluding itype (an access subtype) and use it as the
@@ -3508,8 +3518,10 @@ package body Sem_Ch6 is
       procedure Verify_Overriding_Indicator is
       begin
          if Must_Override (Body_Spec) then
-            if Nkind (Spec_Id) = N_Defining_Operator_Symbol
-              and then Operator_Matches_Spec (Spec_Id, Spec_Id)
+            if (Nkind (Spec_Id) = N_Defining_Operator_Symbol
+                 and then Operator_Matches_Spec
+                            (Spec_Id, Spec_Id, Ignore_Null => True))
+              or else Present (Inherited_Homograph (Spec_Id))
             then
                null;
 
@@ -3540,13 +3552,16 @@ package body Sem_Ch6 is
             end if;
 
          elsif Must_Not_Override (Body_Spec) then
-            if Present (Overridden_Operation (Spec_Id)) then
+            if Present (Overridden_Operation (Spec_Id))
+              or else Present (Inherited_Homograph (Spec_Id))
+            then
                Error_Msg_NE
                  ("subprogram& overrides inherited operation",
                   Body_Spec, Spec_Id);
 
             elsif Nkind (Spec_Id) = N_Defining_Operator_Symbol
-              and then Operator_Matches_Spec (Spec_Id, Spec_Id)
+              and then Operator_Matches_Spec
+                         (Spec_Id, Spec_Id, Ignore_Null => True)
             then
                Error_Msg_NE
                  ("subprogram& overrides predefined operator",
@@ -6938,6 +6953,9 @@ package body Sem_Ch6 is
             Style.Missing_Overriding (Decl, Subp);
          end if;
 
+      --  GNAT extension (AI22-0152-1): the profile of the inherited operation
+      --  may differ by null inclusions.
+
       --  If Subp is an operator, it may override a predefined operation, if
       --  it is defined in the same scope as the type to which it applies.
       --  In that case Overridden_Subp is empty because of our implicit
@@ -6948,6 +6966,15 @@ package body Sem_Ch6 is
       --  If the indicator is overriding, then the operator must match a
       --  predefined signature, because we know already that there is no
       --  explicit overridden operation.
+
+      elsif (Must_Override (Spec) or else Must_Not_Override (Spec))
+        and then Present (Inherited_Homograph (Subp))
+      then
+         if Must_Not_Override (Spec) then
+            Error_Msg_Sloc := Sloc (Inherited_Homograph (Subp));
+            Error_Msg_NE
+              ("subprogram & overrides inherited operation #", Spec, Subp);
+         end if;
 
       elsif Chars (Subp) in Any_Operator_Name then
          if Must_Not_Override (Spec) then
@@ -8210,11 +8237,12 @@ package body Sem_Ch6 is
          return False;
 
       else
-         Typ := Base_Type (Etype (First_Formal (Subp)));
+         Typ :=
+           Base_Type (Type_Without_Null (Etype (First_Formal (Subp))));
 
          --  Check explicitly that the operation is a primitive of the type
 
-         return Operator_Matches_Spec (Subp, Subp)
+         return Operator_Matches_Spec (Subp, Subp, Ignore_Null => True)
            and then not Is_Generic_Type (Typ)
            and then Scope (Subp) = Scope (Typ)
            and then not Is_Class_Wide_Type (Typ);
@@ -13010,7 +13038,23 @@ package body Sem_Ch6 is
          --  On exit, we know that S is a new entity
 
          Enter_Overloaded_Entity (S);
-         Check_For_Primitive_Subprogram (Is_Primitive_Subp);
+
+         --  GNAT extension (AI22-0152-1): S may still override an inherited
+         --  operation whose profile differs by null inclusions, which is then
+         --  hidden by Sem_Type. This makes it primitive in any declarative
+         --  part.
+
+         if Comes_From_Source (S)
+           and then No (Overridden_Subp)
+           and then Present (Inherited_Homograph (S))
+         then
+            Set_Overridden_Operation (S, Alias (Inherited_Homograph (S)));
+            Check_For_Primitive_Subprogram
+              (Is_Primitive_Subp, Is_Overriding => True);
+         else
+            Check_For_Primitive_Subprogram (Is_Primitive_Subp);
+         end if;
+
          Check_Overriding_Indicator
            (S, Overridden_Subp, Is_Primitive => Is_Primitive_Subp);
 
@@ -13643,6 +13687,7 @@ package body Sem_Ch6 is
 
       Context     : constant Node_Id := Parent (Parent (T));
       Default     : Node_Id;
+      Excluded    : Boolean;
       Formal      : Entity_Id;
       Formal_Type : Entity_Id;
       Param_Spec  : Node_Id;
@@ -13673,6 +13718,14 @@ package body Sem_Ch6 is
          --  Case of ordinary parameters
 
          if Nkind (Parameter_Type (Param_Spec)) /= N_Access_Definition then
+
+            --  GNAT extension (AI22-0152-1): the parameter subtype may be
+            --  null or V, V scalar, whose null exclusion is V.
+
+            Excluded :=
+              Null_Exclusion_Present (Param_Spec)
+                and then Exclude_Optional_Null (Parameter_Type (Param_Spec));
+
             Find_Type (Parameter_Type (Param_Spec));
             Ptype := Parameter_Type (Param_Spec);
 
@@ -13813,6 +13866,7 @@ package body Sem_Ch6 is
 
             if Ada_Version >= Ada_2005
               and then Null_Exclusion_Present (Param_Spec)
+              and then not Excluded
             then
                if not Is_Access_Type (Formal_Type) then
                   Error_Msg_N

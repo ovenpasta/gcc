@@ -53,6 +53,7 @@ with Lib.Xref;       use Lib.Xref;
 with Namet.Sp;       use Namet.Sp;
 with Nlists;         use Nlists;
 with Nmake;          use Nmake;
+with Optional_Objects; use Optional_Objects;
 with Output;         use Output;
 with Par_SCO;        use Par_SCO;
 with Restrict;       use Restrict;
@@ -12748,6 +12749,12 @@ package body Sem_Prag is
          return;
       end if;
 
+      --  GNAT extension (AI22-0152-1)
+
+      if Unsupported_Optional_Pragma (N) then
+         return;
+      end if;
+
       --  Here to start processing for recognized pragma
 
       Pname := Original_Aspect_Pragma_Name (N);
@@ -23968,6 +23975,9 @@ package body Sem_Prag is
                return;
             end if;
 
+            Check_Late_Optional_Predicate (Typ, N);
+            Warn_On_Null_Excluded (Typ, Get_Pragma_Arg (Arg2));
+
             --  A Ghost_Predicate aspect is always Ghost with a mode inherited
             --  from the context. A Predicate pragma that applies to a Ghost
             --  entity becomes Ghost for the purposes of legality checks and
@@ -29288,6 +29298,17 @@ package body Sem_Prag is
          else
             Disp_Typ := Find_Dispatching_Type (Spec_Id);
             Check_Class_Wide_Condition (Expr);
+
+            --  GNAT extension (AI22-0152-1): a controlling formal is not
+            --  convertible to an optional object in a class-wide condition.
+            --  A postcondition is checked when it is inherited.
+
+            if Optional_Objects_Used
+              and then Get_Pragma_Id (N) not in
+                         Pragma_Post | Pragma_Post_Class | Pragma_Postcondition
+            then
+               Check_Class_Wide_Conversions (Expr, Disp_Typ);
+            end if;
          end if;
 
       end if;

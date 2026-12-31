@@ -3800,7 +3800,8 @@ package body Errout is
 
          if Nkind (Error_Msg_Node_1) in N_Entity
            and then Is_Type (Error_Msg_Node_1)
-           and then Is_Optional_Wrapper (Error_Msg_Node_1)
+           and then (Is_Optional_Wrapper (Error_Msg_Node_1)
+                      or else Is_Inline_Optional (Error_Msg_Node_1))
          then
             Set_Msg_Insertion_Line_Number (Sloc (Ent), Flag);
          else
@@ -4453,15 +4454,54 @@ package body Errout is
       Find : loop
          Old_Ent := Ent;
 
+         --  GNAT extension (AI22-0152-1): for "type T is null or range ..",
+         --  the hidden type of the values is shown as not null T, and the
+         --  subtype of T with a constraint as subtype of T.
+
+         if Is_Type (Ent)
+           and then Present (Declared_Optional_Type (Ent))
+           and then (Is_Scalar_Type (Ent)
+                      or else No (Optional_Scalar_Subtype (Ent))
+                      or else Is_Internal_Name
+                                (Chars (Optional_Scalar_Subtype (Ent))))
+         then
+            if Is_Scalar_Type (Ent) then
+               Set_Msg_Str ("not null ");
+
+            elsif Ent /= Base_Type (Ent)
+              and then not Buffer_Ends_With ("subtype of ")
+            then
+               Buffer_Remove ("type ");
+               Set_Msg_Str ("subtype of ");
+            end if;
+
+            Ent := Declared_Optional_Type (Ent);
+            exit Find;
+         end if;
+
          --  GNAT extension (AI22-0152-1): the optional wrapper generated for
          --  "null or T" (see Optional_Objects) is shown as null or T, T being
          --  the type designated by the access type of its only component.
 
-         if Is_Type (Ent) and then Is_Optional_Wrapper (Ent) then
+         if Is_Type (Ent)
+           and then (Is_Optional_Wrapper (Ent)
+                      or else Is_Inline_Optional (Ent))
+         then
             Buffer_Remove ("subtype of ");
             Set_Msg_Str ("null or ");
-            Ent :=
-              Designated_Type (Etype (First_Component (Base_Type (Ent))));
+
+            --  The subtype S of null or S, if it is not a first subtype
+
+            if Present (Optional_Scalar_Subtype (Ent)) then
+               Ent := Optional_Scalar_Subtype (Ent);
+
+            elsif Is_Inline_Optional (Ent) then
+               Ent :=
+                 Etype (Next_Component (First_Component (Base_Type (Ent))));
+            else
+               Ent :=
+                 Designated_Type (Etype (First_Component (Base_Type (Ent))));
+            end if;
 
          --  Implicit access type, use directly designated type In Ada 2005,
          --  the designated type may be an anonymous access to subprogram, in

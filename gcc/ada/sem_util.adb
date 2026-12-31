@@ -610,9 +610,14 @@ package body Sem_Util is
          Install_Null_Excluding_Check (Exp);
       end if;
 
+      --  GNAT extension (AI22-0152-1): null or S, where S is a scalar subtype
+
+      if Present (Optional_Scalar_Subtype (Check_Typ)) then
+         Apply_Optional_Subtype_Check (Exp, Check_Typ);
+
       --  First check if we have to insert discriminant checks
 
-      if Has_Discriminants (Exp_Typ) then
+      elsif Has_Discriminants (Exp_Typ) then
          Apply_Discriminant_Check (Exp, Check_Typ);
 
       --  Next emit length checks for array aggregates
@@ -5756,7 +5761,10 @@ package body Sem_Util is
    -- Collect_Primitive_Operations --
    ----------------------------------
 
-   function Collect_Primitive_Operations (T : Entity_Id) return Elist_Id is
+   function Collect_Primitive_Operations
+     (T          : Entity_Id;
+      Both_Views : Boolean := False) return Elist_Id
+   is
       B_Type : constant Entity_Id := Base_Type (T);
 
       function Match (E : Entity_Id) return Boolean;
@@ -5843,7 +5851,15 @@ package body Sem_Util is
          --  operations may appear before the base type, and the list of
          --  candidates starts after the type.
 
-         if In_Open_Scopes (B_Scope)
+         --  GNAT extension (AI22-0152-1): the operations of a type whose
+         --  optional type has a partial view may appear before the type and
+         --  its base type, which is that of the values, and an internal
+         --  subtype of the type after them.
+
+         if Present (First_Operation_Candidate (B_Type)) then
+            Id := First_Operation_Candidate (B_Type);
+
+         elsif In_Open_Scopes (B_Scope)
            and then Scope (T) = B_Scope
            and then In_Private_Part (B_Scope)
          then
@@ -5901,13 +5917,20 @@ package body Sem_Util is
             then
                Is_Prim := False;
 
-               if Match (Id) then
+               if Match (Id)
+                 or else (Both_Views
+                           and then Is_Optional_Primitive_Of (T, Id, Id))
+               then
                   Is_Prim := True;
 
                else
                   Formal := First_Formal (Id);
                   while Present (Formal) loop
-                     if Match (Formal) then
+                     if Match (Formal)
+                       or else (Both_Views
+                                 and then Is_Optional_Primitive_Of
+                                            (T, Formal, Id))
+                     then
                         Is_Prim := True;
                         exit;
                      end if;
@@ -12939,8 +12962,12 @@ package body Sem_Util is
             when N_Null_Statement | N_Call_Marker =>
                null;
 
+            --  GNAT extension (AI22-0152-1): the null check of a scalar
+            --  optional is kept, as the exception may be the only effect of a
+            --  condition such as X * 0 = 0 in a quantified expression.
+
             when N_Raise_xxx_Error =>
-               if Comes_From_Source (Node) then
+               if Comes_From_Source (Node) or else Is_Inline_Check (Node) then
                   return False;
                end if;
 
@@ -17260,7 +17287,15 @@ package body Sem_Util is
             if Nkind (P) in N_Full_Type_Declaration
                           | N_Private_Type_Declaration
                           | N_Subtype_Declaration
-              and then Comes_From_Source (P)
+
+              --  GNAT extension (AI22-0152-1): the hidden type of the values
+              --  of T, for "type T is null or range ..", has the aspects of T.
+
+              and then (Comes_From_Source (P)
+                         or else (Optional_Objects_Used
+                                   and then Present
+                                     (Declared_Optional_Type
+                                        (Defining_Entity (P)))))
 
               --  If the type has a previous incomplete declaration, the
               --  reference in the type definition may have the incomplete
@@ -18304,6 +18339,13 @@ package body Sem_Util is
 
    function Is_Fully_Initialized_Type (Typ : Entity_Id) return Boolean is
    begin
+      --  GNAT extension (AI22-0152-1): a scalar optional is null by default,
+      --  its value component is then not read
+
+      if Is_Inline_Optional (Base_Type (Typ)) then
+         return True;
+      end if;
+
       --  Scalar types
 
       if Is_Scalar_Type (Typ) then
@@ -30420,6 +30462,15 @@ package body Sem_Util is
       --  that might not be eliminated by the frontend.
 
       elsif Is_Array_Type (Typ) then
+         return Typ;
+
+      --  GNAT extension (AI22-0152-1): the scalar subtype S of null or S is
+      --  only known to the subtype, like its predicate.
+
+      elsif Is_Inline_Optional (Typ)
+        and then (Present (Optional_Scalar_Subtype (Typ))
+                   or else Has_Predicates (Typ))
+      then
          return Typ;
 
       --  For other types, in particular for record subtypes, we switch to the

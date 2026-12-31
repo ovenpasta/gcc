@@ -46,6 +46,7 @@ with Nlists;         use Nlists;
 with Nmake;          use Nmake;
 with Namet;          use Namet;
 with Opt;            use Opt;
+with Optional_Objects; use Optional_Objects;
 with Output;         use Output;
 with Restrict;       use Restrict;
 with Rident;         use Rident;
@@ -775,6 +776,7 @@ package body Exp_Disp is
       --  Local variables
 
       New_Node          : Node_Id;
+      Opt_Checks        : Boolean := False;
       SCIL_Node         : Node_Id := Empty;
       SCIL_Related_Node : Node_Id := Call_Node;
 
@@ -940,6 +942,9 @@ package body Exp_Disp is
 
                if Is_Controlling_Formal (New_Formal) then
                   Set_Etype (New_Formal, Etype (Param));
+
+               elsif Optional_Copy_Needed (Param, New_Formal) then
+                  Opt_Checks := True;
                end if;
 
                --  If the type of the formal is an itype, there was code here
@@ -1206,7 +1211,14 @@ package body Exp_Disp is
       --  Suppress all checks during the analysis of the expanded code to avoid
       --  the generation of spurious warnings under ZFP run-time.
 
-      Analyze_And_Resolve (Call_Node, Call_Typ, Suppress => All_Checks);
+      --  GNAT extension (AI22-0152-1): not if a value must be checked against
+      --  a subtype null or S, which Expand_Actuals does in this analysis.
+
+      if Opt_Checks then
+         Analyze_And_Resolve (Call_Node, Call_Typ);
+      else
+         Analyze_And_Resolve (Call_Node, Call_Typ, Suppress => All_Checks);
+      end if;
 
       Set_Is_Expanded_Dispatching_Call (Call_Node);
    end Expand_Dispatching_Call;

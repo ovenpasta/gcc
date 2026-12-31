@@ -1599,7 +1599,14 @@ package body Sem_Attr is
             end if;
 
             Check_Image_Type (P_Type);
-            Resolve (E1, P_Base_Type);
+
+            --  (P_Base_Type is not the type of P for an optional subtype)
+
+            Resolve
+              (E1,
+               (if Is_Optional_Image_Or_Value (N)
+                then Base_Type (Etype (P))
+                else P_Base_Type));
             Validate_Non_Static_Attribute_Function_Call;
          end if;
 
@@ -3445,11 +3452,26 @@ package body Sem_Attr is
          P := Original_Node (P_Old);
       end if;
 
-      --  GNAT extension (AI22-0152-1): attributes that are not supported for
-      --  optional objects.
+      --  GNAT extension (AI22-0152-1): most attributes of an optional scalar
+      --  subtype are those of the subtype of its values.
+
+      if Use_Optional_Value_Prefix (N) then
+         P_Type      := Etype (P);
+         P_Base_Type := Base_Type (P_Type);
+      end if;
+
+      --  Attributes that are not supported for optional objects
 
       if not Check_Optional_Attribute (N, P_Type) then
          raise Bad_Attribute;
+      end if;
+
+      --  The image and value attributes, for which null is a value, keep their
+      --  prefix, but the rules for the type of the values apply.
+
+      if Is_Optional_Image_Or_Value (N) then
+         P_Type      := Optional_Value_Type (P_Type);
+         P_Base_Type := Base_Type (P_Type);
       end if;
 
       --  Remaining processing depends on attribute
@@ -4368,7 +4390,16 @@ package body Sem_Attr is
                 Prefix         => Relocate_Node (Prefix (N)),
                 Attribute_Name => Name_Val,
                 Expressions    => New_List (Relocate_Node (E1))));
-            Analyze_And_Resolve (N, P_Base_Type);
+
+            --  GNAT extension (AI22-0152-1): where an optional type is
+            --  expected, the value is converted when N is resolved by the
+            --  caller, which has no effect on a node resolved here.
+
+            if Optional_Objects_Used then
+               Analyze (N);
+            else
+               Analyze_And_Resolve (N, P_Base_Type);
+            end if;
 
          --  Non-standard representation case (enumeration with holes)
 
@@ -7914,7 +7945,13 @@ package body Sem_Attr is
          --  expression may require enclosing type. Note that the type
          --  returned by 'Value is the base type of the prefix type.
 
-         Set_Etype (N, P_Base_Type);
+         --  For an optional subtype, the result may be null.
+
+         Set_Etype
+           (N,
+            (if Is_Optional_Image_Or_Value (N)
+             then Base_Type (Etype (P))
+             else P_Base_Type));
          Validate_Non_Static_Attribute_Function_Call;
 
          --  Check restriction No_Fixed_IO
@@ -12002,6 +12039,14 @@ package body Sem_Attr is
                  and then Present (Alias (Entity (P)))
                  and then Expander_Active
                then
+                  --  GNAT extension (AI22-0152-1): a call through the access
+                  --  value does not make the checks of an inherited subprogram
+                  --  with optional parameters or an optional result.
+
+                  if Optional_Objects_Used then
+                     Check_Inherited_Optional_Access (P, Entity (P));
+                  end if;
+
                   Rewrite (P,
                     New_Occurrence_Of (Alias (Entity (P)), Sloc (P)));
                end if;

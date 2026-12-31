@@ -261,7 +261,12 @@ package body Sem_Type is
                  or else (Ekind (Name) = E_Operator
                            and then Ekind (It.Nam) = E_Function))
               and then Is_Immediately_Visible (It.Nam)
-              and then Type_Conformant (Name, It.Nam)
+              and then (Are_Homographs (Name, It.Nam)
+                         or else
+                           (Optional_Objects_Used
+                             and then Ekind (Name) = E_Operator
+                             and then Same_Profile_Without_Null
+                                        (Name, It.Nam)))
               and then Base_Type (It.Typ) = Base_Type (T)
             then
                if Is_Universal_Operation (Name) then
@@ -434,6 +439,9 @@ package body Sem_Type is
 
       elsif Is_RACW_Stub_Type_Operation (E) then
          return;
+
+      elsif Is_Overridden_Without_Null (E) then
+         return;
       end if;
 
       --  If this is the first interpretation of N, N has type Any_Type.
@@ -545,6 +553,27 @@ package body Sem_Type is
       end loop;
    end All_Overloads;
 
+   --------------------
+   -- Are_Homographs --
+   --------------------
+
+   function Are_Homographs (E1, E2 : Entity_Id) return Boolean is
+   begin
+      return Type_Conformant (E1, E2)
+        or else (Optional_Objects_Used
+                  and then Ekind (E1) in E_Entry
+                                       | E_Enumeration_Literal
+                                       | E_Function
+                                       | E_Procedure
+                  and then Ekind (E2) in E_Entry
+                                       | E_Enumeration_Literal
+                                       | E_Function
+                                       | E_Procedure
+                  and then (Scope (E1) /= Scope (E2)
+                             or else Chars (E1) in Any_Operator_Name)
+                  and then Same_Profile_Without_Null (E1, E2));
+   end Are_Homographs;
+
    --------------------------------------
    -- Binary_Op_Interp_Has_Abstract_Op --
    --------------------------------------
@@ -575,12 +604,51 @@ package body Sem_Type is
       H            : Entity_Id;
       First_Interp : Interp_Index;
 
+      function Hidden_In_Generic (Outer, Inner : Entity_Id) return Boolean;
+      --  Within an instance, Inner and Outer are homographs. True if their
+      --  profiles differ by null inclusions and Inner hides Outer in the
+      --  generic unit, i.e. no difference is due to a formal type.
+
       function Within_Instance (E : Entity_Id) return Boolean;
       --  Within an instance there can be spurious ambiguities between a local
       --  entity and one declared outside of the instance. This can only happen
       --  for subprograms, because otherwise the local entity hides the outer
       --  one. For an overloadable entity, this predicate determines whether it
       --  is a candidate within the instance, or must be ignored.
+
+      -----------------------
+      -- Hidden_In_Generic --
+      -----------------------
+
+      function Hidden_In_Generic (Outer, Inner : Entity_Id) return Boolean is
+         function Same_Status (T1, T2 : Entity_Id) return Boolean is
+           (Is_Generic_Actual_Type (Type_Without_Null (T1)) =
+              Is_Generic_Actual_Type (Type_Without_Null (T2)));
+
+         F1 : Entity_Id;
+         F2 : Entity_Id;
+
+      begin
+         if Scope (Outer) = Scope (Inner)
+           or else Type_Conformant (Outer, Inner)
+           or else not Same_Status (Etype (Outer), Etype (Inner))
+         then
+            return False;
+         end if;
+
+         F1 := First_Formal (Outer);
+         F2 := First_Formal (Inner);
+         while Present (F1) loop
+            if not Same_Status (Etype (F1), Etype (F2)) then
+               return False;
+            end if;
+
+            Next_Formal (F1);
+            Next_Formal (F2);
+         end loop;
+
+         return True;
+      end Hidden_In_Generic;
 
       ---------------------
       -- Within_Instance --
@@ -664,7 +732,7 @@ package body Sem_Type is
 
                   --  Homograph is hidden, unless it is a predefined operator
 
-                  elsif Type_Conformant (H, All_Interp.Table (J).Nam) then
+                  elsif Are_Homographs (H, All_Interp.Table (J).Nam) then
 
                      --  A homograph in the same scope can occur within an
                      --  instantiation, the resulting ambiguity has to be
@@ -676,6 +744,8 @@ package body Sem_Type is
                      if Within_Instance (H)
                        and then H /= Renamed_Entity (Ent)
                        and then not Is_Inherited_Operation (H)
+                       and then not Hidden_In_Generic
+                                      (H, All_Interp.Table (J).Nam)
                      then
                         All_Interp.Table (All_Interp.Last) :=
                           (H, Etype (H), Empty, Empty);
@@ -717,7 +787,7 @@ package body Sem_Type is
                   if not Is_Immediately_Visible (All_Interp.Table (J).Nam) then
                      exit;
 
-                  elsif Type_Conformant (H, All_Interp.Table (J).Nam) then
+                  elsif Are_Homographs (H, All_Interp.Table (J).Nam) then
                      goto Next_Use_Homograph;
                   end if;
                end loop;
@@ -918,7 +988,7 @@ package body Sem_Type is
 
         --  GNAT extension (AI22-0152-1): null for an optional wrapper type
 
-        or else (T2 = Universal_Access  and then Is_Optional_Wrapper (T1))
+        or else (T2 = Universal_Access  and then Is_Optional_Type (T1))
         or else (T2 = Any_Fixed         and then Is_Fixed_Point_Type (T1))
         or else (T2 = Any_Character     and then Is_Character_Type (T1))
         or else (T2 = Any_String        and then Is_String_Type (T1))
@@ -1924,7 +1994,14 @@ package body Sem_Type is
       --  needs the implicit conversion of an actual to or from an optional
       --  object.
 
-      if Optional_Objects_Used and then Nkind (N) in N_Subprogram_Call then
+      --  Not for operators, whose visibility does not depend on null
+      --  inclusions, except for equality (see Sem_Ch4.Find_Optional_Equality).
+
+      if Optional_Objects_Used
+        and then Nkind (N) in N_Subprogram_Call
+        and then (Chars (Nam1) not in Any_Operator_Name
+                   or else Chars (Nam1) in Name_Op_Eq | Name_Op_Ne)
+      then
          declare
             Conv1 : constant Boolean := Needs_Optional_Conversion (N, Nam1);
             Conv2 : constant Boolean := Needs_Optional_Conversion (N, Nam2);
@@ -2311,11 +2388,14 @@ package body Sem_Type is
 
             elsif Ekind (User_Subp) = E_Function
               and then Ekind (Predef_Subp) = E_Operator
-              and then Operator_Matches_Spec (Predef_Subp, User_Subp)
+              and then Operator_Matches_Spec
+                         (Predef_Subp, User_Subp, Ignore_Null => True)
               and then Nkind (N) in N_Op
               and then not Is_Overloaded (Right_Opnd (N))
               and then
-                Is_Immediately_Visible (Base_Type (Etype (Right_Opnd (N))))
+                Is_Immediately_Visible
+                  (Base_Type
+                     (Operand_Type_Without_Null (Etype (Right_Opnd (N)))))
               and then Is_Potentially_Use_Visible (User_Subp)
             then
                if It1.Nam = Predef_Subp then
@@ -2572,7 +2652,9 @@ package body Sem_Type is
          Get_First_Interp (N, I, It);
          while Present (It.Nam) loop
             if Present (It.Abstract_Op)
-              and then Etype (It.Abstract_Op) = Typ
+              and then (Etype (It.Abstract_Op) = Typ
+                         or else Same_Type_Without_Null
+                                   (Etype (It.Abstract_Op), Typ))
             then
                return It.Abstract_Op;
             end if;
@@ -2598,9 +2680,10 @@ package body Sem_Type is
    --------------
 
    function Hides_Op (F : Entity_Id; Op : Entity_Id) return Boolean is
-      Btyp : constant Entity_Id := Base_Type (Etype (First_Formal (F)));
+      Btyp : constant Entity_Id :=
+               Base_Type (Type_Without_Null (Etype (First_Formal (F))));
    begin
-      return Operator_Matches_Spec (Op, F)
+      return Operator_Matches_Spec (Op, F, Ignore_Null => True)
         and then (In_Open_Scopes (Scope (F))
                    or else Scope (F) = Scope (Btyp)
                    or else (not In_Open_Scopes (Scope (Btyp))
@@ -2617,6 +2700,36 @@ package body Sem_Type is
       All_Interp.Init;
       Interp_Map.Reset;
    end Init_Interp_Tables;
+
+   -------------------------
+   -- Inherited_Homograph --
+   -------------------------
+
+   function Inherited_Homograph (Subp : Entity_Id) return Entity_Id is
+      E : Entity_Id;
+
+   begin
+      if Optional_Objects_Used then
+         E := Current_Entity (Subp);
+         while Present (E) loop
+            if E /= Subp
+              and then Scope (E) = Scope (Subp)
+              and then Ekind (E) in E_Enumeration_Literal
+                                  | E_Function
+                                  | E_Procedure
+              and then Is_Inherited_Operation (E)
+              and then not Is_Dispatching_Operation (E)
+              and then Same_Profile_Without_Null (Subp, E)
+            then
+               return E;
+            end if;
+
+            E := Homonym (E);
+         end loop;
+      end if;
+
+      return Empty;
+   end Inherited_Homograph;
 
    -----------------------------------
    -- Interface_Present_In_Ancestor --
@@ -3046,6 +3159,43 @@ package body Sem_Type is
       return Implements_Interface (Typ, Iface, Exclude_Parents => True);
    end Is_Progenitor;
 
+   --------------------------------
+   -- Is_Overridden_Without_Null --
+   --------------------------------
+
+   function Is_Overridden_Without_Null (E : Entity_Id) return Boolean is
+      H : Entity_Id;
+
+   begin
+      if not Optional_Objects_Used
+        or else Ekind (E) not in E_Enumeration_Literal
+                               | E_Function
+                               | E_Procedure
+        or else not Is_Inherited_Operation (E)
+        or else (Is_Dispatching_Operation (E)
+                  and then Chars (E) not in Any_Operator_Name)
+      then
+         return False;
+      end if;
+
+      H := Current_Entity (E);
+      while Present (H) loop
+         if H /= E
+           and then Scope (H) = Scope (E)
+           and then Ekind (H) in E_Function | E_Procedure
+           and then (Is_Immediately_Visible (H) or else not Is_Hidden (H))
+           and then not Is_Inherited_Operation (H)
+           and then Same_Profile_Without_Null (H, E)
+         then
+            return True;
+         end if;
+
+         H := Homonym (H);
+      end loop;
+
+      return False;
+   end Is_Overridden_Without_Null;
+
    -------------------
    -- Is_Subtype_Of --
    -------------------
@@ -3089,6 +3239,15 @@ package body Sem_Type is
 
       elsif Typ = Any_Composite or else Typ = Any_String then
          return True;
+
+      --  GNAT extension (AI22-0152-1): "null or T" is an anonymous type whose
+      --  place of declaration is internal, and that cannot be named in a use
+      --  type clause. The visibility of its equality must not depend on that
+      --  place: it is only considered when there is no other interpretation
+      --  (see Sem_Ch4.Find_Optional_Equality).
+
+      elsif Is_Optional_Type (Typ) then
+         return Optional_Equality_Visible;
 
       --  Within an instance, the predefined operators of the formal types are
       --  visible and, for the other types, the generic package declaration has
@@ -3169,10 +3328,20 @@ package body Sem_Type is
    -- Operator_Matches_Spec --
    ---------------------------
 
-   function Operator_Matches_Spec (Op, New_S : Entity_Id) return Boolean is
+   function Operator_Matches_Spec
+     (Op          : Entity_Id;
+      New_S       : Entity_Id;
+      Ignore_Null : Boolean := False) return Boolean
+   is
+      function Type_Of (E : Entity_Id) return Entity_Id is
+        (if Ignore_Null and then Optional_Objects_Used
+         then Type_Without_Null (Etype (E))
+         else Etype (E));
+      --  The type of formal or function E
+
       New_First_F : constant Entity_Id := First_Formal (New_S);
       Op_Name     : constant Name_Id   := Chars (Op);
-      T           : constant Entity_Id := Etype (New_S);
+      T           : constant Entity_Id := Type_Of (New_S);
       New_F       : Entity_Id;
       Num         : Nat;
       Old_F       : Entity_Id;
@@ -3201,7 +3370,7 @@ package body Sem_Type is
       --  Unary operators
 
       elsif Num = 1 then
-         T1 := Etype (New_First_F);
+         T1 := Type_Of (New_First_F);
 
          if Op_Name in Name_Op_Subtract | Name_Op_Add | Name_Op_Abs then
             return Base_Type (T1) = Base_Type (T)
@@ -3218,8 +3387,8 @@ package body Sem_Type is
       --  Binary operators
 
       else
-         T1 := Etype (New_First_F);
-         T2 := Etype (Next_Formal (New_First_F));
+         T1 := Type_Of (New_First_F);
+         T2 := Type_Of (Next_Formal (New_First_F));
 
          if Op_Name in Name_Op_And | Name_Op_Or | Name_Op_Xor then
             return Base_Type (T1) = Base_Type (T2)
@@ -3302,7 +3471,7 @@ package body Sem_Type is
 
          elsif Op_Name = Name_Op_Concat then
             return Is_Array_Type (T)
-              and then Base_Type (T) = Base_Type (Etype (Op))
+              and then Base_Type (T) = Base_Type (Type_Of (Op))
               and then (Base_Type (T1) = Base_Type (T)
                           or else
                         Base_Type (T1) = Base_Type (Component_Type (T)))
@@ -3315,6 +3484,114 @@ package body Sem_Type is
          end if;
       end if;
    end Operator_Matches_Spec;
+
+   -----------------------------
+   -- Optional_Ambiguous_Name --
+   -----------------------------
+
+   function Optional_Ambiguous_Name
+     (N    : Node_Id;
+      E    : Entity_Id;
+      Call : Node_Id := Empty) return Boolean
+   is
+      function Accepts_Call (Subp : Entity_Id) return Boolean;
+      --  True if Subp, a homograph of E, may be called by Call. This modifies
+      --  the chain of the named actuals.
+
+      ------------------
+      -- Accepts_Call --
+      ------------------
+
+      function Accepts_Call (Subp : Entity_Id) return Boolean is
+         Actual : Node_Id;
+         F      : Entity_Id;
+         OK     : Boolean;
+
+      begin
+         if Nkind (Call) not in N_Entry_Call_Statement | N_Subprogram_Call then
+            return Ekind (Subp) = E_Enumeration_Literal
+              or else Needs_No_Actuals (Subp);
+         end if;
+
+         Normalize_Actuals (Call, Subp, Report => False, Success => OK);
+
+         if not OK then
+            return False;
+         end if;
+
+         --  The types are those of E, but null is only acceptable for some
+         --  formals. An omitted actual has a default expression.
+
+         F      := First_Formal (Subp);
+         Actual := First_Actual (Call);
+         while Present (F) and then Present (Actual) loop
+            if Nkind (Parent (Actual)) /= N_Parameter_Association
+              or else Chars (Selector_Name (Parent (Actual))) = Chars (F)
+            then
+               if Nkind (Actual) = N_Null
+                 and then not Has_Compatible_Type (Actual, Etype (F))
+               then
+                  return False;
+               end if;
+
+               Next_Actual (Actual);
+            end if;
+
+            Next_Formal (F);
+         end loop;
+
+         return True;
+      end Accepts_Call;
+
+      --  Local variables
+
+      I  : Interp_Index;
+      It : Interp;
+
+   --  Start of processing for Optional_Ambiguous_Name
+
+   begin
+      if not Optional_Objects_Used
+        or else not Is_Overloaded (N)
+        or else not Is_Overloadable (E)
+      then
+         return False;
+      end if;
+
+      Get_First_Interp (N, I, It);
+      while Present (It.Nam) loop
+         if It.Nam /= E
+           and then Is_Overloadable (It.Nam)
+           and then Scope (It.Nam) /= Scope (E)
+           and then Are_Homographs (It.Nam, E)
+           and then not Type_Conformant (It.Nam, E)
+           and then (No (Call) or else Accepts_Call (It.Nam))
+         then
+            return True;
+         end if;
+
+         Get_Next_Interp (I, It);
+      end loop;
+
+      return False;
+   end Optional_Ambiguous_Name;
+
+   ----------------------------------
+   -- Optional_Entity_Matches_Spec --
+   ----------------------------------
+
+   function Optional_Entity_Matches_Spec
+     (Old_S : Entity_Id;
+      New_S : Entity_Id) return Boolean
+   is
+   begin
+      return Entity_Matches_Spec (Old_S, New_S)
+        or else (Optional_Objects_Used
+                  and then Ekind (Old_S) = E_Function
+                  and then Ekind (New_S) = E_Function
+                  and then Chars (Old_S) in Any_Operator_Name
+                  and then Same_Profile_Without_Null (New_S, Old_S));
+   end Optional_Entity_Matches_Spec;
 
    -------------------
    -- Remove_Interp --
@@ -3428,7 +3705,7 @@ package body Sem_Type is
 
       --  GNAT extension (AI22-0152-1): null for an optional wrapper type
 
-      elsif T1 = Universal_Access and then Is_Optional_Wrapper (T2) then
+      elsif T1 = Universal_Access and then Is_Optional_Type (T2) then
          return B2;
 
       elsif T1 = Raise_Type then
@@ -3454,7 +3731,7 @@ package body Sem_Type is
       then
          return B1;
 
-      elsif T2 = Universal_Access and then Is_Optional_Wrapper (T1) then
+      elsif T2 = Universal_Access and then Is_Optional_Type (T1) then
          return B1;
 
       elsif T2 = Raise_Type then

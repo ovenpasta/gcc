@@ -2173,7 +2173,14 @@ package body Exp_Ch4 is
       --  We can only do this if we in fact have full range information (which
       --  won't be the case if either operand is bignum at this stage).
 
-      if Present (Llo) and then Present (Rlo) then
+      --  GNAT extension (AI22-0152-1): not if an operand has a null check, see
+      --  Expand_N_Op_Multiply.
+
+      if Present (Llo)
+        and then Present (Rlo)
+        and then not Has_Inline_Value (Left_Opnd (N))
+        and then not Has_Inline_Value (Right_Opnd (N))
+      then
          case N_Op_Compare (Nkind (N)) is
             when N_Op_Eq =>
                if Llo = Lhi and then Rlo = Rhi and then Llo = Rlo then
@@ -2417,9 +2424,23 @@ package body Exp_Ch4 is
          pragma Assert (Is_Tagged_Type (Full_Type));
       end if;
 
-      --  GNAT extension (AI22-0152-1): deep equality of optional wrappers
+      --  GNAT extension (AI22-0152-1): equality of optional wrappers, of
+      --  scalar types (no equality function) or deep
 
-      if Is_Optional_Wrapper (Full_Type) then
+      if Is_Inline_Optional (Base_Type (Full_Type)) then
+         if Is_Private_Type (Comp_Type) then
+            return
+              Make_Inline_Equality
+                (Full_Type,
+                 Unchecked_Convert_To (Full_Type, Lhs),
+                 Unchecked_Convert_To (Full_Type, Rhs),
+                 Outer => Outer_Type);
+         end if;
+
+         return
+           Make_Inline_Equality (Full_Type, Lhs, Rhs, Outer => Outer_Type);
+
+      elsif Is_Optional_Wrapper (Full_Type) then
          return Make_Optional_Equality_Call (Full_Type, Lhs, Rhs);
 
       --  Case of tagged record types
@@ -5549,9 +5570,9 @@ package body Exp_Ch4 is
 
                   --  GNAT extension (AI22-0152-1): an aggregate of an optional
                   --  wrapper type (null or a newly allocated value, see above)
-                  --  is built in a temporary, which is finalized.
+                  --  is built in a temporary, which is finalized (if boxed).
 
-                  elsif Is_Optional_Wrapper (Typ)
+                  elsif Is_Optional_Type (Typ)
                     and then Is_Optional_Aggregate (Alt_Expr)
                   then
                      Obj := Make_Temporary (Loc, 'C', Alt_Expr);
@@ -6511,6 +6532,35 @@ package body Exp_Ch4 is
             Ptr_Typ : constant Entity_Id := Make_Temporary (Loc, 'A');
             Target  : constant Entity_Id := Make_Temporary (Loc, 'C', N);
 
+            function Access_To_Branch (Expr : Node_Id) return Node_Id;
+            --  Return Expr'Unrestricted_Access, Expr being Thenx or Elsex
+
+            ----------------------
+            -- Access_To_Branch --
+            ----------------------
+
+            function Access_To_Branch (Expr : Node_Id) return Node_Id is
+               Res : Node_Id;
+
+            begin
+               --  GNAT extension (AI22-0152-1): the conversion of a value to
+               --  null or S may be known to raise Constraint_Error. There is
+               --  no object then (see Expand_N_Case_Expression).
+
+               if Is_Optional_Type (Typ)
+                 and then Nkind (Unqualify (Expr)) = N_Raise_Constraint_Error
+               then
+                  Res := Relocate_Node (Unqualify (Expr));
+                  Set_Etype (Res, Ptr_Typ);
+                  return Res;
+               end if;
+
+               return
+                 Make_Attribute_Reference (Loc,
+                   Prefix         => Relocate_Node (Expr),
+                   Attribute_Name => Name_Unrestricted_Access);
+            end Access_To_Branch;
+
          begin
             --  Generate:
             --    type Ptr_Typ is not null access all Typ;
@@ -6547,17 +6597,13 @@ package body Exp_Ch4 is
                   Make_Assignment_Statement (Sloc (Thenx),
                     Name       => New_Occurrence_Of (Target, Sloc (Thenx)),
                     Expression =>
-                      Make_Attribute_Reference (Loc,
-                        Prefix         => Relocate_Node (Thenx),
-                        Attribute_Name => Name_Unrestricted_Access))),
+                      Access_To_Branch (Thenx))),
 
                 Else_Statements => New_List (
                   Make_Assignment_Statement (Sloc (Elsex),
                     Name       => New_Occurrence_Of (Target, Sloc (Elsex)),
                     Expression =>
-                      Make_Attribute_Reference (Loc,
-                        Prefix         => Relocate_Node (Elsex),
-                        Attribute_Name => Name_Unrestricted_Access))));
+                      Access_To_Branch (Elsex))));
 
             --  Preserve the original context for which the if statement is
             --  being generated. This is needed by the finalization machinery
@@ -6826,6 +6872,10 @@ package body Exp_Ch4 is
    --  Start of processing for Expand_N_In
 
    begin
+      if Optional_Objects_Used and then Expand_Optional_Membership (N) then
+         return;
+      end if;
+
       --  If set membership case, expand with separate procedure
 
       if Present (Alternatives (N)) then
@@ -7874,6 +7924,10 @@ package body Exp_Ch4 is
       Cfs : constant Boolean    := Comes_From_Source (N);
 
    begin
+      if Optional_Objects_Used and then Expand_Optional_Membership (N) then
+         return;
+      end if;
+
       Rewrite (N,
         Make_Op_Not (Loc,
           Right_Opnd =>
@@ -8638,7 +8692,7 @@ package body Exp_Ch4 is
       --  GNAT extension (AI22-0152-1): equality of optional wrappers, either
       --  a comparison with null or a deep equality.
 
-      if Is_Optional_Wrapper (Typl) then
+      if Is_Optional_Type (Typl) then
          Expand_Optional_Equality (N);
          return;
       end if;
@@ -9189,7 +9243,12 @@ package body Exp_Ch4 is
          --  the folding of the exponentiation for the opposite (positive)
          --  exponent, as required by RM 4.5.6(11/3).
 
-         if abs Expv <= 4 then
+         --  GNAT extension (AI22-0152-1): X ** 0 is not folded if X has a null
+         --  check, see Expand_N_Op_Multiply.
+
+         if abs Expv <= 4
+           and then not (Expv = 0 and then Has_Inline_Value (Base))
+         then
 
             --  X ** 0 = 1 (or 1.0)
 
@@ -9938,6 +9997,7 @@ package body Exp_Ch4 is
          if Is_Integer_Type (Etype (N))
            and then Compile_Time_Known_Value (Right)
            and then Expr_Value (Right) = Uint_1
+           and then not Has_Inline_Value (Left)
          then
             --  Call Remove_Side_Effects to ensure that any side effects in
             --  the ignored left operand (in particular function calls to
@@ -10054,8 +10114,14 @@ package body Exp_Ch4 is
 
          --  N * 0 = 0 for integer types
 
+         --  GNAT extension (AI22-0152-1): not if N contains the value of a
+         --  scalar optional. Its null check becomes an action of the enclosing
+         --  conditional expression, if any, which is lost if the latter is
+         --  folded as well because its result is a literal.
+
          if Compile_Time_Known_Value (Rop)
            and then Expr_Value (Rop) = Uint_0
+           and then not Has_Inline_Value (Lop)
          then
             --  Call Remove_Side_Effects to ensure that any side effects in
             --  the ignored left operand (in particular function calls to
@@ -10072,6 +10138,7 @@ package body Exp_Ch4 is
 
          if Compile_Time_Known_Value (Lop)
            and then Expr_Value (Lop) = Uint_0
+           and then not Has_Inline_Value (Rop)
          then
             Remove_Side_Effects (Rop);
             Rewrite (N, Make_Integer_Literal (Loc, Uint_0));
@@ -10661,6 +10728,7 @@ package body Exp_Ch4 is
       if Is_Integer_Type (Etype (N))
         and then Compile_Time_Known_Value (Right)
         and then Expr_Value (Right) = Uint_1
+        and then not Has_Inline_Value (Left)
       then
          --  Call Remove_Side_Effects to ensure that any side effects in the
          --  ignored left operand (in particular function calls to user defined
@@ -10865,6 +10933,48 @@ package body Exp_Ch4 is
       Operand     : constant Node_Id    := Expression (N);
       Target_Type : constant Entity_Id  := Entity (Subtype_Mark (N));
 
+      function Make_Dependent (Expr : Node_Id) return Node_Id;
+      --  Qualify Expr, a dependent expression of Operand, with Target_Type
+
+      procedure Resolve_Distributed;
+      --  N has been rewritten as a conditional expression whose dependent
+      --  expressions are qualified: analyze and resolve it.
+
+      --------------------
+      -- Make_Dependent --
+      --------------------
+
+      function Make_Dependent (Expr : Node_Id) return Node_Id is
+        (if Is_Optional_Wrapper (Target_Type) then
+           Qualify_Dependent_Optional (Expr, Target_Type)
+         else
+           Make_Qualified_Expression (Loc,
+             Subtype_Mark => New_Occurrence_Of (Target_Type, Loc),
+             Expression   => Relocate_Node (Expr)));
+
+      -------------------------
+      -- Resolve_Distributed --
+      -------------------------
+
+      procedure Resolve_Distributed is
+      begin
+         --  GNAT extension (AI22-0152-1): without Target_Type, the subtype
+         --  null or S is lost, and the dependent expressions would be checked
+         --  and converted again. The expansion of N remains delayed, like that
+         --  of the original expression: the aggregates that are its dependent
+         --  expressions are not expanded either, and only the expansion of a
+         --  parent rewritten as a statement takes care of them.
+
+         if Is_Optional_Type (Target_Type) then
+            Set_Expansion_Delayed (N);
+            Analyze_And_Resolve (N, Target_Type);
+         else
+            Analyze_And_Resolve (N);
+         end if;
+      end Resolve_Distributed;
+
+   --  Start of processing for Expand_N_Qualified_Expression
+
    begin
       --  Nothing to do if the operand is an identical qualified expression
 
@@ -10903,10 +11013,7 @@ package body Exp_Ch4 is
                New_Alt :=
                  Make_Case_Expression_Alternative (Sloc (Alt),
                    Discrete_Choices => Discrete_Choices (Alt),
-                   Expression       =>
-                     Make_Qualified_Expression (Loc,
-                       Subtype_Mark => New_Occurrence_Of (Target_Type, Loc),
-                       Expression   => Relocate_Node (Expression (Alt))));
+                   Expression       => Make_Dependent (Expression (Alt)));
                Append_To (New_Alts, New_Alt);
                Set_Actions (New_Alt, Actions (Alt));
 
@@ -10914,7 +11021,7 @@ package body Exp_Ch4 is
             end loop;
 
             Rewrite (N, New_Case);
-            Analyze_And_Resolve (N);
+            Resolve_Distributed;
             return;
          end;
 
@@ -10929,19 +11036,15 @@ package body Exp_Ch4 is
               Make_If_Expression (Loc,
                 Expressions => New_List (
                   Relocate_Node (Cond),
-                  Make_Qualified_Expression (Loc,
-                    Subtype_Mark => New_Occurrence_Of (Target_Type, Loc),
-                    Expression   => Relocate_Node (Thenx)),
-                  Make_Qualified_Expression (Loc,
-                    Subtype_Mark => New_Occurrence_Of (Target_Type, Loc),
-                    Expression   => Relocate_Node (Elsex))));
+                  Make_Dependent (Thenx),
+                  Make_Dependent (Elsex)));
 
          begin
             Set_Then_Actions (New_If, Then_Actions (Operand));
             Set_Else_Actions (New_If, Else_Actions (Operand));
 
             Rewrite (N, New_If);
-            Analyze_And_Resolve (N);
+            Resolve_Distributed;
             return;
          end;
       end if;
@@ -10963,7 +11066,24 @@ package body Exp_Ch4 is
       --  into a series of assignments. Likewise for a conditional expression
       --  whose expansion has been delayed.
 
-      if not Is_Delayed_Aggregate (Operand)
+      --  GNAT extension (AI22-0152-1): the aggregate made for a value that is
+      --  converted to an optional subtype is never expanded into assignments
+      --  to an object of this subtype. So it is checked now, in a temporary.
+
+      if Is_Optional_Wrapper (Target_Type)
+        and then Predicate_Enabled (Target_Type)
+        and then not Is_Delayed_Conditional_Expression (Operand)
+      then
+         if not Is_Entity_Name (Operand) then
+            Capture_Boxed_Value (Operand);
+         end if;
+
+         --  See Predicate_Check_In_Scope for initialization procedures
+
+         Set_Comes_From_Source (Operand);
+         Apply_Predicate_Check (Operand, Target_Type);
+
+      elsif not Is_Delayed_Aggregate (Operand)
         and then not Is_Delayed_Conditional_Expression (Operand)
       then
          Apply_Predicate_Check (Operand, Target_Type);
@@ -11173,6 +11293,13 @@ package body Exp_Ch4 is
    --  Start of processing for Expand_N_Selected_Component
 
    begin
+      --  GNAT extension (AI22-0152-1): null check of the value of a scalar
+      --  optional
+
+      if Optional_Objects_Used then
+         Expand_Inline_Check (N);
+      end if;
+
       --  Deal with discriminant check required
 
       if Do_Discriminant_Check (N) then
@@ -12225,6 +12352,15 @@ package body Exp_Ch4 is
          end if;
       end if;
 
+      --  GNAT extension (AI22-0152-1): conversion to a scalar optional from a
+      --  scalar type, or from another scalar optional
+
+      if Is_Inline_Optional (Target_Type)
+        and then Expand_Scalar_Optional_Conversion (N)
+      then
+         goto Done;
+      end if;
+
       --  Nothing at all to do if conversion is to the identical type so remove
       --  the conversion completely, it is useless, except that it may carry
       --  an Assignment_OK attribute, which must be propagated to the operand
@@ -12787,6 +12923,29 @@ package body Exp_Ch4 is
       --  assignment processing.
 
       elsif Is_Record_Type (Target_Type) then
+
+         --  GNAT extension (AI22-0152-1): conversion to null or S, where S
+         --  is a scalar subtype, except for a view conversion that is the
+         --  target of an assignment or an actual of mode out or in out, where
+         --  the value is checked when it is copied (see Exp_Ch6.Expand_
+         --  Actuals). A conversion that is renamed denotes a value.
+
+         if Present (Optional_Scalar_Subtype (Target_Type))
+           and then (not Known_To_Be_Assigned (N)
+                      or else Nkind (Parent (N)) =
+                                N_Object_Renaming_Declaration)
+         then
+            --  The operand is of a type derived from the wrapper: the check
+            --  applies to an operand of type null or T.
+
+            if not Is_Optional_Type (Operand_Type) then
+               Convert_To_And_Rewrite (Base_Type (Target_Type), Operand);
+               Analyze_And_Resolve (Operand, Base_Type (Target_Type));
+               Operand_Type := Etype (Operand);
+            end if;
+
+            Apply_Optional_Subtype_Check (Operand, Target_Type);
+         end if;
 
          --  Ada 2005 (AI-216): Program_Error is raised when converting from
          --  a derived Unchecked_Union type to an unconstrained type that is

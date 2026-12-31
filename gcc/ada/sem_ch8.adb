@@ -491,15 +491,18 @@ package body Sem_Ch8 is
    --  N_Use_Package_Clause nodes and N_Use_Type_Clause nodes.
 
    function Find_Renamed_Entity
-     (N         : Node_Id;
-      Nam       : Node_Id;
-      New_S     : Entity_Id;
-      Is_Actual : Boolean := False) return Entity_Id;
+     (N          : Node_Id;
+      Nam        : Node_Id;
+      New_S      : Entity_Id;
+      Is_Actual  : Boolean := False;
+      Check_Null : Boolean := True) return Entity_Id;
    --  Find the renamed entity that corresponds to the given parameter profile
    --  in a subprogram renaming declaration. The renamed entity may be an
    --  operator, a subprogram, an entry, or a protected operation. Is_Actual
    --  indicates that the renaming is the one generated for an actual subpro-
-   --  gram in an instance, for which special visibility checks apply.
+   --  gram in an instance, for which special visibility checks apply. If the
+   --  profile of the entity differs by null inclusions, this is an error if
+   --  Check_Null is True (GNAT extension, AI22-0152-1).
 
    function Has_Implicit_Character_Literal (N : Node_Id) return Boolean;
    --  Find a type derived from Character or Wide_Character in the prefix of N.
@@ -979,6 +982,11 @@ package body Sem_Ch8 is
       then
          if Present (Subtype_Mark (N)) then
             Find_Type (Subtype_Mark (N));
+
+            if Null_Exclusion_Present (N) then
+               Check_Null_Exclusion_Supported (N, Subtype_Mark (N));
+            end if;
+
             T := Entity (Subtype_Mark (N));
             Analyze (Nam);
 
@@ -2226,6 +2234,12 @@ package body Sem_Ch8 is
            (Renaming : Entity_Id; Renamed : Entity_Id) return Boolean is
          begin
             return Has_Null_Exclusion (Parent (Renaming))
+
+              --  GNAT extension (AI22-0152-1): not null S is a scalar subtype,
+              --  which excludes null, as that of the renamed subprogram.
+
+              and then not (Optional_Objects_Used
+                             and then Is_Scalar_Type (Etype (Renaming)))
               and then
                 not (Has_Null_Exclusion (Parent (Renamed))
                       or else (Can_Never_Be_Null (Etype (Renamed))
@@ -3381,7 +3395,8 @@ package body Sem_Ch8 is
                      Set_Entity (Name (Decl), Empty);
                      Analyze (Name (Decl));
                      Hidden :=
-                       Find_Renamed_Entity (Decl, Name (Decl), New_S, True);
+                       Find_Renamed_Entity
+                         (Decl, Name (Decl), New_S, True, Check_Null => False);
 
                      if Present (Hidden)
                        and then In_Open_Scopes (Scope (Hidden))
@@ -4124,7 +4139,12 @@ package body Sem_Ch8 is
          --  worth mentioning that operators for the type are not declared in
          --  the scope given by the prefix.
 
-         if Nkind (Nam) = N_Expanded_Name
+         --  Nothing to do if Find_Renamed_Entity has rejected null inclusions
+
+         if Optional_Objects_Used and then Error_Posted (Nam) then
+            null;
+
+         elsif Nkind (Nam) = N_Expanded_Name
            and then Nkind (Selector_Name (Nam)) = N_Operator_Symbol
            and then Scope (Entity (Nam)) = Standard_Standard
          then
@@ -4573,6 +4593,10 @@ package body Sem_Ch8 is
       end if;
       E := Base_Type (Entity (Id));
 
+      --  GNAT extension (AI22-0152-1)
+
+      Add_Optional_Use_Clause (N);
+
       --  There are many cases where a use_type_clause may be reanalyzed due to
       --  manipulation of the scope stack so we much guard against those cases
       --  here, otherwise, we must add the new use_type_clause to the previous
@@ -4719,6 +4743,10 @@ package body Sem_Ch8 is
             Form_Num := Form_Num + 1;
 
             if Nkind (Parameter_Type (Param_Spec)) /= N_Access_Definition then
+               if Null_Exclusion_Present (Param_Spec) then
+                  Exclude_Optional_Null (Parameter_Type (Param_Spec));
+               end if;
+
                Find_Type (Parameter_Type (Param_Spec));
 
                --  The profile of the new entity denotes the base type (s) of
@@ -4795,6 +4823,10 @@ package body Sem_Ch8 is
          if Is_Procedure_Attribute_Name (Aname) then
             Error_Msg_N ("attribute can only be renamed as procedure", Nam);
             return;
+         end if;
+
+         if Null_Exclusion_Present (Spec) then
+            Exclude_Optional_Null (Result_Definition (Spec));
          end if;
 
          Find_Type (Result_Definition (Spec));
@@ -5370,7 +5402,7 @@ package body Sem_Ch8 is
       -----------------
 
       function Type_In_Use (T : Entity_Id; P : Entity_Id) return Boolean is
-         BT : constant Entity_Id := Base_Type (T);
+         BT : constant Entity_Id := Base_Type (Type_Without_Null (T));
       begin
          return Scope (BT) = P and then (In_Use (T) or else In_Use (BT));
       end Type_In_Use;
@@ -7832,10 +7864,11 @@ package body Sem_Ch8 is
    -------------------------
 
    function Find_Renamed_Entity
-     (N         : Node_Id;
-      Nam       : Node_Id;
-      New_S     : Entity_Id;
-      Is_Actual : Boolean := False) return Entity_Id
+     (N          : Node_Id;
+      Nam        : Node_Id;
+      New_S      : Entity_Id;
+      Is_Actual  : Boolean := False;
+      Check_Null : Boolean := True) return Entity_Id
    is
       Ind   : Interp_Index;
       I1    : Interp_Index := 0; -- Suppress junk warnings
@@ -7843,6 +7876,12 @@ package body Sem_Ch8 is
       It1   : Interp;
       Old_S : Entity_Id;
       Inst  : Entity_Id;
+
+      function Checked (S : Entity_Id) return Entity_Id;
+      --  Return S, the chosen entity, but Any_Id with an error message if S is
+      --  an operator whose profile does not have the null inclusions of New_S
+      --  (GNAT extension, AI22-0152-1): the predefined operator that it hides
+      --  is not renamed instead.
 
       function Find_Nearer_Entity
         (New_S  : Entity_Id;
@@ -7867,6 +7906,25 @@ package body Sem_Ch8 is
       function Within (Inner, Outer : Entity_Id) return Boolean;
       --  Determine whether a candidate subprogram is defined within the
       --  enclosing instance. If yes, it has precedence over outer candidates.
+
+      -------------
+      -- Checked --
+      -------------
+
+      function Checked (S : Entity_Id) return Entity_Id is
+      begin
+         if S = Any_Id
+           or else not Check_Null
+           or else Entity_Matches_Spec (S, New_S)
+         then
+            return S;
+         end if;
+
+         Error_Msg_Sloc := Sloc (S);
+         Error_Msg_NE
+           ("null inclusion in the profile of & # does not match", Nam, S);
+         return Any_Id;
+      end Checked;
 
       --------------------------
       --  Find_Nearer_Entity  --
@@ -7994,7 +8052,13 @@ package body Sem_Ch8 is
             Btyp := Base_Type (Typ);
 
             if Nkind (Nam) /= N_Expanded_Name then
-               return (In_Open_Scopes (Scope (Btyp))
+
+               --  GNAT extension (AI22-0152-1): null or T cannot be named in
+               --  a use type clause, and the profile of the renaming leaves
+               --  no other interpretation (see Sem_Type.Is_Visible_Operator).
+
+               return (Is_Optional_Type (Btyp)
+                        or else In_Open_Scopes (Scope (Btyp))
                         or else Is_Potentially_Use_Visible (Btyp)
                         or else In_Use (Btyp)
                         or else In_Use (Scope (Btyp)));
@@ -8068,7 +8132,7 @@ package body Sem_Ch8 is
       if Is_Overloaded (Nam) then
          Get_First_Interp (Nam, Ind, It);
          while Present (It.Nam) loop
-            if Entity_Matches_Spec (It.Nam, New_S)
+            if Optional_Entity_Matches_Spec (It.Nam, New_S)
               and then Is_Visible_Operation (It.Nam)
             then
                if Old_S /= Any_Id then
@@ -8096,9 +8160,9 @@ package body Sem_Ch8 is
                                  --  would hide the outer one in the generic.
 
                                  if Old_D > It_D then
-                                    return Old_S;
+                                    return Checked (Old_S);
                                  elsif It_D > Old_D then
-                                    return It.Nam;
+                                    return Checked (It.Nam);
                                  end if;
 
                                  --  Otherwise, if we can determine that one
@@ -8109,15 +8173,15 @@ package body Sem_Ch8 is
                                  N_Ent :=
                                      Find_Nearer_Entity (New_S, Old_S, It.Nam);
                                  if Present (N_Ent) then
-                                    return N_Ent;
+                                    return Checked (N_Ent);
                                  else
-                                    return It.Nam;
+                                    return Checked (It.Nam);
                                  end if;
                               end;
                            end if;
 
                         elsif Within (Old_S, Inst) then
-                           return Old_S;
+                           return Checked (Old_S);
 
                         else
                            return Report_Overload;
@@ -8151,6 +8215,16 @@ package body Sem_Ch8 is
             Get_Next_Interp (Ind, It);
          end loop;
 
+         --  GNAT extension (AI22-0152-1): homographs that differ by null
+
+         if Old_S /= Any_Id
+           and then No (Enclosing_Instance)
+           and then Optional_Ambiguous_Name (Nam, Old_S)
+         then
+            return Report_Overload;
+         end if;
+
+         Old_S := Checked (Old_S);
          Set_Entity (Nam, Old_S);
 
          if Old_S /= Any_Id then
@@ -8662,7 +8736,17 @@ package body Sem_Ch8 is
             --  a component of that name exists, and decorate the node
             --  accordingly.
 
-            elsif Inside_A_Generic
+            --  GNAT extension (AI22-0152-1): likewise for an optional subtype
+            --  in pragma Predicate, whose expression is analyzed at the freeze
+            --  point before its predicate function is built. The component is
+            --  that of an implicit conversion to the type of the values.
+
+            elsif (Inside_A_Generic
+                    or else (Optional_Objects_Used
+                              and then Is_Entity_Name (P)
+                              and then Is_Type (Entity (P))
+                              and then Is_Optional_Type
+                                         (Base_Type (Entity (P)))))
               and then Is_Entity_Name (P)
               and then Is_Current_Instance (P)
             then
@@ -8670,7 +8754,11 @@ package body Sem_Ch8 is
                   Comp : Entity_Id;
 
                begin
-                  Comp := First_Entity (Entity (P));
+                  Comp :=
+                    First_Entity
+                      (if Is_Optional_Wrapper (Base_Type (Entity (P)))
+                       then Optional_Designated_Type (Entity (P))
+                       else Entity (P));
                   while Present (Comp) loop
                      if Chars (Comp) = Chars (Selector_Name (N)) then
                         Set_Entity (N, Comp);
@@ -8906,9 +8994,15 @@ package body Sem_Ch8 is
                  and then not Is_Scalar_Type (Typ)
                  and then not Is_Generic_Type (Typ)
                then
-                  Error_Msg_N
-                    ("prefix of Base attribute must be scalar type",
-                      Prefix (N));
+                  if Present (Declared_Optional_Type (Typ)) then
+                     Error_Msg_N
+                       ("Base attribute is not yet supported for a type that "
+                        & "includes null", Prefix (N));
+                  else
+                     Error_Msg_N
+                       ("prefix of Base attribute must be scalar type",
+                         Prefix (N));
+                  end if;
 
                elsif Warn_On_Redundant_Constructs
                  and then Base_Type (Typ) = Typ
@@ -10406,6 +10500,7 @@ package body Sem_Ch8 is
             if Check_Unreferenced
               and then Comes_From_Source (Curr)
               and then not Is_Effective_Use_Clause (Curr)
+              and then not Has_Effective_Optional_Use (Curr)
               and then not In_Instance
               and then not In_Inlined_Body
             then
@@ -10836,7 +10931,7 @@ package body Sem_Ch8 is
             if Is_Immediately_Visible (Prev)
               and then (not Is_Overloadable (Prev)
                          or else not Is_Overloadable (Id)
-                         or else Type_Conformant (Id, Prev))
+                         or else Are_Homographs (Id, Prev))
             then
                if No (Current_Instance) then
 
@@ -10900,12 +10995,16 @@ package body Sem_Ch8 is
             --  and divide) apply to universal types and do not hide anything.
 
             elsif Ekind (Prev) = E_Operator
-              and then Operator_Matches_Spec (Prev, Id)
+              and then Operator_Matches_Spec (Prev, Id, Ignore_Null => True)
               and then In_Open_Scopes
-                         (Scope (Base_Type (Etype (First_Formal (Id)))))
+                         (Scope
+                           (Base_Type
+                             (Type_Without_Null (Etype (First_Formal (Id))))))
               and then (No (Next_Formal (First_Formal (Id)))
-                         or else Etype (First_Formal (Id)) =
-                                 Etype (Next_Formal (First_Formal (Id)))
+                         or else Type_Without_Null
+                                   (Etype (First_Formal (Id))) =
+                                 Type_Without_Null
+                                   (Etype (Next_Formal (First_Formal (Id))))
                          or else Chars (Prev) = Name_Op_Expon)
             then
                goto Next_Usable_Entity;
@@ -11173,6 +11272,24 @@ package body Sem_Ch8 is
 
          else
             Op_List := Collect_Primitive_Operations (T);
+
+            --  GNAT extension (AI22-0152-1): the operations of null or T are
+            --  operations of the type of T.
+
+            if Optional_Objects_Used
+              and then Present (Optional_Wrapper (First_Subtype (T)))
+            then
+               Op_List := New_Copy_Elist (Op_List);
+               Elmt :=
+                 First_Elmt
+                   (Collect_Primitive_Operations
+                     (Optional_Wrapper (First_Subtype (T))));
+               while Present (Elmt) loop
+                  Append_Elmt (Node (Elmt), Op_List);
+                  Next_Elmt (Elmt);
+               end loop;
+            end if;
+
             Elmt := First_Elmt (Op_List);
             while Present (Elmt) loop
                if (Nkind (Node (Elmt)) = N_Defining_Operator_Symbol
@@ -11226,6 +11343,11 @@ package body Sem_Ch8 is
         and then not Spec_Reloaded_For_Body
         and then not In_Instance
         and then not In_Inlined_Body
+
+        --  Nor for a clause made by Add_Optional_Use_Clause
+
+        and then (Comes_From_Source (Parent (Id))
+                   or else not Optional_Objects_Used)
       then
          --  The type already has a use clause
 

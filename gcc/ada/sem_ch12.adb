@@ -3388,7 +3388,13 @@ package body Sem_Ch12 is
          --  Verify that there is no redundant null exclusion
 
          if Null_Exclusion_Present (N) then
-            if not Is_Access_Type (T) then
+            Check_Null_Exclusion_Supported (N, Subtype_Mark (N));
+            T := Entity (Subtype_Mark (N));
+
+            if not Null_Exclusion_Present (N) then
+               null;
+
+            elsif not Is_Access_Type (T) then
                Error_Msg_N
                  ("null exclusion can only apply to an access type", N);
 
@@ -4217,7 +4223,7 @@ package body Sem_Ch12 is
                Subp := Any_Id;
                Get_First_Interp (Def, I, It);
                while Present (It.Nam) loop
-                  if Entity_Matches_Spec (It.Nam, Nam) then
+                  if Optional_Entity_Matches_Spec (It.Nam, Nam) then
                      if Subp /= Any_Id then
                         It1 := Disambiguate (Def, I1, I, Etype (Subp));
 
@@ -4248,6 +4254,12 @@ package body Sem_Ch12 is
 
                if Subp = Nam then
                   Error_Msg_N ("premature usage of formal subprogram", Def);
+
+               elsif not Entity_Matches_Spec (Subp, Nam) then
+                  Error_Msg_Sloc := Sloc (Subp);
+                  Error_Msg_NE
+                    ("null inclusion in the profile of & # does not match",
+                     Def, Subp);
 
                elsif Ekind (Subp) /= E_Operator then
                   Check_Mode_Conformant (Subp, Nam);
@@ -4748,6 +4760,12 @@ package body Sem_Ch12 is
             end if;
 
          else
+            --  GNAT extension (AI22-0152-1): see Sem_Ch6.Analyze_Return_Type
+
+            if Null_Exclusion_Present (Spec) then
+               Exclude_Optional_Null (Result_Definition (Spec));
+            end if;
+
             Find_Type (Result_Definition (Spec));
             Typ := Entity (Result_Definition (Spec));
 
@@ -18398,6 +18416,15 @@ package body Sem_Ch12 is
 
          procedure Save_References_In_Operator (N : Node_Id) is
          begin
+            --  GNAT extension (AI22-0152-1): see Save_References_In_Identifier
+
+            while Present
+                    (Optional_Rewritten_Operand (Get_Associated_Node (N)))
+            loop
+               Set_Associated_Node
+                 (N, Optional_Rewritten_Operand (Get_Associated_Node (N)));
+            end loop;
+
             N2 := Get_Associated_Node (N);
 
             --  The node did not undergo a transformation
@@ -18411,14 +18438,18 @@ package body Sem_Ch12 is
                end if;
 
                --  GNAT extension (AI22-0152-1): an operand that is an
-               --  optional object was qualified by its designated type
-               --  (see Optional_Objects.Retry_Optional_Operator), which is
-               --  done again in the instance: the operator is resolved
-               --  again there.
+               --  optional object was qualified by its designated type, or
+               --  the operator is the equality of an optional object and of
+               --  a value (see Optional_Objects.Retry_Optional_Operator),
+               --  which is done again in the instance: the operator is
+               --  resolved again there.
 
                if Optional_Objects_Used
                  and then
-                   ((Nkind (N2) in N_Binary_Op
+                   ((Nkind (N2) in N_Op_Eq | N_Op_Ne
+                      and then Is_Mixed_Optional_Equality (N2))
+                    or else
+                    (Nkind (N2) in N_Binary_Op
                       and then Nkind (Left_Opnd (N2)) =
                                  N_Qualified_Expression
                       and then Present

@@ -445,12 +445,14 @@ package body Sem_Ch5 is
       Analyze (Lhs);
 
       --  Ensure that we never do an assignment on a variable marked as
-      --  Is_Safe_To_Reevaluate.
+      --  Is_Safe_To_Reevaluate, except for the only assignment to a copy of an
+      --  optional value (see Optional_Objects.Apply_Boxed_Subtype_Check).
 
       pragma Assert
         (not Is_Entity_Name (Lhs)
           or else Ekind (Entity (Lhs)) /= E_Variable
-          or else not Is_Safe_To_Reevaluate (Entity (Lhs)));
+          or else not Is_Safe_To_Reevaluate (Entity (Lhs))
+          or else Is_Optional_Wrapper (Etype (Entity (Lhs))));
 
       --  Start type analysis for assignment
 
@@ -1633,7 +1635,8 @@ package body Sem_Ch5 is
       --  the type of the selecting expression is not discrete).
 
       elsif All_Extensions_Allowed
-         and then not Is_Discrete_Type (Etype (Exp))
+         and then not Is_Discrete_Type
+                        (Operand_Type_Without_Null (Etype (Exp)))
       then
          Resolve (Exp, Etype (Exp));
          Exp_Type := Etype (Exp);
@@ -1642,7 +1645,7 @@ package body Sem_Ch5 is
          --  GNAT extension (AI22-0152-1): null as a case choice is not
          --  supported yet, nor are patterns for the designated value.
 
-         if Is_Optional_Wrapper (Exp_Type) then
+         if Is_Optional_Type (Exp_Type) then
             Error_Msg_N
               ("case on an optional object is not yet supported", Exp);
             return;

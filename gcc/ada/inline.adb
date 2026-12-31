@@ -39,6 +39,7 @@ with Lib;            use Lib;
 with Namet;          use Namet;
 with Nmake;          use Nmake;
 with Nlists;         use Nlists;
+with Optional_Objects; use Optional_Objects;
 with Output;         use Output;
 with Sem_Aux;        use Sem_Aux;
 with Sem_Ch8;        use Sem_Ch8;
@@ -1091,6 +1092,11 @@ package body Inline is
       --  If the body of the subprogram includes a call that returns an
       --  unconstrained type, the secondary stack is involved, and it is
       --  not worth inlining.
+
+      function Uses_Optional_Object return Boolean;
+      --  True if the profile or the body of the subprogram, which has been
+      --  analyzed, contains an optional object (GNAT extension, AI22-0152-1)
+
       -------------------------
       -- Has_Extended_Return --
       -------------------------
@@ -1194,6 +1200,41 @@ package body Inline is
       begin
          return Check_Calls (Bod) = Abandon;
       end Uses_Secondary_Stack;
+
+      --------------------------
+      -- Uses_Optional_Object --
+      --------------------------
+
+      function Uses_Optional_Object return Boolean is
+         function Is_Optional (T : Entity_Id) return Boolean is
+           (Present (T) and then Is_Optional_Type (Base_Type (T)));
+
+         function Check_Node (N : Node_Id) return Traverse_Result is
+           (if Nkind (N) in N_Has_Etype and then Is_Optional (Etype (N))
+            then Abandon
+            else OK);
+         --  Look for an expression that is an optional object
+
+         function Check_Nodes is new Traverse_Func (Check_Node);
+
+         Formal : Entity_Id;
+
+      begin
+         if Is_Optional (Etype (Spec_Id)) then
+            return True;
+         end if;
+
+         Formal := First_Formal (Spec_Id);
+         while Present (Formal) loop
+            if Is_Optional (Etype (Formal)) then
+               return True;
+            end if;
+
+            Next_Formal (Formal);
+         end loop;
+
+         return Check_Nodes (Body_To_Analyze) = Abandon;
+      end Uses_Optional_Object;
 
    --  Start of processing for Build_Body_To_Inline
 
@@ -1331,6 +1372,22 @@ package body Inline is
 
       if In_Instance and then Scope (Current_Scope) /= Standard_Standard then
          Restore_Env;
+      end if;
+
+      --  GNAT extension (AI22-0152-1): the implicit conversions of optional
+      --  objects depend on the types that the expressions have here, which are
+      --  not those of the actuals that would replace the formals. The back end
+      --  can still inline the call, so this is not an error for a subprogram
+      --  with pragma Inline_Always.
+
+      if Optional_Objects_Used and then Uses_Optional_Object then
+         if Ineffective_Inline_Warnings then
+            Error_Msg_NE
+              ("cannot inline & in the front end (optional object)?p?",
+               N, Spec_Id);
+         end if;
+
+         return;
       end if;
 
       --  Functions that return unconstrained composite types require

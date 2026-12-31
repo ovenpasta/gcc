@@ -40,6 +40,7 @@ with Namet;          use Namet;
 with Nmake;          use Nmake;
 with Nlists;         use Nlists;
 with Opt;            use Opt;
+with Optional_Objects; use Optional_Objects;
 with Par_SCO;        use Par_SCO;
 with Rtsfind;        use Rtsfind;
 with Sem;            use Sem;
@@ -1343,6 +1344,12 @@ package body Sem_Eval is
                   return GE;
                end if;
             end;
+
+         --  GNAT extension (AI22-0152-1): after an error on its declaration, a
+         --  constant of an optional type may have the unconverted value null.
+
+         elsif Is_Record_Type (Ltyp) then
+            return Unknown;
 
          --  For string types, we have two string literals and we proceed to
          --  compare them using the Ada style dictionary string comparison.
@@ -3296,9 +3303,50 @@ package body Sem_Eval is
       Operand     : constant Node_Id   := Expression (N);
       Target_Type : constant Entity_Id := Entity (Subtype_Mark (N));
 
+      function Belongs_To_Target return Boolean;
+      --  True if the value of the operand, which is known at compile time, is
+      --  in the range of the scalar subtype Target_Type and satisfies its
+      --  static predicate, if any.
+
+      -----------------------
+      -- Belongs_To_Target --
+      -----------------------
+
+      function Belongs_To_Target return Boolean is
+      begin
+         if not Is_In_Range (Operand, Target_Type) then
+            return False;
+
+         --  In the preanalysis of a default expression or of an expression
+         --  function, the predicate may not be known yet: do not fold, for the
+         --  warnings of the analysis that follows.
+
+         elsif not Has_Static_Predicate (Target_Type) then
+            return
+              not Has_Predicates (Target_Type)
+                or else Present (Predicate_Function (Target_Type));
+
+         elsif Is_Real_Type (Target_Type) then
+            return
+              Real_Or_String_Static_Predicate_Matches
+                (Val =>
+                   Make_Real_Literal (Sloc (Operand), Expr_Value_R (Operand)),
+                 Typ => Target_Type);
+
+         else
+            return
+              Choices_Match
+                (Operand, Static_Discrete_Predicate (Target_Type)) = Match;
+         end if;
+      end Belongs_To_Target;
+
+      --  Local variables
+
       Stat : Boolean;
       Fold : Boolean;
       Hex  : Boolean;
+
+   --  Start of processing for Eval_Qualified_Expression
 
    begin
       --  Can only fold if target is string or scalar and subtype is static.
@@ -3342,6 +3390,24 @@ package body Sem_Eval is
 
       elsif not Is_OK_Static_Subtype (Target_Type) then
          Set_Raises_Constraint_Error (N);
+         return;
+
+      --  GNAT extension (AI22-0152-1): the conversion of a value to null or S.
+      --  In the source, there is no qualified expression but an expression
+      --  whose expected type is optional: a value that does not belong to S is
+      --  legal, and raises Constraint_Error or Assertion_Error. As above, the
+      --  context of the operand is not static.
+
+      elsif Is_Converted_Optional_Value (N)
+        and then not Belongs_To_Target
+      then
+         Set_Is_Static_Expression (N, False);
+         Check_Non_Static_Context (Operand);
+
+         if Nkind (Operand) = N_Raise_Constraint_Error then
+            Set_Raises_Constraint_Error (N);
+         end if;
+
          return;
       end if;
 
@@ -3844,6 +3910,15 @@ package body Sem_Eval is
       Nam  : Name_Id;
 
    begin
+      --  GNAT extension (AI22-0152-1): the value of a scalar optional is not
+      --  static, even that of S'(1), S being null or T. The literal would be
+      --  static, and an out-of-range value then illegal in a conversion,
+      --  instead of raising Constraint_Error.
+
+      if Is_Inline_Value (N) then
+         return;
+      end if;
+
       --  If an attribute reference or a LHS, nothing to do.
       --  Also do not fold if N is an [in] out subprogram parameter.
       --  Fold will perform the other relevant tests.
@@ -6598,6 +6673,16 @@ package body Sem_Eval is
       if T1 = T2 then
          return True;
 
+      --  GNAT extension (AI22-0152-1): null or S1 and null or S2, where S1 and
+      --  S2 are subtypes (see Optional_Objects), as S1 and S2
+
+      elsif Have_Value_Subtypes (T1, T2) then
+         return Base_Type (T1) = Base_Type (T2)
+           and then Subtypes_Statically_Compatible
+                      (Optional_Value_Subtype (T1),
+                       Optional_Value_Subtype (T2),
+                       Formal_Derived_Matching);
+
       --  Not compatible if predicates are not compatible
 
       elsif not Predicates_Compatible (T1, T2) then
@@ -6709,6 +6794,17 @@ package body Sem_Eval is
 
       if T1 = T2 then
          return True;
+
+      --  GNAT extension (AI22-0152-1): null or S1 and null or S2, where S1 and
+      --  S2 are subtypes (see Optional_Objects), as S1 and S2
+
+      elsif Have_Value_Subtypes (T1, T2) then
+         return Base_Type (T1) = Base_Type (T2)
+           and then Subtypes_Statically_Match
+                      (Optional_Value_Subtype (T1),
+                       Optional_Value_Subtype (T2),
+                       Formal_Derived_Matching)
+           and then Same_Optional_Predicates (T1, T2);
 
       --  No match if sizes different (from use of 'Object_Size). This test
       --  is excluded if Formal_Derived_Matching is True, as the base types
@@ -7231,6 +7327,12 @@ package body Sem_Eval is
       Fold     : out Boolean;
       CRT_Safe : Boolean := False)
    is
+      function Can_Be_Ignored (Op : Node_Id) return Boolean is
+        (Side_Effect_Free (Op) and then not Has_Inline_Value (Op));
+      --  True if operand Op need not be evaluated. This is not the case of the
+      --  value of a scalar optional, which raises Constraint_Error if it is
+      --  null (GNAT extension, AI22-0152-1).
+
       Rstat : constant Boolean := Is_Static_Expression (Op1)
                                     and then
                                   Is_Static_Expression (Op2);
@@ -7313,10 +7415,10 @@ package body Sem_Eval is
                   Fold :=
                     (Compile_Time_Known_Value (Op1)
                        and then Is_False (Expr_Value (Op1))
-                       and then Side_Effect_Free (Op2))
+                       and then Can_Be_Ignored (Op2))
                       or else (Compile_Time_Known_Value (Op2)
                                 and then Is_False (Expr_Value (Op2))
-                                and then Side_Effect_Free (Op1));
+                                and then Can_Be_Ignored (Op1));
 
                when N_Op_Or =>
 
@@ -7325,10 +7427,10 @@ package body Sem_Eval is
                   Fold :=
                     (Compile_Time_Known_Value (Op1)
                        and then Is_True (Expr_Value (Op1))
-                       and then Side_Effect_Free (Op2))
+                       and then Can_Be_Ignored (Op2))
                       or else (Compile_Time_Known_Value (Op2)
                                 and then Is_True (Expr_Value (Op2))
-                                and then Side_Effect_Free (Op1));
+                                and then Can_Be_Ignored (Op1));
 
                when others => null;
             end case;

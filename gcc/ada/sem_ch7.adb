@@ -47,6 +47,7 @@ with Namet;          use Namet;
 with Nmake;          use Nmake;
 with Nlists;         use Nlists;
 with Opt;            use Opt;
+with Optional_Objects; use Optional_Objects;
 with Output;         use Output;
 with Rtsfind;        use Rtsfind;
 with Sem;            use Sem;
@@ -2156,13 +2157,19 @@ package body Sem_Ch7 is
          --  type, but the operation mentions the first subtype, so check the
          --  signature against the base type.
 
-         if Base_Type (Etype (S)) = Base_Type (T) then
+         --  GNAT extension (AI22-0152-1): or null or T
+
+         if Base_Type (Etype (S)) = Base_Type (T)
+           or else Is_Optional_Primitive_Of (T, S, S)
+         then
             return True;
 
          else
             Formal := First_Formal (S);
             while Present (Formal) loop
-               if Base_Type (Etype (Formal)) = Base_Type (T) then
+               if Base_Type (Etype (Formal)) = Base_Type (T)
+                 or else Is_Optional_Primitive_Of (T, Formal, S)
+               then
                   return True;
                end if;
 
@@ -2195,7 +2202,13 @@ package body Sem_Ch7 is
          --  operations that now need to be made visible. Ditto if the entity
          --  is a formal derived type in a child unit.
 
-         if ((Is_Derived_Type (E) and then not Is_Private_Type (E))
+         --  GNAT extension (AI22-0152-1): a type derived from a private type
+         --  that includes null in its full view stays private.
+
+         if ((Is_Derived_Type (E)
+               and then (not Is_Private_Type (E)
+                          or else Is_Inline_Optional
+                                    (Implementation_Base_Type (E))))
                or else
                  (Nkind (Parent (E)) = N_Private_Extension_Declaration
                    and then Is_Generic_Type (E)))
@@ -2350,6 +2363,17 @@ package body Sem_Ch7 is
                     and then Is_Primitive_Of (E, Prim_Op)
                   then
                      Derive_Subprogram (New_Op, Alias (Prim_Op), E, Etype (E));
+
+                     --  GNAT extension (AI22-0152-1): the base type of a
+                     --  constrained array type has no declaration, which is
+                     --  needed to freeze a profile with null or E.
+
+                     if Optional_Objects_Used
+                       and then No (Parent (New_Op))
+                       and then Has_Inherited_Optional (New_Op)
+                     then
+                        Set_Parent (New_Op, Parent (First_Subtype (E)));
+                     end if;
                   end if;
 
                   Next_Entity (Prim_Op);
@@ -2359,8 +2383,13 @@ package body Sem_Ch7 is
                   --  a derived scalar type). Further declarations cannot
                   --  include inherited operations of the type.
 
+                  --  GNAT extension (AI22-0152-1): if they are derived for
+                  --  null or E, they come after the declaration of that type.
+
                   exit when Present (Prim_Op)
-                    and then not Is_Overloadable (Prim_Op);
+                    and then not Is_Overloadable (Prim_Op)
+                    and then not (Optional_Objects_Used
+                                   and then Is_Deferred_Derivation (E));
                end loop;
             end if;
          end if;
@@ -3091,7 +3120,10 @@ package body Sem_Ch7 is
       -----------------
 
       function Type_In_Use (T : Entity_Id) return Boolean is
-         BT : constant Entity_Id := Base_Type (T);
+         BT : constant Entity_Id := Base_Type (Type_Without_Null (T));
+         --  The operations of null or T are operations of the type of T (GNAT
+         --  extension, AI22-0152-1), also for a use type clause.
+
       begin
          return Scope (BT) = P and then (In_Use (T) or else In_Use (BT));
       end Type_In_Use;
@@ -3110,10 +3142,16 @@ package body Sem_Ch7 is
          ---------------------
 
          function Type_In_Use_All (T : Entity_Id) return Boolean is
+            Clause : constant Node_Id :=
+                       Current_Use_Clause
+                         (if Is_Optional_Type (T) and then not In_Use (T)
+                          then Base_Type (Optional_Value_Type (T))
+                          else T);
+
          begin
             return Type_In_Use (T)
-              and then Nkind (Current_Use_Clause (T)) = N_Use_Type_Clause
-              and then All_Present (Current_Use_Clause (T));
+              and then Nkind (Clause) = N_Use_Type_Clause
+              and then All_Present (Clause);
          end Type_In_Use_All;
 
          --  Local variables

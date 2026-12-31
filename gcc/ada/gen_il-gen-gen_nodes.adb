@@ -246,12 +246,14 @@ begin -- Gen_IL.Gen.Gen_Nodes
    Ab (N_Op_Compare, N_Op_Boolean,
        (Sm (Compare_Type, Node_Id)));
 
-   Cc (N_Op_Eq, N_Op_Compare);
+   Cc (N_Op_Eq, N_Op_Compare,
+       (Sm (Is_Mixed_Optional_Equality, Flag)));
    Cc (N_Op_Ge, N_Op_Compare);
    Cc (N_Op_Gt, N_Op_Compare);
    Cc (N_Op_Le, N_Op_Compare);
    Cc (N_Op_Lt, N_Op_Compare);
-   Cc (N_Op_Ne, N_Op_Compare);
+   Cc (N_Op_Ne, N_Op_Compare,
+       (Sm (Is_Mixed_Optional_Equality, Flag)));
 
    Cc (N_Op_Or, N_Op_Boolean,
        (Sm (Do_Length_Check, Flag)));
@@ -459,6 +461,7 @@ begin -- Gen_IL.Gen.Gen_Nodes
         Sm (Atomic_Sync_Required, Flag),
         Sm (Entity_Or_Associated_Node, Node_Id), -- just Associated_Node
         Sm (Do_Discriminant_Check, Flag),
+        Sm (Do_Optional_Value_Check, Flag),
         Sm (Is_In_Discriminant_Check, Flag),
         Sm (Is_Prefixed_Call, Flag)));
 
@@ -542,6 +545,7 @@ begin -- Gen_IL.Gen.Gen_Nodes
    Cc (N_Full_Type_Declaration, N_Declaration,
        (Sy (Defining_Identifier, Node_Id),
         Sy (Discriminant_Specifications, List_Id, Default_No_List),
+        Sy (Null_Inclusion_Present, Flag, Default_False),
         Sy (Type_Definition, Node_Id),
         Sy (Aspect_Specifications, List_Id, Default_No_List),
         Sm (Discr_Check_Funcs_Built, Flag)));

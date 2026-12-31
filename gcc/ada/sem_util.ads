@@ -526,11 +526,17 @@ package Sem_Util is
    --  Collect all the parents of Typ. Use_Full_View is used to collect them
    --  using the full-view of private parents (if available).
 
-   function Collect_Primitive_Operations (T : Entity_Id) return Elist_Id;
+   function Collect_Primitive_Operations
+     (T          : Entity_Id;
+      Both_Views : Boolean := False) return Elist_Id;
    --  Called upon type derivation and extension. We scan the declarative part
    --  in which the type appears, and collect subprograms that have one
    --  subsidiary subtype of the type. These subprograms can only appear after
    --  the type itself.
+   --
+   --  GNAT extension (AI22-0152-1): if Both_Views is True, also collect the
+   --  subprograms whose only subsidiary subtypes are null or T (ignored for
+   --  a tagged type).
 
    function Compile_Time_Constraint_Error
      (N         : Node_Id;

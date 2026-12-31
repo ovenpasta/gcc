@@ -44,6 +44,7 @@ with Lib;            use Lib;
 with Nlists;         use Nlists;
 with Nmake;          use Nmake;
 with Opt;            use Opt;
+with Optional_Objects; use Optional_Objects;
 with Restrict;       use Restrict;
 with Rident;         use Rident;
 with Sem;            use Sem;
@@ -2944,7 +2945,8 @@ package body Exp_Util is
            (Indices     : List_Id;
             Comp_Checks : in out List_Id)
          is
-            Proc_Id : Entity_Id;
+            Opt_Check : Node_Id;
+            Proc_Id   : Entity_Id;
 
          begin
             if Has_Invariants (Comp_Typ) then
@@ -2982,6 +2984,26 @@ package body Exp_Util is
                              Prefix      => New_Occurrence_Of (Obj_Id, Loc),
                              Expressions => New_Copy_List (Indices)))));
                   end if;
+               end if;
+
+               Produced_Check := True;
+
+            --  GNAT extension (AI22-0152-1): check the value of an optional
+            --  component, if it is not null.
+
+            elsif Optional_Objects_Used
+              and then not GNATprove_Mode
+              and then Has_Optional_Invariants (Comp_Typ)
+            then
+               Opt_Check :=
+                 Make_Optional_Invariant_Check
+                   (Make_Indexed_Component (Loc,
+                      Prefix      => New_Occurrence_Of (Obj_Id, Loc),
+                      Expressions => New_Copy_List (Indices)),
+                    Comp_Typ);
+
+               if Present (Opt_Check) then
+                  Append_New_To (Comp_Checks, Opt_Check);
                end if;
 
                Produced_Check := True;
@@ -3481,6 +3503,13 @@ package body Exp_Util is
                Set_Parent (Expr, Parent (Prag_Expr));
                Preanalyze_And_Resolve_Assert_Expression (Expr, Any_Boolean);
 
+               --  GNAT extension (AI22-0152-1): the current instance is not
+               --  convertible to null or T in a class-wide invariant.
+
+               if Optional_Objects_Used and then Class_Present (Prag) then
+                  Check_Class_Wide_Conversions (Expr, T);
+               end if;
+
                --  Save a copy of the expression when T is tagged to detect
                --  errors and capture the visibility of the proper package part
                --  for the generation of inherited type invariants.
@@ -3626,8 +3655,9 @@ package body Exp_Util is
            (Comp_Id     : Entity_Id;
             Comp_Checks : in out List_Id)
          is
-            Comp_Typ : constant Entity_Id := Etype (Comp_Id);
-            Proc_Id  : Entity_Id;
+            Comp_Typ  : constant Entity_Id := Etype (Comp_Id);
+            Opt_Check : Node_Id;
+            Proc_Id   : Entity_Id;
 
             Produced_Component_Check : Boolean := False;
             --  This flag tracks whether the component has produced at least
@@ -3695,6 +3725,29 @@ package body Exp_Util is
                              Selector_Name =>
                                New_Occurrence_Of (Comp_Id, Loc)))));
                   end if;
+               end if;
+
+               Produced_Check           := True;
+               Produced_Component_Check := True;
+
+            --  GNAT extension (AI22-0152-1): check the value of an optional
+            --  component, if it is not null.
+
+            elsif Optional_Objects_Used
+              and then not GNATprove_Mode
+              and then Has_Optional_Invariants (Comp_Typ)
+            then
+               Opt_Check :=
+                 Make_Optional_Invariant_Check
+                   (Make_Selected_Component (Loc,
+                      Prefix        =>
+                        Unchecked_Convert_To
+                          (T, New_Occurrence_Of (Obj_Id, Loc)),
+                      Selector_Name => New_Occurrence_Of (Comp_Id, Loc)),
+                    Comp_Typ);
+
+               if Present (Opt_Check) then
+                  Append_New_To (Comp_Checks, Opt_Check);
                end if;
 
                Produced_Check           := True;
@@ -15171,7 +15224,13 @@ package body Exp_Util is
          --  expressions coming from source.
 
          if Is_Init_Proc (S) then
-            return Comes_From_Source (N);
+            return Comes_From_Source (N)
+
+              --  GNAT extension (AI22-0152-1): a value or null converted to an
+              --  optional subtype.
+
+              or else (Nkind (N) = N_Aggregate
+                        and then Is_Inline_Optional (Base_Type (Etype (N))));
 
          elsif Get_TSS_Name (S) /= TSS_Null
            and then not Is_Predicate_Function (S)

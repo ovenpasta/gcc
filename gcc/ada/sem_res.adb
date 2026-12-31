@@ -338,6 +338,20 @@ package body Sem_Res is
    --  exists, replace literal with a call to the corresponding function and
    --  return True, return false otherwise.
 
+   procedure Select_Optional_Operator (N : Node_Id; Typ : Entity_Id);
+   --  GNAT extension (AI22-0152-1): N is an operator, or the call of one,
+   --  expected to be of type Typ. If N is overloaded, its interpretations have
+   --  types without null, whatever Typ is. If a user-defined operator applies,
+   --  keep only the interpretation that the context selects, with its real
+   --  type. An ambiguity is reported.
+
+   procedure Prepare_Optional_Conversion (N : Node_Id);
+   --  N is a type conversion, about to be resolved. If its target type and its
+   --  operand are scalar optionals (null or T, a GNAT extension) or one is and
+   --  the other is scalar, select the interpretation of the operand, and make
+   --  the scalar conversion explicit (see Optional_Objects.Convert_Scalar_
+   --  Optional_Operand).
+
    function Unique_Fixed_Point_Type (N : Node_Id) return Entity_Id;
    --  A universal_fixed expression in an universal context is unambiguous if
    --  there is only one applicable fixed point type. Determining whether there
@@ -879,6 +893,7 @@ package body Sem_Res is
    begin
       if Comes_From_Source (N)
         and then not Is_Visible_Operator (Original_Node (N), T)
+        and then not Is_Optional_Type (T)
         and then not Error_Posted (N)
       then
          Error_Msg_NE -- CODEFIX
@@ -1734,6 +1749,18 @@ package body Sem_Res is
          Act1 := Right_Opnd (Op_Node);
       end if;
 
+      --  GNAT extension (AI22-0152-1): the type of the operands is that of
+      --  their values
+
+      if Optional_Objects_Used then
+         if Ekind (Op_Id) = E_Function then
+            Qualify_Intrinsic_Operands (Op_Node, Op_Id);
+
+         elsif Op_Name not in Name_Op_Concat | Name_Op_Eq | Name_Op_Ne then
+            Resolve_Optional_Operands (Op_Node);
+         end if;
+      end if;
+
       --  If the operator is denoted by an expanded name, and the prefix is
       --  not Standard, but the operator is a predefined one whose scope is
       --  Standard, then this is an implicit_operator, inserted as an
@@ -2083,6 +2110,53 @@ package body Sem_Res is
          return IBT;
       end if;
    end Original_Implementation_Base_Type;
+
+   ---------------------------------
+   -- Prepare_Optional_Conversion --
+   ---------------------------------
+
+   procedure Prepare_Optional_Conversion (N : Node_Id) is
+      Operand : constant Node_Id   := Expression (N);
+      Typ     : constant Entity_Id := Etype (N);
+
+      Found : Boolean;
+      I     : Interp_Index;
+      It    : Interp;
+
+   begin
+      if Conversion_OK (N)
+        or else not (Is_Scalar_Type (Typ) or else Is_Inline_Optional (Typ))
+      then
+         return;
+      end if;
+
+      Check_Parameterless_Call (Operand);
+
+      --  As for any conversion, the context does not help to choose between
+      --  several interpretations of the operand.
+
+      if Is_Overloaded (Operand) then
+         Found := Is_Inline_Optional (Typ);
+
+         if not Found then
+            Get_First_Interp (Operand, I, It);
+            while Present (It.Typ) loop
+               if Is_Inline_Optional (It.Typ) then
+                  Found := True;
+                  exit;
+               end if;
+
+               Get_Next_Interp (I, It);
+            end loop;
+         end if;
+
+         if not Found or else Is_Ambiguous_Operand (Operand) then
+            return;
+         end if;
+      end if;
+
+      Convert_Scalar_Optional_Operand (N);
+   end Prepare_Optional_Conversion;
 
    ----------------------------
    -- Preanalyze_And_Resolve --
@@ -2556,6 +2630,28 @@ package body Sem_Res is
       --  Return if already analyzed
 
       if Analyzed (N) then
+
+         --  GNAT extension (AI22-0152-1): some expressions, attributes in
+         --  particular, are resolved during their analysis, with a type that
+         --  does not depend on the context. The implicit conversion to or
+         --  from an optional wrapper type is still to be applied, as below.
+         --  A value of another type is an error here: it would be taken for
+         --  a value of the wrapper type.
+
+         if Optional_Objects_Used then
+            if Optional_Conversion_OK (Typ, N) then
+               Resolve_Optional_Conversion (N, Typ);
+
+            elsif Present (Typ)
+              and then Is_Optional_Type (Typ)
+              and then not Is_Optional_Type (Etype (N))
+              and then Etype (N) not in Any_Type | Universal_Access
+              and then not Is_Actual_Out_Or_In_Out_Parameter (N)
+            then
+               Wrong_Type (N, Typ);
+            end if;
+         end if;
+
          Debug_A_Exit ("resolving  ", N, "  (done, already analyzed)");
          Analyze_Dimension (N);
          return;
@@ -2567,12 +2663,20 @@ package body Sem_Res is
          Debug_A_Exit ("resolving  ", N, "  (done, Etype = Any_Type)");
          return;
 
+      --  GNAT extension (AI22-0152-1): O'(...), where O includes null, is
+      --  converted to the subtype that is expected here
+
+      elsif Nkind (N) = N_Qualified_Expression
+        and then Is_Optional_Wrapper (Typ)
+      then
+         Convert_Qualified_Optional (N, Typ);
+
       --  GNAT extension (AI22-0152-1): an aggregate whose expected type is
       --  an optional wrapper type is an aggregate of the designated type,
       --  which is allocated. The aggregates of the wrapper type itself are
       --  built only by the compiler.
 
-      elsif Is_Optional_Wrapper (Typ)
+      elsif Is_Optional_Type (Typ)
         and then Nkind (N) in N_Aggregate
                             | N_Delta_Aggregate
                             | N_Extension_Aggregate
@@ -2584,6 +2688,20 @@ package body Sem_Res is
       end if;
 
       Check_Parameterless_Call (N);
+
+      --  GNAT extension (AI22-0152-1): user-defined operators that return an
+      --  optional type
+
+      if Optional_Objects_Used
+        and then Nkind (N) in N_Op | N_Function_Call
+      then
+         Select_Optional_Operator (N, Typ);
+
+         if Etype (N) = Any_Type then
+            Debug_A_Exit ("resolving  ", N, "  (done, ambiguous operator)");
+            return;
+         end if;
+      end if;
 
       --  The resolution of an Expression_With_Actions is determined by
       --  its Expression, but if the node comes from source it is a
@@ -2984,6 +3102,30 @@ package body Sem_Res is
 
             Get_Next_Interp (I, It);
          end loop Interp_Loop;
+
+         --  GNAT extension (AI22-0152-1): an enumeration literal and a
+         --  function without parameters, homographs that differ by null
+
+         if Found
+           and then Is_Entity_Name (N)
+           and then not In_Instance
+           and then Optional_Ambiguous_Name (N, Seen, Call => N)
+         then
+            Error_Msg_N ("ambiguous name, possible interpretations:", N);
+            List_Interps (N, N);
+
+         --  Likewise for a condition or the selector of a case that may also
+         --  be an optional of another type.
+
+         elsif Found
+           and then Typ in Any_Boolean | Any_Discrete
+           and then not In_Instance
+           and then Has_Other_Optional_Interp (N, Typ, Expr_Type)
+         then
+            Error_Msg_N
+              ("ambiguous expression, possible interpretations:", N);
+            List_Interps (N, N);
+         end if;
       end if;
 
       --  At this stage Found indicates whether or not an acceptable
@@ -3167,7 +3309,9 @@ package body Sem_Res is
             --  the interpretations have failed, so that the resolution of
             --  other expressions is not affected.
 
-            if not Found and then Optional_Conversion_OK (Typ, N) then
+            if not Found
+              and then Optional_Conversion_OK (Typ, N, Overloaded_Val => True)
+            then
                Resolve_Optional_Conversion (N, Typ);
                return;
             end if;
@@ -3347,7 +3491,10 @@ package body Sem_Res is
             Get_First_Interp (N, I, It);
             while Present (It.Typ) loop
                if Present (It.Abstract_Op)
-                 and then Etype (It.Abstract_Op) = Typ
+                 and then
+                   (Etype (It.Abstract_Op) = Typ
+                     or else Same_Type_Without_Null
+                               (Etype (It.Abstract_Op), Typ))
                then
                   Nondispatching_Call_To_Abstract_Operation
                     (N, It.Abstract_Op);
@@ -3386,6 +3533,18 @@ package body Sem_Res is
             end if;
          end if;
 
+         --  GNAT extension (AI22-0152-1): the operands of the operators that
+         --  denote an intrinsic function are values
+
+         if Optional_Objects_Used
+           and then Nkind (N) in N_Op
+           and then Present (Entity (N))
+           and then Ekind (Entity (N)) = E_Function
+           and then Is_Predefined_Op (Entity (N))
+         then
+            Qualify_Intrinsic_Operands (N, Entity (N));
+         end if;
+
          --  A user-defined operator is transformed into a function call at
          --  this point, so that further processing knows that operators are
          --  really operators (i.e. are predefined operators). User-defined
@@ -3415,6 +3574,21 @@ package body Sem_Res is
                if Analyzed (N) then
                   return;
                end if;
+            end if;
+         end if;
+
+         --  GNAT extension (AI22-0152-1): the operands of the predefined
+         --  operators, except equality, are values
+
+         if Optional_Objects_Used
+           and then Nkind (N) in N_Op
+           and then Nkind (N) not in N_Op_Concat | N_Op_Eq | N_Op_Ne
+           and then Ekind (Entity (N)) = E_Operator
+         then
+            Resolve_Optional_Operands (N);
+
+            if Etype (N) = Any_Type then
+               return;
             end if;
          end if;
 
@@ -3492,6 +3666,12 @@ package body Sem_Res is
                         and then Resolve_Mixed_Equality (N, Ctx_Type))
                then
                   Resolve_Equality_Op            (N, Ctx_Type);
+               end if;
+
+               if Optional_Objects_Used
+                 and then Nkind (N) in N_Op_Eq | N_Op_Ne
+               then
+                  Check_Abstract_Equality (N);
                end if;
 
             when N_Op_Ge
@@ -3573,11 +3753,29 @@ package body Sem_Res is
                Resolve_Target_Name               (N, Ctx_Type);
 
             when N_Type_Conversion =>
+
+               --  GNAT extension (AI22-0152-1): conversion from or to a scalar
+               --  optional
+
+               if Optional_Objects_Used then
+                  Prepare_Optional_Conversion (N);
+               end if;
+
                Resolve_Type_Conversion           (N, Ctx_Type);
 
             when N_Unchecked_Type_Conversion =>
                Resolve_Unchecked_Type_Conversion (N, Ctx_Type);
          end case;
+
+         --  Not for the equality operators, whose operands may be null: they
+         --  are already expanded here, with the values as operands
+
+         if Optional_Objects_Used
+           and then Nkind (N) in N_Op
+           and then Nkind (N) not in N_Op_Eq | N_Op_Ne
+         then
+            Check_Static_Null_Operand (N);
+         end if;
 
          --  Mark relevant use-type and use-package clauses as effective using
          --  the original node because constant folding may have occurred and
@@ -4062,7 +4260,15 @@ package body Sem_Res is
             if Is_Overloadable (Nam)
               and then Present (Alias (Nam))
             then
-               if Base_Type (Etype (F)) /= Base_Type (Etype (Actval))
+               --  GNAT extension (AI22-0152-1): a default of type null or
+               --  Parent, for the parent type of a derived type, is passed as
+               --  it is to the subprogram of the parent type.
+
+               if Present (Inherited_Optional_Formal (F)) then
+                  Set_Parent (Actval, N);
+                  Analyze_And_Resolve (Actval, Etype (Actval));
+
+               elsif Base_Type (Etype (F)) /= Base_Type (Etype (Actval))
                  and then not Is_Tagged_Type (Etype (F))
                then
                   --  If default is a real literal, do not introduce a
@@ -4426,6 +4632,25 @@ package body Sem_Res is
               and then not Is_Class_Wide_Type (Etype (Expression (A)))
               and then not Is_Interface (Etype (A))
             then
+               --  GNAT extension (AI22-0152-1): conversion from or to a scalar
+               --  optional
+
+               if Optional_Objects_Used then
+                  Prepare_Optional_Conversion (A);
+
+                  --  The value of a view conversion is not a variable: the
+                  --  checks for its subtype would be missed in the copies.
+
+                  if Is_Inline_Optional (Etype (A))
+                    and then not Is_Inline_Optional (Etype (F))
+                    and then Is_Scalar_Type (Etype (F))
+                  then
+                     Error_Msg_NE
+                       ("view conversion to} cannot be an actual for a formal "
+                        & "whose type excludes null", A, Etype (A));
+                  end if;
+               end if;
+
                declare
                   Expr_Typ : constant Entity_Id := Etype (Expression (A));
 
@@ -6934,6 +7159,17 @@ package body Sem_Res is
       --  one being called or not.
 
       if Is_Overloaded (Subp) then
+
+         --  GNAT extension (AI22-0152-1): homographs that differ by null
+
+         if not In_Instance
+           and then Optional_Ambiguous_Name (Subp, Nam, Call => N)
+         then
+            Error_Msg_N
+              ("ambiguous call, possible interpretations:", N);
+            List_Interps (Subp, N);
+         end if;
+
          Normalize_Actuals (N, Nam, False, Norm_OK);
          pragma Assert (Norm_OK);
       end if;
@@ -7101,6 +7337,21 @@ package body Sem_Res is
       elsif Present (Alias (Nam)) and then Is_Predefined_Op (Alias (Nam)) then
          Resolve_Actuals (N, Nam);
          Make_Call_Into_Operator (N, Typ, Alias (Nam));
+         return;
+      end if;
+
+      --  GNAT extension (AI22-0152-1): subprograms inherited by a formal type
+
+      if Optional_Objects_Used
+        and then Is_Subprogram (Nam)
+        and then Has_Removed_Null (Nam)
+        and then Check_Call_Without_Null (N, Nam)
+      then
+         --  The actuals that are omitted have the default expressions of Nam,
+         --  which may be a renaming, and not those of the ancestor.
+
+         Resolve_Actuals (N, Nam);
+         Rewrite_Call_Without_Null (N, Nam);
          return;
       end if;
 
@@ -7626,6 +7877,16 @@ package body Sem_Res is
 
          if Is_Scalar_Type (Alt_Typ) and then Alt_Typ /= Typ then
             Rewrite (Alt_Expr, Convert_To (Typ, Alt_Expr));
+            Analyze_And_Resolve (Alt_Expr, Typ);
+
+         --  GNAT extension (AI22-0152-1): likewise for null or S, S being a
+         --  composite subtype, as in an if expression.
+
+         elsif Is_Optional_Wrapper (Typ)
+           and then not Optional_Subtype_Within (Alt_Typ, Typ)
+           and then not Inside_A_Generic
+         then
+            Rewrite (Alt_Expr, Qualify_Dependent_Optional (Alt_Expr, Typ));
             Analyze_And_Resolve (Alt_Expr, Typ);
 
          elsif Is_Array_Type (Typ) then
@@ -9623,6 +9884,10 @@ package body Sem_Res is
          elsif Is_Array_Type (Typ) then
             Apply_Length_Check (Expr, Typ);
 
+         elsif Is_Optional_Wrapper (Typ) then
+            Rewrite (Expr, Qualify_Dependent_Optional (Expr, Result_Type));
+            Analyze_And_Resolve (Expr, Result_Type);
+
          else
             Rewrite (Expr,
               Make_Qualified_Expression (Loc,
@@ -10419,6 +10684,11 @@ package body Sem_Res is
    begin
       if L = Error or else R = Error then
          return;
+
+      --  GNAT extension (AI22-0152-1)
+
+      elsif Optional_Objects_Used and then Resolve_Optional_Membership (N) then
+         return;
       end if;
 
       if Present (Alternatives (N)) then
@@ -10554,7 +10824,7 @@ package body Sem_Res is
    begin
       --  GNAT extension (AI22-0152-1): null of an optional wrapper type
 
-      if Is_Optional_Wrapper (Typ) then
+      if Is_Optional_Type (Typ) then
          Resolve_Optional_Null (N, Typ);
          return;
       end if;
@@ -10833,6 +11103,12 @@ package body Sem_Res is
                      Ent => Ctyp,
                      Typ => Ctyp);
                end if;
+
+            --  GNAT extension (AI22-0152-1): the operand is null or S1, and
+            --  becomes a component null or S2.
+
+            elsif Is_Inline_Optional (Etype (Arg)) then
+               Apply_Optional_Subtype_Check (Arg, Ctyp);
             end if;
 
             if Arg = Left_Opnd (N) then
@@ -11173,7 +11449,8 @@ package body Sem_Res is
 
       if Has_Predicates (Target_Typ) then
          Check_Expression_Against_Static_Predicate
-           (Expr, Target_Typ, Static_Failure_Is_Error => True);
+           (Expr, Target_Typ,
+            Static_Failure_Is_Error => not Is_Converted_Optional_Value (N));
       end if;
    end Resolve_Qualified_Expression;
 
@@ -12531,6 +12808,16 @@ package body Sem_Res is
 
       Resolve (Operand);
 
+      --  GNAT extension (AI22-0152-1): the evaluation and the checks apply to
+      --  the scalar operand of a conversion to null or S, which has already
+      --  been converted to S.
+
+      if Is_Inline_Optional (Target_Typ)
+        and then Is_Scalar_Type (Etype (Operand))
+      then
+         return;
+      end if;
+
       Analyze_Dimension (N);
 
       --  Note: we do the Eval_Type_Conversion call before applying the
@@ -13288,6 +13575,114 @@ package body Sem_Res is
          Ensure_Defined (Typ => Slice_Subtype, N => N);
       end if;
    end Set_Slice_Subtype;
+
+   ------------------------------
+   -- Select_Optional_Operator --
+   ------------------------------
+
+   procedure Select_Optional_Operator (N : Node_Id; Typ : Entity_Id) is
+      Ctx  : constant Entity_Id := Type_Without_Null (Typ);
+      Nam  : constant Node_Id   :=
+               (if Nkind (N) = N_Function_Call then Name (N) else N);
+      I    : Interp_Index;
+      I1   : Interp_Index := 0;
+      It   : Interp;
+      It1  : Interp  := No_Interp;
+      User : Boolean := False;
+
+   begin
+      if not (Nkind (Nam) in N_Op or else Is_Entity_Name (Nam))
+        or else Chars (Nam) not in Any_Operator_Name
+      then
+         return;
+
+      --  The type of a call of an operator that returns null or T is never T,
+      --  whatever the analysis has recorded.
+
+      elsif not Is_Overloaded (N) then
+         if Present (Entity (Nam))
+           and then Ekind (Entity (Nam)) = E_Function
+           and then Is_Optional_Type (Etype (Entity (Nam)))
+           and then Etype (N) =
+                      Base_Type (Type_Without_Null (Etype (Entity (Nam))))
+         then
+            Set_Etype (N, Base_Type (Etype (Entity (Nam))));
+         end if;
+
+         return;
+      end if;
+
+      Get_First_Interp (N, I, It);
+      while Present (It.Typ) loop
+         User := User
+           or else Present (It.Abstract_Op)
+           or else (Ekind (It.Nam) = E_Function
+                     and then (Is_Optional_Type (Typ)
+                                or else Is_Optional_Type (Etype (It.Nam))));
+         Get_Next_Interp (I, It);
+      end loop;
+
+      if not User then
+         return;
+      end if;
+
+      --  As in Resolve
+
+      Get_First_Interp (N, I, It);
+      while Present (It.Typ) loop
+         if Covers (Ctx, It.Typ)
+           and then not (It.Typ = Ctx
+                          and then not Is_Universal_Numeric_Type (Ctx)
+                          and then Present (It.Abstract_Op))
+         then
+            if It1 = No_Interp then
+               I1  := I;
+               It1 := It;
+
+            else
+               It1 := Disambiguate (N, I1, I, Ctx);
+               exit;
+            end if;
+         end if;
+
+         Get_Next_Interp (I, It);
+      end loop;
+
+      if It1 = No_Interp then
+
+         --  Resolve reports that the operator is ambiguous or abstract
+
+         if Is_Optional_Type (Typ) then
+            Resolve (N, Ctx);
+            Set_Etype (N, Any_Type);
+         end if;
+
+         return;
+
+      elsif Ekind (It1.Nam) = E_Function
+        and then Is_Optional_Type (Etype (It1.Nam))
+      then
+         Set_Is_Overloaded (N, False);
+         Set_Is_Overloaded (Nam, False);
+         Set_Entity (Nam, It1.Nam);
+         Set_Etype (N, Base_Type (Etype (It1.Nam)));
+
+      --  N is analyzed again if it is converted to an optional type
+
+      elsif Nkind (N) in N_Op and then Is_Optional_Type (Typ) then
+         Set_Entity (N, It1.Nam);
+
+         --  Resolve reports an abstract operator of type Ctx
+
+         if Present (It1.Abstract_Op) then
+            Resolve (N, Ctx);
+
+            if Error_Posted (N) then
+               Set_Etype (N, Any_Type);
+            end if;
+         end if;
+      end if;
+   end Select_Optional_Operator;
 
    --------------------------------
    -- Set_String_Literal_Subtype --
@@ -14381,9 +14776,21 @@ package body Sem_Res is
 
       Inc_Ancestor := Get_Incomplete_View_Of_Ancestor (Opnd_Type);
 
+      --  GNAT extension (AI22-0152-1): conversion of a value, or of a scalar
+      --  optional, to a scalar optional of another type
+
+      if Is_Inline_Optional (Target_Type)
+        and then (Is_Scalar_Type (Opnd_Type)
+                   or else Is_Scalar_Optional_Conversion
+                             (Target_Type, Opnd_Type))
+      then
+         return
+           Valid_Scalar_Optional_Conversion
+             (N, Target, Operand, Report_Errs);
+
       --  Numeric types
 
-      if Is_Numeric_Type (Target_Type) then
+      elsif Is_Numeric_Type (Target_Type) then
 
          --  A universal fixed expression can be converted to any numeric type
 

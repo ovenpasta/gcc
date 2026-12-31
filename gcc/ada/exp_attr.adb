@@ -773,6 +773,7 @@ package body Exp_Attr is
          Field_Nam : constant Name_Id   := Chars (Field_Id);
          Field_Typ : constant Entity_Id := Validated_View (Etype (Field_Id));
          Attr_Nam  : Name_Id;
+         Test      : Node_Id;
 
       begin
          --  Do not process internally-generated fields. Note that checking for
@@ -801,7 +802,7 @@ package body Exp_Attr is
                Attr_Nam := Name_Valid_Scalars;
             end if;
 
-            Evolve_Or_Else (Cond,
+            Test :=
               Make_Op_Not (Loc,
                 Right_Opnd =>
                   Make_Attribute_Reference (Loc,
@@ -811,7 +812,31 @@ package body Exp_Attr is
                           Unchecked_Convert_To (Rec_Typ,
                             New_Occurrence_Of (Obj_Id, Loc)),
                         Selector_Name => Make_Identifier (Loc, Field_Nam)),
-                    Attribute_Name => Attr_Nam)));
+                    Attribute_Name => Attr_Nam));
+
+            --  GNAT extension (AI22-0152-1): the value of a scalar optional
+            --  is meaningful only if its flag, the first component, is set.
+            --  Generate:
+
+            --    or else (Obj_Id._h and then not Obj_Id._v'Valid)
+
+            if Is_Inline_Optional (Implementation_Base_Type (Rec_Typ))
+              and then Present (Cond)
+            then
+               Test :=
+                 Make_And_Then (Loc,
+                   Left_Opnd  =>
+                     Make_Selected_Component (Loc,
+                       Prefix        =>
+                         Unchecked_Convert_To (Rec_Typ,
+                           New_Occurrence_Of (Obj_Id, Loc)),
+                       Selector_Name =>
+                         Make_Identifier (Loc,
+                           Chars (First_Component (Rec_Typ)))),
+                   Right_Opnd => Test);
+            end if;
+
+            Evolve_Or_Else (Cond, Test);
          end if;
       end Validate_Field;
 
@@ -2502,7 +2527,13 @@ package body Exp_Attr is
       --  (see Optional_Objects.Check_Optional_Attribute), raise Program_Error
       --  in instances.
 
-      if Unsupported_Optional_Attribute (N) then
+      if Is_Optional_Image_Or_Value (N)
+        and then Id not in Attribute_Wide_Value | Attribute_Wide_Wide_Value
+      then
+         Expand_Optional_Image_Or_Value (N);
+         return;
+
+      elsif Unsupported_Optional_Attribute (N) then
          if Is_Procedure_Attribute_Name (Attribute_Name (N)) then
             Rewrite (N,
               Make_Raise_Statement (Loc,
@@ -6614,6 +6645,13 @@ package body Exp_Attr is
                Analyze (N);
                return;
 
+            --  GNAT extension (AI22-0152-1): the base type of the subtype
+            --  that stands for a private actual type is the partial view.
+
+            elsif Is_Inline_Optional (Implementation_Base_Type (U_Type)) then
+               Expand_Optional_Put_Image (N);
+               return;
+
             --  For elementary types, we call the routine in System.Put_Images
             --  directly.
 
@@ -8522,6 +8560,15 @@ package body Exp_Attr is
                     Loc),
                 Parameter_Associations => New_List (Pref));
 
+         --  GNAT extension (AI22-0152-1): null or S. The function built below
+         --  is that of the base type, null or T, without predicates.
+
+         elsif Is_Inline_Optional (Implementation_Base_Type (Val_Typ))
+           and then (Present (Optional_Scalar_Subtype (Val_Typ))
+                      or else Has_Predicates (Val_Typ))
+         then
+            Expr := Make_Optional_Subtype_Valid (Pref, Val_Typ);
+
          --  Validate the scalar components, discriminants of a record type by
          --  examining the structure of a record type.
 
@@ -8630,7 +8677,10 @@ package body Exp_Attr is
                Make_Function_Call (Loc,
                  Name =>
                    New_Occurrence_Of
-                     (RTE (if Is_User_Defined_Enumeration_Type (Typ)
+                     (RTE (if Is_User_Defined_Enumeration_Type
+                                (if Is_Optional_Image_Or_Value (N)
+                                 then Optional_Value_Type (Typ)
+                                 else Typ)
                            then RE_Enum_Wide_String_To_String
                            else RE_Wide_String_To_String), Loc),
 
@@ -8664,7 +8714,10 @@ package body Exp_Attr is
                Make_Function_Call (Loc,
                  Name                   =>
                    New_Occurrence_Of
-                     (RTE (if Is_User_Defined_Enumeration_Type (Typ)
+                     (RTE (if Is_User_Defined_Enumeration_Type
+                                (if Is_Optional_Image_Or_Value (N)
+                                 then Optional_Value_Type (Typ)
+                                 else Typ)
                            then RE_Enum_Wide_Wide_String_To_String
                            else RE_Wide_Wide_String_To_String), Loc),
 

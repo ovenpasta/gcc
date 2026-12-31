@@ -1407,6 +1407,21 @@ package body Exp_Aggr is
                then
                   null;
 
+               --  GNAT extension (AI22-0152-1): a value or null converted to
+               --  an optional subtype with a predicate. The assignment to the
+               --  component analyzes and checks it, as for an iterated
+               --  component association: it would not be checked if it was
+               --  built in place. Likewise for T'(T'(A)), as aggregate A is
+               --  not of the optional type.
+
+               elsif Is_Optional_Wrapper (Comp_Typ)
+                 and then (Predicate_Enabled (Comp_Typ)
+                            or else (Nkind (Expr) = N_Qualified_Expression
+                                      and then not Is_Optional_Aggregate
+                                                     (Expr_Q)))
+               then
+                  null;
+
                --  For mutably tagged class-wide type components that have an
                --  initializing qualified expression, the expression must be
                --  analyzed and resolved using the type of the qualified
@@ -2251,6 +2266,7 @@ package body Exp_Aggr is
       Comp_Type : Entity_Id;
       Selector  : Entity_Id;
       Comp_Expr : Node_Id;
+      Init_Expr : Node_Id;
       Expr_Q    : Node_Id;
 
       Ancestor_Is_Subtype_Mark : Boolean := False;
@@ -3307,18 +3323,35 @@ package body Exp_Aggr is
                 Prefix        => New_Copy_Tree (Target),
                 Selector_Name => New_Occurrence_Of (Selector, Loc));
 
-            Initialize_Component
-              (N         => N,
-               Comp      => Comp_Expr,
-               Comp_Typ  => Etype (Selector),
-               Init_Expr => Get_Simple_Init_Val
-                              (Typ  => Etype (Selector),
-                               N    => Comp,
-                               Size =>
-                                 (if Known_Esize (Selector)
-                                  then Esize (Selector)
-                                  else Uint_0)),
-               Stmts     => L);
+            Init_Expr :=
+              Get_Simple_Init_Val
+                (Typ  => Etype (Selector),
+                 N    => Comp,
+                 Size =>
+                   (if Known_Esize (Selector)
+                    then Esize (Selector)
+                    else Uint_0));
+
+            --  GNAT extension (AI22-0152-1): the value part of a null scalar
+            --  optional (see Optional_Objects.Resolve_Optional_Null) is not a
+            --  value of the program: it is not checked, against a predicate
+            --  for example.
+
+            if Is_Inline_Optional (Base_Type (Typ)) then
+               Append_To (L,
+                 Make_OK_Assignment_Statement (Loc,
+                   Name       => Comp_Expr,
+                   Expression => Init_Expr));
+               Set_Suppress_Assignment_Checks (Last (L));
+
+            else
+               Initialize_Component
+                 (N         => N,
+                  Comp      => Comp_Expr,
+                  Comp_Typ  => Etype (Selector),
+                  Init_Expr => Init_Expr,
+                  Stmts     => L);
+            end if;
 
          --  Ada 2005 (AI-287): For each default-initialized component generate
          --  a call to the corresponding IP subprogram if available.
@@ -4621,6 +4654,17 @@ package body Exp_Aggr is
                Rewrite (Parent_Node, Make_Null_Statement (Loc));
             end if;
          end;
+
+      --  GNAT extension (AI22-0152-1): likewise for the operand of a qualified
+      --  expression that is checked or converted on a temporary, one that is
+      --  finalized also in a branch of a conditional expression.
+
+      elsif Is_Optional_Wrapper (Typ)
+        and then Nkind (Parent (N)) = N_Qualified_Expression
+        and then (Predicate_Enabled (Entity (Subtype_Mark (Parent (N))))
+                   or else Nkind (Parent (Parent (N))) = N_Type_Conversion)
+      then
+         Capture_Boxed_Value (N);
 
       --  Otherwise, create a temporary since aggregates have by-copy semantics
 
@@ -9370,6 +9414,16 @@ package body Exp_Aggr is
 
       else
          Aggr_Code := Build_Record_Aggr_Code (N, Typ, Target);
+      end if;
+
+      --  GNAT extension (AI22-0152-1): the default value of a component of an
+      --  optional subtype with a predicate
+
+      if Is_Optional_Wrapper (Typ)
+        and then Predicate_Enabled (Typ)
+        and then Inside_Init_Proc
+      then
+         Append_To (Aggr_Code, Make_Default_Predicate_Check (Target, Typ));
       end if;
 
       --  Save the last assignment statement associated with the aggregate

@@ -32,6 +32,7 @@ with Elists;         use Elists;
 with Errid;          use Errid;
 with Errout;         use Errout;
 with Exp_Util;       use Exp_Util;
+with Expander;       use Expander;
 with Itypes;         use Itypes;
 with Lib;            use Lib;
 with Lib.Xref;       use Lib.Xref;
@@ -158,11 +159,14 @@ package body Sem_Ch4 is
       Nam        : Entity_Id;
       Report     : Boolean;
       Success    : out Boolean;
-      Skip_First : Boolean := False);
+      Skip_First : Boolean := False;
+      Retry      : Boolean := False);
    --  Check one interpretation of an overloaded subprogram name for
    --  compatibility with the types of the actuals in a call. If there is a
    --  single interpretation which does not match, post error if Report is
-   --  set to True.
+   --  set to True. Retry is True if no interpretation matches: an overloaded
+   --  actual that returns an optional object is then accepted for a formal
+   --  that is not optional (GNAT extension, AI22-0152-1).
    --
    --  Nam is the entity that provides the formals against which the actuals
    --  are checked. Nam is either the name of a subprogram, or the internal
@@ -205,6 +209,55 @@ package body Sem_Ch4 is
       Op_Id : Entity_Id;
       N     : Node_Id);
    --  For the four varieties of concatenation
+
+   function Is_Equality_Call (N : Node_Id) return Boolean;
+   --  True if N is a call of "=" or "/=" in functional notation, in a program
+   --  that uses optional objects (GNAT extension, AI22-0152-1)
+
+   --  The following routines implement the visibility of operators whose
+   --  profile includes null (GNAT extension, AI22-0152-1): see the comment in
+   --  the spec of Optional_Objects.
+
+   procedure Add_Optional_Operator (N : Node_Id; Op_Id : Entity_Id);
+   --  Add to N, an operator or a function call, the interpretation of user-
+   --  defined operator Op_Id, which applies to the operands of N, with the
+   --  type of its result without null.
+
+   function Is_Convertible_Operand
+     (Opnd   : Node_Id;
+      Op_Id  : Entity_Id;
+      Formal : Entity_Id) return Boolean
+   is (Optional_Objects_Used
+        and then Chars (Op_Id) not in Name_Op_Eq | Name_Op_Ne
+        and then not Has_Compatible_Type (Opnd, Etype (Formal))
+        and then Optional_Conversion_OK
+                   (Etype (Formal), Opnd, Overloaded_Val => True));
+   --  True if Opnd has not the type of Formal, a formal of user-defined
+   --  operator Op_Id, but can be converted to it, to or from an optional type
+
+   function Is_Operand_Value (Exp : Node_Id; Typ : Entity_Id) return Boolean
+   is (Has_Compatible_Type (Exp, Typ)
+        or else (Optional_Objects_Used
+                  and then Has_Optional_Interp (Exp, Inline_Only => True)
+                  and then Optional_Conversion_OK
+                             (Typ, Exp, Overloaded_Val => True)));
+   --  True if Exp may be an index of type Typ, or an operand of a short
+   --  circuit or a choice of a membership test of this type: the value of a
+   --  scalar optional is converted to it.
+
+   procedure Set_Optional_Operator_Type (N : Node_Id);
+   --  N is an operator or a call of one. Remove the predefined operators that
+   --  a user-defined operator returning an optional type hides. If the latter
+   --  is the single interpretation, set the type of N, which can be compared
+   --  with null.
+
+   procedure Find_Optional_Equality (N : Node_Id);
+   --  GNAT extension (AI22-0152-1): N is an operator node or a function call
+   --  without interpretation. If it is an equality, find its interpretations
+   --  for optional types that are not visible through a use clause. This is
+   --  only tried here so that they do not make an equality ambiguous that has
+   --  a directly visible interpretation (Q.F = Q.F, where one of the functions
+   --  F returns an optional object).
 
    procedure Find_Boolean_Types
      (L, R  : Node_Id;
@@ -421,6 +474,36 @@ package body Sem_Ch4 is
       end if;
    end Ambiguous_Operands;
 
+   ---------------------------
+   -- Add_Optional_Operator --
+   ---------------------------
+
+   procedure Add_Optional_Operator (N : Node_Id; Op_Id : Entity_Id) is
+      E : Entity_Id;
+
+   begin
+      --  An operator declared for a derived type overrides the inherited one
+
+      if Present (Alias (Op_Id)) and then not Comes_From_Source (Op_Id) then
+         E := Get_Name_Entity_Id (Chars (Op_Id));
+         while Present (E) loop
+            if Ekind (E) = E_Function
+              and then Comes_From_Source (E)
+              and then Scope (E) = Scope (Op_Id)
+              and then not Is_Hidden (E)
+              and then Same_Profile_Without_Null (E, Op_Id)
+            then
+               return;
+            end if;
+
+            E := Homonym (E);
+         end loop;
+      end if;
+
+      Add_One_Interp
+        (N, Op_Id, Base_Type (Type_Without_Null (Etype (Op_Id))));
+   end Add_Optional_Operator;
+
    -----------------------
    -- Analyze_Aggregate --
    -----------------------
@@ -578,6 +661,10 @@ package body Sem_Ch4 is
          Analyze (E);
          Type_Id := Etype (E);
          Set_Directly_Designated_Type (Acc_Type, Type_Id);
+
+         if Null_Exclusion_Present (N) then
+            Check_Null_Exclusion_Supported (N, Subtype_Mark (E));
+         end if;
 
          --  A qualified expression requires an exact match of the type,
          --  class-wide matching is not allowed.
@@ -1465,6 +1552,44 @@ package body Sem_Ch4 is
             Insert_Explicit_Dereference (Nam);
          end if;
 
+         --  GNAT extension (AI22-0152-1): equality of optional objects in
+         --  functional notation
+
+         if Optional_Objects_Used
+           and then Etype (N) = Any_Type
+           and then Nkind (N) = N_Function_Call
+         then
+            Find_Optional_Equality (N);
+         end if;
+
+         --  GNAT extension (AI22-0152-1): actuals that are overloaded calls
+         --  returning optional objects, for formals that are not optional
+
+         if Optional_Objects_Used
+           and then Etype (N) = Any_Type
+           and then Is_Entity_Name (Nam)
+           and then (not Is_Rewrite_Substitution (N)
+                      or else Is_Equality_Call (N))
+         then
+            Get_First_Interp (Nam, X, It);
+            while Present (It.Nam) loop
+               if Is_Overloadable (It.Nam) then
+                  Analyze_One_Call
+                    (N, It.Nam, False, Success, Retry => True);
+
+                  if Success then
+                     Set_Etype (Nam, It.Typ);
+                  end if;
+               end if;
+
+               Get_Next_Interp (X, It);
+            end loop;
+         end if;
+
+         --  After the last interpretation has been added
+
+         Set_Optional_Operator_Type (N);
+
          if Etype (N) = Any_Type then
 
             --  None of the interpretations is compatible with the actuals
@@ -1740,6 +1865,7 @@ package body Sem_Ch4 is
 
    begin
       Analyze_And_Resolve (Expr, Any_Discrete);
+
       Check_Unset_Reference (Expr);
       Exp_Type := Etype (Expr);
       Exp_Btype := Base_Type (Exp_Type);
@@ -2095,6 +2221,21 @@ package body Sem_Ch4 is
 
       if Present (Entity (N)) then
          Op_Id := Entity (N);
+
+         --  GNAT extension (AI22-0152-1): this may be the second analysis of
+         --  an operator, to convert its result to an optional type. The types
+         --  of the operands must still be found, and may be ambiguous.
+
+         if Optional_Objects_Used
+           and then Ekind (Op_Id) = E_Operator
+           and then Nkind (N) not in N_Op_Eq | N_Op_Ne
+           and then No (Compare_Type (N))
+           and then (Is_Overloaded (L) or else Is_Overloaded (R))
+         then
+            Find_Comparison_Equality_Types (L, R, Op_Id, N);
+            Operator_Check (N);
+            return;
+         end if;
 
          if Ekind (Op_Id) = E_Operator then
             Add_One_Interp (N, Op_Id, Standard_Boolean);
@@ -2863,7 +3004,7 @@ package body Sem_Ch4 is
                Analyze (Exp);
                Set_Etype (N, Any_Type);
 
-               if not Has_Compatible_Type (Exp, Entry_Index_Type (Pent)) then
+               if not Is_Operand_Value (Exp, Entry_Index_Type (Pent)) then
                   Error_Msg_N ("invalid index type in entry name", N);
 
                elsif Present (Next (Exp)) then
@@ -2925,7 +3066,7 @@ package body Sem_Ch4 is
 
             Index := First_Index (Array_Type);
             while Present (Index) and then Present (Exp) loop
-               if not Has_Compatible_Type (Exp, Etype (Index)) then
+               if not Is_Operand_Value (Exp, Etype (Index)) then
                   Wrong_Type (Exp, Etype (Index));
                   Set_Etype (N, Any_Type);
                   return;
@@ -3027,7 +3168,7 @@ package body Sem_Ch4 is
                Found := True;
                Exp := First (Exprs);
                while Present (Index) and then Present (Exp) loop
-                  if Has_Compatible_Type (Exp, Etype (Index)) then
+                  if Is_Operand_Value (Exp, Etype (Index)) then
                      null;
                   else
                      Found := False;
@@ -3318,6 +3459,13 @@ package body Sem_Ch4 is
          Candidate_Interps : Node_Id;
          Common_Type       : Entity_Id := Empty;
 
+         function Is_Compatible (E : Node_Id; Typ : Entity_Id) return Boolean
+         is (Has_Compatible_Type (E, Typ)
+              or else Is_Operand_Value
+                        (E, Operand_Type_Without_Null (Typ)));
+         --  True if E can be tested against type Typ, apart from null
+         --  inclusions.
+
       begin
          Analyze (L);
          Candidate_Interps := L;
@@ -3329,8 +3477,8 @@ package body Sem_Ch4 is
             while Present (Alt) loop
                Analyze (Alt);
 
-               if not Has_Compatible_Type (Alt, Common_Type) then
-                  Wrong_Type (Alt, Common_Type);
+               if not Is_Compatible (Alt, Common_Type) then
+                  Wrong_Type (Alt, Operand_Type_Without_Null (Common_Type));
                end if;
 
                Next (Alt);
@@ -3340,15 +3488,21 @@ package body Sem_Ch4 is
             Alt := First (Alternatives (N));
             while Present (Alt) loop
                Analyze (Alt);
-               if not Is_Overloaded (Alt) then
+
+               --  Null gives no type if L may be optional
+
+               if Nkind (Alt) = N_Null
+                 and then Has_Optional_Interp (L, Inline_Only => True)
+               then
+                  null;
+
+               elsif not Is_Overloaded (Alt) then
                   Common_Type := Etype (Alt);
 
                else
                   Get_First_Interp (Alt, Index, It);
                   while Present (It.Typ) loop
-                     if not
-                       Has_Compatible_Type (Candidate_Interps, It.Typ)
-                     then
+                     if not Is_Compatible (Candidate_Interps, It.Typ) then
                         Remove_Interp (Index);
                      end if;
 
@@ -3520,7 +3674,17 @@ package body Sem_Ch4 is
          return Covers (T1 => T1, T2 => T2)
            or else Covers (T1 => T2, T2 => T1)
            or else Is_User_Defined_Literal (L, T2)
-           or else Is_User_Defined_Literal (R, T1);
+           or else Is_User_Defined_Literal (R, T1)
+
+           --  Scalar optionals are tested without regard to null inclusions
+           --  (GNAT extension, AI22-0152-1).
+
+           or else (Operand_Type_Without_Null (T1) /= T1
+                     and then Is_Valid_Pair
+                                (Operand_Type_Without_Null (T1), T2))
+           or else (Operand_Type_Without_Null (T2) /= T2
+                     and then Is_Valid_Pair
+                                (T1, Operand_Type_Without_Null (T2)));
       end Is_Valid_Pair;
 
       --  Local variables
@@ -3603,6 +3767,23 @@ package body Sem_Ch4 is
             end if;
 
          elsif Ada_Version >= Ada_2012 and then Find_Interp then
+
+            --  GNAT extension (AI22-0152-1): a test with a scalar optional is
+            --  kept for its expansion, as a list of one choice.
+
+            if Nkind (R) /= N_Null
+              and then Optional_Objects_Used
+              and then Etype (L) /= Any_Type
+              and then Etype (R) /= Any_Type
+              and then (Has_Optional_Interp (L, Inline_Only => True)
+                         or else Has_Optional_Interp (R, Inline_Only => True))
+            then
+               Set_Right_Opnd (N, Empty);
+               Set_Alternatives (N, New_List (R));
+               Set_Etype (N, Standard_Boolean);
+               return;
+            end if;
+
             Op := Make_Op_Eq (Loc, Left_Opnd => L, Right_Opnd => R);
             Resolve_Membership_Equality (Op, Etype (L));
 
@@ -3730,7 +3911,8 @@ package body Sem_Ch4 is
       Nam        : Entity_Id;
       Report     : Boolean;
       Success    : out Boolean;
-      Skip_First : Boolean := False)
+      Skip_First : Boolean := False;
+      Retry      : Boolean := False)
    is
       Actuals : constant List_Id   := Parameter_Associations (N);
       Prev_T  : constant Entity_Id := Etype (N);
@@ -3869,7 +4051,19 @@ package body Sem_Ch4 is
 
       procedure Indicate_Name_And_Type is
       begin
-         Add_One_Interp (N, Nam, Etype (Nam));
+         --  GNAT extension (AI22-0152-1): a user-defined operator, as in
+         --  infix notation
+
+         if Optional_Objects_Used
+           and then Is_Overloaded (Name (N))
+           and then Nkind (N) = N_Function_Call
+           and then Ekind (Nam) = E_Function
+           and then Chars (Nam) in Any_Operator_Name
+         then
+            Add_Optional_Operator (N, Nam);
+         else
+            Add_One_Interp (N, Nam, Etype (Nam));
+         end if;
 
          --  If the prefix of the call is an entity name, indicate the entity
          --  being called. If it is not such a name, it is an expression that
@@ -3915,12 +4109,16 @@ package body Sem_Ch4 is
          if Ekind (Fun) /= E_Function or else Is_Abstract_Subprogram (Fun) then
             return False;
 
-         elsif not Has_Compatible_Type (Act1, Etype (Form1)) then
+         elsif not Has_Compatible_Type (Act1, Etype (Form1))
+           and then not Is_Convertible_Operand (Act1, Fun, Form1)
+         then
             return False;
 
          elsif Present (Form2) then
             if No (Act2)
-              or else not Has_Compatible_Type (Act2, Etype (Form2))
+              or else (not Has_Compatible_Type (Act2, Etype (Form2))
+                        and then
+                          not Is_Convertible_Operand (Act2, Fun, Form2))
             then
                return False;
             end if;
@@ -4071,6 +4269,16 @@ package body Sem_Ch4 is
 
          Analyze_Operator_Call (N, Nam);
 
+         --  GNAT extension (AI22-0152-1), see also Analyze_Call for a name
+         --  that is overloaded.
+
+         if Optional_Objects_Used
+           and then Report
+           and then Etype (N) = Any_Type
+         then
+            Find_Optional_Equality (N);
+         end if;
+
          if Etype (N) /= Prev_T then
 
             --  Check that operator is not hidden by a function interpretation
@@ -4145,9 +4353,16 @@ package body Sem_Ch4 is
                --  formal of type "null or T" of mode in, or the reverse. The
                --  actual is converted when it is resolved (Sem_Res.Resolve).
 
-               elsif Optional_Conversion_OK (Etype (Formal), Actual)
+               --  For an equality, one that needs no conversion is preferred,
+               --  as in infix notation: see Find_Optional_Equality.
+
+               elsif (Report or else Retry or else not Is_Equality_Call (N))
+                 and then
+                   Optional_Conversion_OK
+                     (Etype (Formal), Actual,
+                      Overloaded_Val => Report or else Retry)
                  and then (Ekind (Formal) = E_In_Parameter
-                            or else not Is_Optional_Wrapper (Etype (Formal)))
+                            or else not Is_Optional_Type (Etype (Formal)))
                then
                   Next_Actual (Actual);
                   Next_Formal (Formal);
@@ -4902,11 +5117,11 @@ package body Sem_Ch4 is
       procedure Check_High_Bound (T : Entity_Id) is
       begin
          if not Is_Overloaded (H) then
-            Check_Common_Type (T, Etype (H));
+            Check_Common_Type (T, Operand_Type_Without_Null (Etype (H)));
          else
             Get_First_Interp (H, I2, It2);
             while Present (It2.Typ) loop
-               Check_Common_Type (T, It2.Typ);
+               Check_Common_Type (T, Operand_Type_Without_Null (It2.Typ));
                Get_Next_Interp (I2, It2);
             end loop;
          end if;
@@ -4934,16 +5149,19 @@ package body Sem_Ch4 is
       Analyze_Expression (L);
       Analyze_Expression (H);
 
+      --  The bounds are converted to the type of the range, which does not
+      --  include null (GNAT extension, AI22-0152-1).
+
       if Etype (L) = Any_Type or else Etype (H) = Any_Type then
          return;
 
       else
          if not Is_Overloaded (L) then
-            Check_High_Bound (Etype (L));
+            Check_High_Bound (Operand_Type_Without_Null (Etype (L)));
          else
             Get_First_Interp (L, I1, It1);
             while Present (It1.Typ) loop
-               Check_High_Bound (It1.Typ);
+               Check_High_Bound (Operand_Type_Without_Null (It1.Typ));
                Get_Next_Interp (I1, It1);
             end loop;
          end if;
@@ -6130,14 +6348,31 @@ package body Sem_Ch4 is
                --  about to be reanalyzed.
 
                declare
-                  Par : constant Node_Id := New_Copy_Tree (Parent (N));
+                  Conflict : Boolean;
+                  No_Exp   : constant Boolean := Optional_Objects_Used;
+                  Par      : constant Node_Id := New_Copy_Tree (Parent (N));
 
                begin
                   Set_Parent (Par, Parent (Parent (N)));
 
-                  if Try_Object_Operation
-                       (Sinfo.Nodes.Name (Par), CW_Test_Only => True)
-                  then
+                  --  GNAT extension (AI22-0152-1): do not expand the copy of
+                  --  an actual that is a part of an optional object: the copy
+                  --  is not used, so that the transient scope opened for its
+                  --  pin would never be closed.
+
+                  if No_Exp then
+                     Expander_Mode_Save_And_Set (False);
+                  end if;
+
+                  Conflict :=
+                    Try_Object_Operation
+                      (Sinfo.Nodes.Name (Par), CW_Test_Only => True);
+
+                  if No_Exp then
+                     Expander_Mode_Restore;
+                  end if;
+
+                  if Conflict then
                      return;
                   end if;
                end;
@@ -6330,26 +6565,34 @@ package body Sem_Ch4 is
       R   : constant Node_Id := Right_Opnd (N);
       Ind : Interp_Index;
       It  : Interp;
+      T   : Entity_Id;
 
    begin
       Set_Etype (N, Any_Type);
       Analyze_Expression (L);
       Analyze_Expression (R);
 
+      --  An operand may be an optional Boolean (GNAT extension, AI22-0152-1),
+      --  whose value is taken when it is resolved, with a null check.
+
       if not Is_Overloaded (L) then
-         if Root_Type (Etype (L)) = Standard_Boolean
-           and then Has_Compatible_Type (R, Etype (L))
+         T := Operand_Type_Without_Null (Etype (L));
+
+         if Root_Type (T) = Standard_Boolean
+           and then Is_Operand_Value (R, T)
          then
-            Add_One_Interp (N, Etype (L), Etype (L));
+            Add_One_Interp (N, T, T);
          end if;
 
       else
          Get_First_Interp (L, Ind, It);
          while Present (It.Typ) loop
-            if Root_Type (It.Typ) = Standard_Boolean
-              and then Has_Compatible_Type (R, It.Typ)
+            T := Operand_Type_Without_Null (It.Typ);
+
+            if Root_Type (T) = Standard_Boolean
+              and then Is_Operand_Value (R, T)
             then
-               Add_One_Interp (N, It.Typ, It.Typ);
+               Add_One_Interp (N, T, T);
             end if;
 
             Get_Next_Interp (Ind, It);
@@ -6694,11 +6937,17 @@ package body Sem_Ch4 is
         and then (Is_Immediately_Visible (Op_Id)
                    or else Is_Potentially_Use_Visible (Op_Id))
         and then (Has_Compatible_Type (Left_Opnd (N), Etype (F1))
-                   or else Etype (F1) = Any_Type)
+                   or else Etype (F1) = Any_Type
+                   or else Is_Convertible_Operand (Left_Opnd (N), Op_Id, F1))
         and then (Has_Compatible_Type (Right_Opnd (N), Etype (F2))
-                   or else Etype (F2) = Any_Type)
+                   or else Etype (F2) = Any_Type
+                   or else Is_Convertible_Operand (Right_Opnd (N), Op_Id, F2))
       then
-         Add_One_Interp (N, Op_Id, Base_Type (Etype (Op_Id)));
+         if Optional_Objects_Used then
+            Add_Optional_Operator (N, Op_Id);
+         else
+            Add_One_Interp (N, Op_Id, Base_Type (Etype (Op_Id)));
+         end if;
 
          --  If the operands are overloaded, indicate that the current
          --  type is a viable candidate. This is redundant in most cases,
@@ -6708,11 +6957,18 @@ package body Sem_Ch4 is
          --  resolution, when both user-defined and predefined operators
          --  may be candidates.
 
-         if Is_Overloaded (Left_Opnd (N)) then
+         --  An operand to be converted to or from an optional type keeps its
+         --  type: the interpretation is chosen by the conversion.
+
+         if Is_Overloaded (Left_Opnd (N))
+           and then not Is_Convertible_Operand (Left_Opnd (N), Op_Id, F1)
+         then
             Set_Etype (Left_Opnd (N), Etype (F1));
          end if;
 
-         if Is_Overloaded (Right_Opnd (N)) then
+         if Is_Overloaded (Right_Opnd (N))
+           and then not Is_Convertible_Operand (Right_Opnd (N), Op_Id, F2)
+         then
             Set_Etype (Right_Opnd (N), Etype (F2));
          end if;
 
@@ -6752,9 +7008,15 @@ package body Sem_Ch4 is
               and then No (Next_Formal (F))
               and then (Is_Immediately_Visible (Op_Id)
                          or else Is_Potentially_Use_Visible (Op_Id))
-              and then Has_Compatible_Type (Right_Opnd (N), Etype (F))
+              and then
+                (Has_Compatible_Type (Right_Opnd (N), Etype (F))
+                  or else Is_Convertible_Operand (Right_Opnd (N), Op_Id, F))
             then
-               Add_One_Interp (N, Op_Id, Etype (Op_Id));
+               if Optional_Objects_Used then
+                  Add_Optional_Operator (N, Op_Id);
+               else
+                  Add_One_Interp (N, Op_Id, Etype (Op_Id));
+               end if;
             end if;
          end;
       end if;
@@ -6786,6 +7048,10 @@ package body Sem_Ch4 is
       ------------------
 
       function Has_Fixed_Op (Typ : Entity_Id; Op : Entity_Id) return Boolean is
+         function Type_Of (E : Entity_Id) return Entity_Id is
+           (Operand_Type_Without_Null (Etype (E)));
+         --  The type of formal or function E, without null
+
          Bas    : constant Entity_Id := Base_Type (Typ);
          Orig_N : constant Node_Id   := Original_Node (N);
 
@@ -6817,17 +7083,17 @@ package body Sem_Ch4 is
                --  result are of the given base type, and both operands are
                --  fixed point types.
 
-               if (Base_Type (Etype (F1)) = Bas
-                    and then Is_Fixed_Point_Type (Etype (F2)))
+               if (Base_Type (Type_Of (F1)) = Bas
+                    and then Is_Fixed_Point_Type (Type_Of (F2)))
 
                  or else
-                   (Base_Type (Etype (F2)) = Bas
-                     and then Is_Fixed_Point_Type (Etype (F1)))
+                   (Base_Type (Type_Of (F2)) = Bas
+                     and then Is_Fixed_Point_Type (Type_Of (F1)))
 
                  or else
-                   (Base_Type (Etype (Ent)) = Bas
-                     and then Is_Fixed_Point_Type (Etype (F1))
-                     and then Is_Fixed_Point_Type (Etype (F2)))
+                   (Base_Type (Type_Of (Ent)) = Bas
+                     and then Is_Fixed_Point_Type (Type_Of (F1))
+                     and then Is_Fixed_Point_Type (Type_Of (F2)))
                then
                   return True;
                end if;
@@ -7234,12 +7500,14 @@ package body Sem_Ch4 is
 
       begin
          if not Is_Overloaded (R) then
-            Check_Arithmetic_Pair (T, Etype (R), Op_Id, N);
+            Check_Arithmetic_Pair
+              (T, Operand_Type_Without_Null (Etype (R)), Op_Id, N);
 
          else
             Get_First_Interp (R, I, It);
             while Present (It.Typ) loop
-               Check_Arithmetic_Pair (T, It.Typ, Op_Id, N);
+               Check_Arithmetic_Pair
+                 (T, Operand_Type_Without_Null (It.Typ), Op_Id, N);
                Get_Next_Interp (I, It);
             end loop;
          end if;
@@ -7254,12 +7522,12 @@ package body Sem_Ch4 is
 
    begin
       if not Is_Overloaded (L) then
-         Check_Right_Argument (Etype (L));
+         Check_Right_Argument (Operand_Type_Without_Null (Etype (L)));
 
       else
          Get_First_Interp (L, I, It);
          while Present (It.Typ) loop
-            Check_Right_Argument (It.Typ);
+            Check_Right_Argument (Operand_Type_Without_Null (It.Typ));
             Get_Next_Interp (I, It);
          end loop;
       end if;
@@ -7319,12 +7587,12 @@ package body Sem_Ch4 is
             null;
 
          elsif not Is_Overloaded (R) then
-            Check_Boolean_Pair (T, Etype (R));
+            Check_Boolean_Pair (T, Operand_Type_Without_Null (Etype (R)));
 
          else
             Get_First_Interp (R, I, It);
             while Present (It.Typ) loop
-               Check_Boolean_Pair (T, It.Typ);
+               Check_Boolean_Pair (T, Operand_Type_Without_Null (It.Typ));
                Get_Next_Interp (I, It);
             end loop;
          end if;
@@ -7339,12 +7607,12 @@ package body Sem_Ch4 is
 
    begin
       if not Is_Overloaded (L) then
-         Check_Right_Argument (Etype (L));
+         Check_Right_Argument (Operand_Type_Without_Null (Etype (L)));
 
       else
          Get_First_Interp (L, I, It);
          while Present (It.Typ) loop
-            Check_Right_Argument (It.Typ);
+            Check_Right_Argument (Operand_Type_Without_Null (It.Typ));
             Get_Next_Interp (I, It);
          end loop;
       end if;
@@ -7368,11 +7636,21 @@ package body Sem_Ch4 is
       Op_Name : constant Name_Id := Chars (Op_Id);
       Op_Typ  : Entity_Id renames Standard_Boolean;
 
+      function Opnd_Type (T : Entity_Id) return Entity_Id is
+        (if Op_Name in Name_Op_Eq | Name_Op_Ne
+         then T
+         else Operand_Type_Without_Null (T));
+      --  The type of an operand whose interpretation has type T: null is an
+      --  operand of the equality operators only (GNAT extension, AI22-0152-1)
+
       function Try_Left_Interp (T : Entity_Id) return Entity_Id;
       --  Try an interpretation of the left operand with type T. Return the
       --  type of the interpretation of the right operand making up a valid
       --  operand pair, or else Any_Type if the right operand is ambiguous,
       --  otherwise Empty if no such pair exists.
+
+      function Compared_Type return Entity_Id;
+      --  The type of the operands, once their types are known
 
       function Is_Valid_Comparison_Type (T : Entity_Id) return Boolean;
       --  Return true if T is a valid comparison type
@@ -7385,6 +7663,22 @@ package body Sem_Ch4 is
       function Is_Valid_Pair (T1, T2 : Entity_Id) return Boolean;
       --  Return true if T1 and T2 constitute a valid pair of operand types for
       --  L and R respectively.
+
+      -------------------
+      -- Compared_Type --
+      -------------------
+
+      function Compared_Type return Entity_Id is
+         TL : constant Entity_Id := Opnd_Type (Etype (L));
+         TR : constant Entity_Id := Opnd_Type (Etype (R));
+
+      begin
+         if TL = Etype (L) and then TR = Etype (R) then
+            return Find_Unique_Type (L, R);
+         else
+            return Specific_Type (TL, TR);
+         end if;
+      end Compared_Type;
 
       ---------------------
       -- Try_Left_Interp --
@@ -7405,7 +7699,7 @@ package body Sem_Ch4 is
          --  Loop through the interpretations of the right operand
 
          elsif not Is_Overloaded (R) then
-            if Is_Valid_Pair (T, Etype (R)) then
+            if Is_Valid_Pair (T, Opnd_Type (Etype (R))) then
                return Etype (R);
             end if;
 
@@ -7415,11 +7709,12 @@ package body Sem_Ch4 is
 
             Get_First_Interp (R, I, It);
             while Present (It.Typ) loop
-               if Is_Valid_Pair (T, It.Typ) then
+               if Is_Valid_Pair (T, Opnd_Type (It.Typ)) then
                   --  If several interpretations are possible, disambiguate
 
                   if Present (R_Typ)
-                    and then Base_Type (It.Typ) /= Base_Type (R_Typ)
+                    and then
+                      Base_Type (Opnd_Type (It.Typ)) /= Base_Type (R_Typ)
                   then
                      It := Disambiguate (R, Valid_I, I, Any_Type);
 
@@ -7432,7 +7727,7 @@ package body Sem_Ch4 is
                      Valid_I := I;
                   end if;
 
-                  R_Typ := It.Typ;
+                  R_Typ := Opnd_Type (It.Typ);
                end if;
 
                Get_Next_Interp (I, It);
@@ -7589,11 +7884,11 @@ package body Sem_Ch4 is
       --  Loop through the interpretations of the left operand
 
       if not Is_Overloaded (L) then
-         T := Try_Left_Interp (Etype (L));
+         T := Try_Left_Interp (Opnd_Type (Etype (L)));
 
          if Present (T) then
             Set_Etype (R, T);
-            Add_One_Interp (N, Op_Id, Op_Typ, Find_Unique_Type (L, R));
+            Add_One_Interp (N, Op_Id, Op_Typ, Compared_Type);
          end if;
 
       else
@@ -7603,13 +7898,14 @@ package body Sem_Ch4 is
 
          Get_First_Interp (L, I, It);
          while Present (It.Typ) loop
-            T := Try_Left_Interp (It.Typ);
+            T := Try_Left_Interp (Opnd_Type (It.Typ));
 
             if Present (T) then
                --  If several interpretations are possible, disambiguate
 
                if Present (L_Typ)
-                 and then Base_Type (It.Typ) /= Base_Type (L_Typ)
+                 and then
+                   Base_Type (Opnd_Type (It.Typ)) /= Base_Type (L_Typ)
                then
                   It := Disambiguate (L, Valid_I, I, Any_Type);
 
@@ -7625,7 +7921,7 @@ package body Sem_Ch4 is
                   Valid_I := I;
                end if;
 
-               L_Typ := It.Typ;
+               L_Typ := Opnd_Type (It.Typ);
                R_Typ := T;
             end if;
 
@@ -7641,10 +7937,210 @@ package body Sem_Ch4 is
          if Present (L_Typ) then
             Set_Etype (L, L_Typ);
             Set_Etype (R, R_Typ);
-            Add_One_Interp (N, Op_Id, Op_Typ, Find_Unique_Type (L, R));
+            Add_One_Interp (N, Op_Id, Op_Typ, Compared_Type);
          end if;
       end if;
    end Find_Comparison_Equality_Types;
+
+   ----------------------------
+   -- Find_Optional_Equality --
+   ----------------------------
+
+   procedure Find_Optional_Equality (N : Node_Id) is
+      Is_Op : constant Boolean := Nkind (N) in N_Op;
+      Op    : constant Node_Id := (if Is_Op then N else Name (N));
+      L     : Node_Id;
+      R     : Node_Id;
+      Op_Id : Entity_Id;
+
+      function Has_Equality (T : Entity_Id) return Boolean;
+      --  False if T is a limited type without any equality, predefined or
+      --  declared for it: no use clause could make one visible.
+
+      function Has_Type (Opnd : Node_Id; T : Entity_Id) return Boolean;
+      --  True if Opnd has an interpretation of type T, or is an aggregate or
+      --  a literal that may be of type T
+
+      function Other_Type return Entity_Id;
+      --  Return a type with an equality that is not optional and is the type
+      --  of an interpretation of both operands, or Empty. Its equality is not
+      --  visible, since N has no interpretation.
+
+      function Other_Type_Of (Opnd, Other : Node_Id) return Entity_Id;
+      --  The same, for the interpretations of the overloaded operand Opnd
+
+      ------------------
+      -- Has_Equality --
+      ------------------
+
+      function Has_Equality (T : Entity_Id) return Boolean is
+         E : Entity_Id;
+
+      begin
+         if not Is_Limited_Type (T) then
+            return True;
+         end if;
+
+         E := Get_Name_Entity_Id (Name_Op_Eq);
+         while Present (E) loop
+            if Ekind (E) = E_Function
+              and then not Is_Hidden (E)
+              and then not Is_Abstract_Subprogram (E)
+              and then Present (First_Formal (E))
+              and then Base_Type (Etype (First_Formal (E))) = Base_Type (T)
+            then
+               return True;
+            end if;
+
+            E := Homonym (E);
+         end loop;
+
+         return False;
+      end Has_Equality;
+
+      --------------
+      -- Has_Type --
+      --------------
+
+      function Has_Type (Opnd : Node_Id; T : Entity_Id) return Boolean is
+         I  : Interp_Index;
+         It : Interp;
+
+      begin
+         if Nkind (Opnd) in N_Aggregate
+                          | N_Character_Literal
+                          | N_Extension_Aggregate
+                          | N_Integer_Literal
+                          | N_Real_Literal
+                          | N_String_Literal
+         then
+            return Has_Compatible_Type (Opnd, T);
+
+         elsif not Is_Overloaded (Opnd) then
+            return Base_Type (Etype (Opnd)) = Base_Type (T);
+         end if;
+
+         Get_First_Interp (Opnd, I, It);
+         while Present (It.Typ) loop
+            if Base_Type (It.Typ) = Base_Type (T) then
+               return True;
+            end if;
+
+            Get_Next_Interp (I, It);
+         end loop;
+
+         return False;
+      end Has_Type;
+
+      ----------------
+      -- Other_Type --
+      ----------------
+
+      function Other_Type return Entity_Id is
+         Result : Entity_Id := Empty;
+
+      begin
+         if Is_Overloaded (L) then
+            Result := Other_Type_Of (L, R);
+         end if;
+
+         if No (Result) and then Is_Overloaded (R) then
+            Result := Other_Type_Of (R, L);
+         end if;
+
+         return Result;
+      end Other_Type;
+
+      -------------------
+      -- Other_Type_Of --
+      -------------------
+
+      function Other_Type_Of (Opnd, Other : Node_Id) return Entity_Id is
+         I  : Interp_Index;
+         It : Interp;
+
+      begin
+         Get_First_Interp (Opnd, I, It);
+         while Present (It.Typ) loop
+            if not Is_Optional_Type (It.Typ)
+              and then Has_Type (Other, It.Typ)
+              and then Has_Equality (It.Typ)
+            then
+               return It.Typ;
+            end if;
+
+            Get_Next_Interp (I, It);
+         end loop;
+
+         return Empty;
+      end Other_Type_Of;
+
+   --  Start of processing for Find_Optional_Equality
+
+   begin
+      if Is_Op then
+         L := Left_Opnd (N);
+         R := Right_Opnd (N);
+
+      elsif Nkind (Op) not in N_Has_Entity
+        or else Chars (Op) not in Name_Op_Eq | Name_Op_Ne
+      then
+         return;
+
+      else
+         L := First_Actual (N);
+         R := (if Present (L) then Next_Actual (L) else Empty);
+      end if;
+
+      if No (R)
+        or else (not Is_Op and then Present (Next_Actual (R)))
+        or else Etype (L) = Any_Type
+        or else Etype (R) = Any_Type
+      then
+         return;
+      end if;
+
+      --  The error message, if any, is about the other types
+
+      if Present (Candidate_Type) and then Is_Optional_Type (Candidate_Type)
+      then
+         Candidate_Type := Empty;
+      end if;
+
+      --  A use clause for another type (possibly the T of null or T), whose
+      --  equality is preferred when it is visible, would silently change the
+      --  meaning of N: this is an error, as if there were no optional
+      --  interpretation.
+
+      --  (Not if the name of the operator is an expanded name, which no use
+      --  clause concerns: the equality of the other type is not in the package
+      --  that it names, since there is no other interpretation.)
+
+      if Nkind (Op) /= N_Expanded_Name and then Present (Other_Type) then
+         Candidate_Type := Other_Type;
+         return;
+      end if;
+
+      Optional_Equality_Visible := True;
+
+      Op_Id := Get_Name_Entity_Id (Chars (Op));
+      while Present (Op_Id) loop
+         if Ekind (Op_Id) = E_Operator then
+            Find_Comparison_Equality_Types (L, R, Op_Id, N);
+
+            --  As in Analyze_One_Call
+
+            if not Is_Op and then Etype (N) /= Any_Type then
+               Set_Entity (Op, Op_Id);
+               Set_Etype  (Op, Etype (N));
+            end if;
+         end if;
+
+         Op_Id := Homonym (Op_Id);
+      end loop;
+
+      Optional_Equality_Visible := False;
+   end Find_Optional_Equality;
 
    ------------------------------
    -- Find_Concatenation_Types --
@@ -7698,20 +8194,23 @@ package body Sem_Ch4 is
    is
       Index : Interp_Index;
       It    : Interp;
+      T     : Entity_Id := Operand_Type_Without_Null (Etype (R));
 
    begin
       if not Is_Overloaded (R) then
-         if Etype (R) = Universal_Integer then
+         if T = Universal_Integer then
             Add_One_Interp (N, Op_Id, Any_Modular);
-         elsif Valid_Boolean_Arg (Etype (R)) then
-            Add_One_Interp (N, Op_Id, Etype (R));
+         elsif Valid_Boolean_Arg (T) then
+            Add_One_Interp (N, Op_Id, T);
          end if;
 
       else
          Get_First_Interp (R, Index, It);
          while Present (It.Typ) loop
-            if Valid_Boolean_Arg (It.Typ) then
-               Add_One_Interp (N, Op_Id, It.Typ);
+            T := Operand_Type_Without_Null (It.Typ);
+
+            if Valid_Boolean_Arg (T) then
+               Add_One_Interp (N, Op_Id, T);
             end if;
 
             Get_Next_Interp (Index, It);
@@ -7805,20 +8304,23 @@ package body Sem_Ch4 is
    is
       Index : Interp_Index;
       It    : Interp;
+      T     : Entity_Id := Operand_Type_Without_Null (Etype (R));
 
    begin
       if not Is_Overloaded (R) then
-         if Is_Numeric_Type (Etype (R)) then
-            Add_One_Interp (N, Op_Id, Base_Type (Etype (R)));
+         if Is_Numeric_Type (T) then
+            Add_One_Interp (N, Op_Id, Base_Type (T));
          end if;
 
       else
          Get_First_Interp (R, Index, It);
          while Present (It.Typ) loop
-            if Is_Numeric_Type (It.Typ) then
-               if Is_Effectively_Visible_Operator (N, Base_Type (It.Typ))
+            T := Operand_Type_Without_Null (It.Typ);
+
+            if Is_Numeric_Type (T) then
+               if Is_Effectively_Visible_Operator (N, Base_Type (T))
                then
-                  Add_One_Interp (N, Op_Id, Base_Type (It.Typ));
+                  Add_One_Interp (N, Op_Id, Base_Type (T));
                end if;
             end if;
 
@@ -7826,6 +8328,18 @@ package body Sem_Ch4 is
          end loop;
       end if;
    end Find_Unary_Types;
+
+   ----------------------
+   -- Is_Equality_Call --
+   ----------------------
+
+   function Is_Equality_Call (N : Node_Id) return Boolean is
+   begin
+      return Optional_Objects_Used
+        and then Nkind (N) = N_Function_Call
+        and then Is_Entity_Name (Name (N))
+        and then Chars (Name (N)) in Name_Op_Eq | Name_Op_Ne;
+   end Is_Equality_Call;
 
    ------------------
    -- Junk_Operand --
@@ -7916,6 +8430,20 @@ package body Sem_Ch4 is
    procedure Operator_Check (N : Node_Id) is
    begin
       Remove_Abstract_Operations (N);
+      Set_Optional_Operator_Type (N);
+
+      --  GNAT extension (AI22-0152-1): the equality of an optional type that
+      --  no use clause makes visible. This is tried before the equality of an
+      --  optional object and of a value (see below), which converts one of the
+      --  operands: O = F compares optional objects if a function F returns
+      --  one, whether or not the equality of the value is visible.
+
+      if Etype (N) = Any_Type
+        and then Optional_Objects_Used
+        and then Nkind (N) in N_Op_Eq | N_Op_Ne
+      then
+         Find_Optional_Equality (N);
+      end if;
 
       --  GNAT extension (AI22-0152-1): an operand that is an optional object
       --  (see Optional_Objects.Retry_Optional_Operator)
@@ -8575,7 +9103,8 @@ package body Sem_Ch4 is
                      while Present (It.Nam) loop
                         if Scope (It.Nam) = Standard_Standard
                           and then Base_Type (It.Typ) =
-                                   Base_Type (Etype (Abstract_Op))
+                                   Base_Type
+                                     (Type_Without_Null (Etype (Abstract_Op)))
                         then
                            Remove_Interp (I);
                         end if;
@@ -8636,7 +9165,9 @@ package body Sem_Ch4 is
                   Get_First_Interp (N, I, It);
                   while Present (It.Nam) loop
                      if Scope (It.Nam) = Standard_Standard
-                       and then It.Typ = Base_Type (Etype (Abstract_Op))
+                       and then It.Typ =
+                                Base_Type
+                                  (Type_Without_Null (Etype (Abstract_Op)))
                      then
                         Remove_Interp (I);
                      end if;
@@ -8685,6 +9216,82 @@ package body Sem_Ch4 is
          end if;
       end if;
    end Remove_Abstract_Operations;
+
+   --------------------------------
+   -- Set_Optional_Operator_Type --
+   --------------------------------
+
+   procedure Set_Optional_Operator_Type (N : Node_Id) is
+      Nam : constant Node_Id :=
+              (if Nkind (N) = N_Function_Call then Name (N) else N);
+      I   : Interp_Index;
+      I1  : Interp_Index;
+      It  : Interp;
+      It1 : Interp := No_Interp;
+      Num : Nat    := 0;
+
+   begin
+      if not Optional_Objects_Used
+        or else Etype (N) = Any_Type
+        or else not (Nkind (Nam) in N_Op or else Is_Entity_Name (Nam))
+        or else Chars (Nam) not in Any_Operator_Name
+      then
+         return;
+      end if;
+
+      if Is_Overloaded (N) then
+         Get_First_Interp (N, I, It);
+         while Present (It.Typ) loop
+            if Ekind (It.Nam) = E_Function
+              and then Is_Optional_Type (Etype (It.Nam))
+            then
+               I1  := I;
+               It1 := It;
+            end if;
+
+            Get_Next_Interp (I, It);
+         end loop;
+
+         if It1 = No_Interp then
+            return;
+         end if;
+
+         Get_First_Interp (N, I, It);
+         while Present (It.Typ) loop
+            if Ekind (It.Nam) = E_Operator
+              and then It.Typ = It1.Typ
+              and then Disambiguate (N, I1, I, It.Typ).Nam = It1.Nam
+            then
+               Remove_Interp (I);
+
+               --  Following interpretations have moved
+
+               if I < I1 then
+                  I1 := I1 - 1;
+               end if;
+            else
+               Num := Num + 1;
+            end if;
+
+            Get_Next_Interp (I, It);
+         end loop;
+
+         if Num > 1 then
+            return;
+         end if;
+
+         Set_Is_Overloaded (N, False);
+         Set_Is_Overloaded (Nam, False);
+         Set_Entity (Nam, It1.Nam);
+      end if;
+
+      if Present (Entity (Nam))
+        and then Ekind (Entity (Nam)) = E_Function
+        and then Is_Optional_Type (Etype (Entity (Nam)))
+      then
+         Set_Etype (N, Base_Type (Etype (Entity (Nam))));
+      end if;
+   end Set_Optional_Operator_Type;
 
    ----------------------------
    -- Try_Container_Indexing --
@@ -9658,7 +10265,7 @@ package body Sem_Ch4 is
            and then not
              (Optional_Conversion_OK (Etype (Formal), Actual)
                and then (Ekind (Formal) = E_In_Parameter
-                          or else not Is_Optional_Wrapper (Etype (Formal))))
+                          or else not Is_Optional_Type (Etype (Formal))))
          then
             return False;
          end if;

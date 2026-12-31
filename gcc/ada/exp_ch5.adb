@@ -2251,11 +2251,32 @@ package body Exp_Ch5 is
       Ent : Entity_Id;
       --  The entity of the left-hand side
 
+      procedure Mark_Optional_Assignment (Asn : Node_Id);
+      --  GNAT extension (AI22-0152-1): Asn is the assignment that replaces N.
+      --  If the target is of an optional subtype with a predicate, have Asn
+      --  processed as an assignment from the source, whose source is captured
+      --  if need be (see Optional_Objects.Capture_Assignment_Source): the
+      --  predicate is checked on X.L in X := @.L, and the pins of that check
+      --  must be removed before X is replaced.
+
       function Replace_Target (N : Node_Id) return Traverse_Result;
       --  Replace occurrences of the target name by the proper entity: either
       --  the entity of the LHS in simple cases, or the formal of the
       --  constructed procedure otherwise. Mark all nodes as Analyzed=False
       --  so reanalysis will occur.
+
+      ------------------------------
+      -- Mark_Optional_Assignment --
+      ------------------------------
+
+      procedure Mark_Optional_Assignment (Asn : Node_Id) is
+      begin
+         if Is_Optional_Wrapper (LHS_Typ) and then Predicate_Enabled (LHS_Typ)
+         then
+            Set_Analyzed (Name (Asn), False);
+            Set_Comes_From_Source (Asn, True);
+         end if;
+      end Mark_Optional_Assignment;
 
       --------------------
       -- Replace_Target --
@@ -2275,6 +2296,7 @@ package body Exp_Ch5 is
 
       --  Local variables
 
+      Asn     : Node_Id;
       New_RHS : Node_Id;
       Proc_Id : Entity_Id;
 
@@ -2298,6 +2320,7 @@ package body Exp_Ch5 is
            Make_Assignment_Statement (Loc,
              Name       => Relocate_Node (LHS),
              Expression => New_RHS));
+         Mark_Optional_Assignment (N);
 
       --  The left-hand side is not a direct name, but is side-effect-free.
       --  Capture its value in a temporary to avoid generating a procedure.
@@ -2379,6 +2402,12 @@ package body Exp_Ch5 is
          Ent := Make_Temporary (Loc, 'T');
          Replace_Target_Name (New_RHS);
 
+         Asn :=
+           Make_Assignment_Statement (Loc,
+             Name       => New_Occurrence_Of (Ent, Loc),
+             Expression => New_RHS);
+         Mark_Optional_Assignment (Asn);
+
          --  Generate:
          --    procedure P (T : in out LHS_Typ) is
          --    begin
@@ -2404,10 +2433,7 @@ package body Exp_Ch5 is
 
              Handled_Statement_Sequence =>
                Make_Handled_Sequence_Of_Statements (Loc,
-                 Statements => New_List (
-                   Make_Assignment_Statement (Loc,
-                     Name       => New_Occurrence_Of (Ent, Loc),
-                     Expression => New_RHS)))));
+                 Statements => New_List (Asn))));
 
          --  Generate:
          --    P (LHS);
@@ -2442,7 +2468,41 @@ package body Exp_Ch5 is
         Get_Corresponding_Mutably_Tagged_Type_If_Present
           (Underlying_Type (Etype (Lhs)));
 
+      procedure Check_Optional_Subtypes;
+      --  Lhs is optional: check that the value of Rhs belongs to its subtype,
+      --  and to the subtype of the operand of a view conversion.
+
+      -----------------------------
+      -- Check_Optional_Subtypes --
+      -----------------------------
+
+      procedure Check_Optional_Subtypes is
+         View : Node_Id := Lhs;
+
+      begin
+         Apply_Optional_Subtype_Check (Rhs, Typ);
+
+         loop
+            if Is_Entity_Name (View)
+              and then Is_Object (Entity (View))
+              and then Present (Renamed_Object (Entity (View)))
+            then
+               View := Renamed_Object (Entity (View));
+            elsif Nkind (View) = N_Type_Conversion then
+               View := Expression (View);
+            else
+               exit;
+            end if;
+
+            Apply_Optional_Subtype_Check (Rhs, Etype (View));
+         end loop;
+      end Check_Optional_Subtypes;
+
+      --  Local variables
+
       Exp : Node_Id;
+
+   --  Start of processing for Expand_N_Assignment_Statement
 
    begin
       --  Special case to check right away, if the Componentwise_Assignment
@@ -2479,6 +2539,24 @@ package body Exp_Ch5 is
          return;
       end if;
 
+      --  GNAT extension (AI22-0152-1): X := null for a scalar optional (its
+      --  other assignments are ordinary record assignments)
+
+      if Is_Inline_Optional (Base_Type (Typ)) and then Nkind (Rhs) = N_Null
+      then
+         --  The predicate of the target may exclude null. The null literal is
+         --  resolved again as a parameter of the predicate function.
+
+         if Predicate_Enabled (Typ) and then not Suppress_Assignment_Checks (N)
+         then
+            Set_Analyzed (Rhs, False);
+            Insert_Action (N, Make_Predicate_Check (Typ, New_Copy (Rhs)));
+         end if;
+
+         Expand_Inline_Null_Assignment (N);
+         return;
+      end if;
+
       --  GNAT extension (AI22-0152-1): assignment to an optional object.
       --  The standard protocol for controlled types (finalize the target,
       --  then copy and adjust) cannot be used, since the new value may be
@@ -2490,6 +2568,11 @@ package body Exp_Ch5 is
                    or else (not No_Ctrl_Actions (N)
                              and then not No_Finalize_Actions (N)))
       then
+         if Nkind (Rhs) /= N_Null and then not Suppress_Assignment_Checks (N)
+         then
+            Check_Optional_Subtypes;
+         end if;
+
          Expand_Optional_Assignment (N);
          return;
 
@@ -2609,6 +2692,26 @@ package body Exp_Ch5 is
             end if;
 
             Apply_Predicate_Check (Rhs, Typ);
+
+            --  GNAT extension (AI22-0152-1): the default value of an optional
+            --  component is checked when it has been assigned. If the aggregate
+            --  is built in place, this is done by Exp_Aggr.Late_Expansion.
+
+            if Is_Optional_Wrapper (Typ)
+              and then Nkind (Rhs) = N_Aggregate
+              and then not Is_Delayed_Aggregate (Rhs)
+              and then Predicate_Enabled (Typ)
+              and then Inside_Init_Proc
+            then
+               Insert_Action_After
+                 (N, Make_Default_Predicate_Check (Lhs, Typ));
+            end if;
+
+            --  GNAT extension (AI22-0152-1): null or S, S being a subtype
+
+            if Is_Optional_Type (Typ) then
+               Check_Optional_Subtypes;
+            end if;
 
             --  If the generation of the check required capturing a function
             --  call to remove its side effects, and the assignment initially
