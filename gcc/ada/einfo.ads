@@ -4025,9 +4025,9 @@ package Einfo is
 
 --    Optional_Scalar_Subtype
 --       Defined in all type entities. GNAT extension (AI22-0152-1). Set for
---       the subtype of an optional wrapper flagged Is_Inline_Optional that
---       represents "null or S", where S is a scalar subtype other than the
---       first subtype of its type: denotes S (see package Optional_Objects).
+--       the subtype of an optional wrapper that represents "null or S", where
+--       S is a scalar or composite subtype other than the first subtype of
+--       its type: denotes S (see package Optional_Objects).
 --       Also set for the subtypes declared as that subtype. Empty for the
 --       wrapper itself, whose values are not restricted further.
 

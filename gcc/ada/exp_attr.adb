@@ -8563,9 +8563,9 @@ package body Exp_Attr is
          --  GNAT extension (AI22-0152-1): null or S. The function built below
          --  is that of the base type, null or T, without predicates.
 
-         elsif Present (Optional_Scalar_Subtype (Val_Typ))
-           or else (Is_Inline_Optional (Implementation_Base_Type (Val_Typ))
-                     and then Has_Predicates (Val_Typ))
+         elsif Is_Inline_Optional (Implementation_Base_Type (Val_Typ))
+           and then (Present (Optional_Scalar_Subtype (Val_Typ))
+                      or else Has_Predicates (Val_Typ))
          then
             Expr := Make_Optional_Subtype_Valid (Pref, Val_Typ);
 

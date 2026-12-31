@@ -6674,9 +6674,9 @@ package body Sem_Eval is
          return True;
 
       --  GNAT extension (AI22-0152-1): null or S1 and null or S2, where S1 and
-      --  S2 are scalar subtypes (see Optional_Objects), as S1 and S2
+      --  S2 are subtypes (see Optional_Objects), as S1 and S2
 
-      elsif Is_Inline_Optional (T1) and then Is_Inline_Optional (T2) then
+      elsif Have_Value_Subtypes (T1, T2) then
          return Base_Type (T1) = Base_Type (T2)
            and then Subtypes_Statically_Compatible
                       (Optional_Value_Subtype (T1),
@@ -6796,9 +6796,9 @@ package body Sem_Eval is
          return True;
 
       --  GNAT extension (AI22-0152-1): null or S1 and null or S2, where S1 and
-      --  S2 are scalar subtypes (see Optional_Objects), as S1 and S2
+      --  S2 are subtypes (see Optional_Objects), as S1 and S2
 
-      elsif Is_Inline_Optional (T1) and then Is_Inline_Optional (T2) then
+      elsif Have_Value_Subtypes (T1, T2) then
          return Base_Type (T1) = Base_Type (T2)
            and then Subtypes_Statically_Match
                       (Optional_Value_Subtype (T1),

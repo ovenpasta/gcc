@@ -1923,7 +1923,7 @@ package body Exp_Ch6 is
          Var   : Entity_Id;
 
       begin
-         if not Is_Legal_Copy then
+         if not (Is_Legal_Copy or else Opt_Copy) then
             return;
          end if;
 
@@ -2880,7 +2880,12 @@ package body Exp_Ch6 is
             goto Continue;
          end if;
 
-         Opt_Late := Opt_Copy and then not Is_Legal_Copy;
+         --  The formal of a boxed optional is only passed by reference to
+         --  avoid deep copies.
+
+         Opt_Late := Opt_Copy
+           and then Is_Inline_Optional (E_Formal)
+           and then not Is_Legal_Copy;
          Opt_Copy := Opt_Copy and then not Opt_Late;
 
          if Opt_Copy then
@@ -2945,6 +2950,7 @@ package body Exp_Ch6 is
 
          elsif Is_Access_Type (E_Formal)
            or else Is_Inline_Optional (E_Formal)
+           or else Present (Optional_Scalar_Subtype (E_Formal))
          then
             null;
 
@@ -3011,6 +3017,13 @@ package body Exp_Ch6 is
                Add_Simple_Call_By_Copy_Code (Force => True);
 
             elsif Opt_Copy then
+
+               --  The copy of a boxed optional is finalized after the call
+
+               if Is_Optional_Wrapper (E_Formal) then
+                  Establish_Transient_Scope (N, Manage_Sec_Stack => False);
+               end if;
+
                Add_Call_By_Copy_Code;
 
             --  GNAT extension (AI22-0152-1): the call may have stored in the

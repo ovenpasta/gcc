@@ -2663,6 +2663,14 @@ package body Sem_Res is
          Debug_A_Exit ("resolving  ", N, "  (done, Etype = Any_Type)");
          return;
 
+      --  GNAT extension (AI22-0152-1): O'(...), where O includes null, is
+      --  converted to the subtype that is expected here
+
+      elsif Nkind (N) = N_Qualified_Expression
+        and then Is_Optional_Wrapper (Typ)
+      then
+         Convert_Qualified_Optional (N, Typ);
+
       --  GNAT extension (AI22-0152-1): an aggregate whose expected type is
       --  an optional wrapper type is an aggregate of the designated type,
       --  which is allocated. The aggregates of the wrapper type itself are
@@ -7871,6 +7879,16 @@ package body Sem_Res is
             Rewrite (Alt_Expr, Convert_To (Typ, Alt_Expr));
             Analyze_And_Resolve (Alt_Expr, Typ);
 
+         --  GNAT extension (AI22-0152-1): likewise for null or S, S being a
+         --  composite subtype, as in an if expression.
+
+         elsif Is_Optional_Wrapper (Typ)
+           and then not Optional_Subtype_Within (Alt_Typ, Typ)
+           and then not Inside_A_Generic
+         then
+            Rewrite (Alt_Expr, Qualify_Dependent_Optional (Alt_Expr, Typ));
+            Analyze_And_Resolve (Alt_Expr, Typ);
+
          elsif Is_Array_Type (Typ) then
             Apply_Length_Check (Alt_Expr, Typ);
          end if;
@@ -9865,6 +9883,10 @@ package body Sem_Res is
 
          elsif Is_Array_Type (Typ) then
             Apply_Length_Check (Expr, Typ);
+
+         elsif Is_Optional_Wrapper (Typ) then
+            Rewrite (Expr, Qualify_Dependent_Optional (Expr, Result_Type));
+            Analyze_And_Resolve (Expr, Result_Type);
 
          else
             Rewrite (Expr,

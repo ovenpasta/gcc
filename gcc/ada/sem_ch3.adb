@@ -6103,7 +6103,7 @@ package body Sem_Ch3 is
 
                --  GNAT extension (AI22-0152-1): a subtype of null or S
 
-               if Is_Inline_Optional (T) then
+               if Is_Optional_Type (T) then
                   Set_Optional_Scalar_Subtype
                     (Id, Optional_Scalar_Subtype (T));
                end if;
@@ -14109,7 +14109,7 @@ package body Sem_Ch3 is
 
             Mismatch :=
               Is_Constrained
-                (if Is_Inline_Optional (Prev_Typ)
+                (if Is_Optional_Type (Prev_Typ)
                  then Optional_Value_Subtype (Prev_Typ)
                  else Prev_Typ)
                 and then not Subtypes_Statically_Match (Prev_Typ, Curr_Typ);
@@ -18171,6 +18171,18 @@ package body Sem_Ch3 is
       if Is_Inline_Optional (Parent_Type) then
          Error_Msg_NE
            ("derivation from & is not yet supported", Indic, Parent_Type);
+         Parent_Type := Any_Type;
+
+      --  A formal type derived from null or S, S constrained: its values would
+      --  not be checked.
+
+      elsif Present (Optional_Scalar_Subtype (Parent_Type))
+        and then Is_Generic_Type (T)
+      then
+         Error_Msg_NE
+           ("derivation from & is not yet supported", Indic, Parent_Type);
+         Error_Msg_N
+           ("\the values would not be checked against its constraint", Indic);
          Parent_Type := Any_Type;
 
       --  The derived type would be a record with the same pointer, copied

@@ -7242,9 +7242,12 @@ package body Freeze is
 
             <<No_Implicit_Packing>>
 
-            --  GNAT extension (AI22-0152-1): freezing null or S freezes S
+            --  GNAT extension (AI22-0152-1): freezing null or S freezes S, if
+            --  it is scalar
 
-            if Present (Optional_Scalar_Subtype (E)) then
+            if Present (Optional_Scalar_Subtype (E))
+              and then Is_Scalar_Type (Optional_Scalar_Subtype (E))
+            then
                Freeze_And_Append (Optional_Scalar_Subtype (E), N, Result);
             end if;
 

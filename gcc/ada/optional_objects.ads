@@ -126,12 +126,21 @@
 --  First or Succ, are those of V (Use_Optional_Value_Prefix), and a use type
 --  clause for it also applies to V (Add_Optional_Use_Clause).
 
+--  Likewise, for a composite type T, "null or S" for another subtype S of T
+--  ("null or String (1 .. 3)") is a subtype of the boxed wrapper of T whose
+--  field Optional_Scalar_Subtype denotes S. A T value V is converted to it by
+--  (_p => new S'(V)), or new S'(S (V)) for an array. A value of null or T is
+--  copied if its bounds must become those of S (Apply_Boxed_Subtype_Check),
+--  and so is an actual of mode out or in out if the subtypes do not match. S
+--  is not frozen with null or S, as T may be recursive.
+
 --  Supported for now: scalar subtypes, nonlimited record and array types,
 --  specific tagged types (not class-wide, interface or abstract types), and
 --  private types whose full view is not elementary where it is visible (where
 --  only the partial view is seen, the value is held in a block whatever the
---  full view), without constraint; for a type of another unit, not through a
---  limited view, nor an incomplete type.
+--  full view), the constraint of S, if any, not depending on a discriminant,
+--  and a composite S other than the first subtype having no predicate; for a
+--  type of another unit, not through a limited view, nor an incomplete type.
 
 --  In a generic unit (not in the profile of a generic subprogram), null or
 --  E for a formal type E, a type of the template or another type. For a
@@ -229,7 +238,10 @@ package Optional_Objects is
    --  none yet, and return its parent type (Sem_Ch3 then calls Derive_
    --  Subprograms). Otherwise return Empty.
 
-   procedure Apply_Optional_Subtype_Check (N : Node_Id; Typ : Entity_Id);
+   procedure Apply_Optional_Subtype_Check
+     (N          : Node_Id;
+      Typ        : Entity_Id;
+      No_Sliding : Boolean := False);
    --  Typ is a subtype "null or S" of an inline wrapper, and N an analyzed
    --  expression of the type of this wrapper, whose value takes subtype Typ.
    --  Unless this is known from the subtype of N, insert before N the checks
@@ -249,6 +261,11 @@ package Optional_Objects is
    --  values), Exp_Ch5 (assignments) and Exp_Ch4 (conversions). No effect if
    --  Typ is the wrapper itself: a T value is checked when it is converted
    --  (T'(V), see Resolve_Optional_Conversion).
+   --
+   --  For a boxed wrapper, S being a composite subtype, the check is that of a
+   --  conversion to S: N is replaced by a copy whose value is converted to S.
+   --  If No_Sliding is True (N is the operand of a qualified expression), the
+   --  bounds of an array are compared instead.
 
    function Capture_Assignment_Source (N : Node_Id) return Boolean;
    --  Called by Sem_Ch5.Analyze_Assignment for assignment statement N, before
@@ -273,6 +290,25 @@ package Optional_Objects is
    --  with the appropriate protocol, for example a move of a new value
    --  rather than a copy), analyze it and return True. Otherwise return
    --  False.
+
+   procedure Capture_Boxed_Value (N : Node_Id);
+   --  Replace N, a boxed optional expression, by a reference to a temporary
+   --  that holds its value, on which checks can be made. The temporary owns
+   --  the value: it is finalized also if N is in a branch of a conditional
+   --  expression, unlike a capture by Remove_Side_Effects.
+
+   procedure Convert_Qualified_Optional (N : Node_Id; Typ : Entity_Id);
+   --  N is a qualified expression O'(...), analyzed but not resolved, whose
+   --  expected type is Typ. If O and Typ are optional subtypes of the same
+   --  wrapper type, and the values of O may not belong to Typ, or O has a
+   --  predicate that Typ may not have, make N an explicit conversion to Typ.
+   --  The operand of N may become an aggregate or a conditional expression,
+   --  from which the front end strips the qualification in order to build it
+   --  in place in an object of subtype Typ, without any check. It does not do
+   --  so with a conversion, whose expansion
+   --  checks and converts the value, once O' has been checked. As the operand
+   --  of a qualified expression, N is converted to the wrapper type only: the
+   --  outer qualification checks the value, whose bounds must not change.
 
    procedure Convert_Scalar_Optional_Operand (N : Node_Id);
    --  Called by Sem_Res for type conversion N before its resolution, its
@@ -813,6 +849,10 @@ package Optional_Objects is
    --  Type cannot be replaced by null or T as it is for other derived types
    --  (see Defer_Derivation).
 
+   function Have_Value_Subtypes (T1, T2 : Entity_Id) return Boolean;
+   --  True if T1 and T2 are optional subtypes null or S1 and null or S2, S1 or
+   --  S2 being possibly constrained. Two boxed wrappers match as records.
+
    function Inherited_Optional_Formal (Formal : Entity_Id) return Entity_Id;
    --  Formal is a formal of a subprogram. If the subprogram is inherited and
    --  Formal is of the optional wrapper of the derived type (see Defer_
@@ -1074,6 +1114,15 @@ package Optional_Objects is
    --  the rewriting of a subtype indication with a null inclusion. Used to
    --  avoid processing a null inclusion twice (reanalysis, copies of trees).
 
+   function Known_In_Optional_Subtype
+     (N   : Node_Id;
+      Typ : Entity_Id) return Boolean;
+   --  Typ is a subtype of a wrapper, and N an expression of the type
+   --  of the wrapper. True if the value of N is known to be null or to belong
+   --  to the subtype S of Typ, null or S. The type of N is only relied upon
+   --  for the names, calls and conversions: the context gives its subtype to
+   --  the other expressions (conditional expressions, for example).
+
    function Legal_Null_Inclusion
      (Ind      : Node_Id;
       Context  : Node_Id;
@@ -1212,6 +1261,10 @@ package Optional_Objects is
    --  Empty. Used by Sem_Ch12.Save_Global_References: the references in E
    --  are saved in the generic template, the rewriting being done again in
    --  each instance.
+
+   function Optional_Subtype_Within (Sub1, Sub2 : Entity_Id) return Boolean;
+   --  True if the values of Sub1 are known to belong to Sub2, two subtypes of
+   --  the same wrapper
 
    function Optional_Types_Compatible
      (Typ    : Entity_Id;
@@ -1453,6 +1506,15 @@ package Optional_Objects is
    --  result, and resolve it. This is also done if N is only preanalyzed: the
    --  expansion of N must not take the result, if converted, for that of a
    --  call, which would need no adjustment.
+
+   function Qualify_Dependent_Optional
+     (Expr : Node_Id; Typ : Entity_Id) return Node_Id;
+   --  Expr is a dependent expression of a conditional expression of subtype
+   --  Typ, null or S, S being composite. Return Typ'(Expr), by which Expr is
+   --  replaced. The value of Expr slides to S, as if there were no conditional
+   --  expression, so Expr is converted first unless its value is known to
+   --  belong to Typ, or it is itself a conditional expression, whose dependent
+   --  expressions are treated in the same way.
 
    procedure Qualify_Intrinsic_Operands (N : Node_Id; Nam : Entity_Id);
    --  N is an operator that denotes the intrinsic function Nam and is about to

@@ -445,12 +445,14 @@ package body Sem_Ch5 is
       Analyze (Lhs);
 
       --  Ensure that we never do an assignment on a variable marked as
-      --  Is_Safe_To_Reevaluate.
+      --  Is_Safe_To_Reevaluate, except for the only assignment to a copy of an
+      --  optional value (see Optional_Objects.Apply_Boxed_Subtype_Check).
 
       pragma Assert
         (not Is_Entity_Name (Lhs)
           or else Ekind (Entity (Lhs)) /= E_Variable
-          or else not Is_Safe_To_Reevaluate (Entity (Lhs)));
+          or else not Is_Safe_To_Reevaluate (Entity (Lhs))
+          or else Is_Optional_Wrapper (Etype (Entity (Lhs))));
 
       --  Start type analysis for assignment
 

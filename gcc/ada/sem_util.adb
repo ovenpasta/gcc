@@ -30467,8 +30467,9 @@ package body Sem_Util is
       --  GNAT extension (AI22-0152-1): the scalar subtype S of null or S is
       --  only known to the subtype, like its predicate.
 
-      elsif Present (Optional_Scalar_Subtype (Typ))
-        or else (Is_Inline_Optional (Typ) and then Has_Predicates (Typ))
+      elsif Is_Inline_Optional (Typ)
+        and then (Present (Optional_Scalar_Subtype (Typ))
+                   or else Has_Predicates (Typ))
       then
          return Typ;
 

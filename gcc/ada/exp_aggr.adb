@@ -1411,10 +1411,14 @@ package body Exp_Aggr is
                --  an optional subtype with a predicate. The assignment to the
                --  component analyzes and checks it, as for an iterated
                --  component association: it would not be checked if it was
-               --  built in place.
+               --  built in place. Likewise for T'(T'(A)), as aggregate A is
+               --  not of the optional type.
 
                elsif Is_Optional_Wrapper (Comp_Typ)
-                 and then Predicate_Enabled (Comp_Typ)
+                 and then (Predicate_Enabled (Comp_Typ)
+                            or else (Nkind (Expr) = N_Qualified_Expression
+                                      and then not Is_Optional_Aggregate
+                                                     (Expr_Q)))
                then
                   null;
 
@@ -4650,6 +4654,17 @@ package body Exp_Aggr is
                Rewrite (Parent_Node, Make_Null_Statement (Loc));
             end if;
          end;
+
+      --  GNAT extension (AI22-0152-1): likewise for the operand of a qualified
+      --  expression that is checked or converted on a temporary, one that is
+      --  finalized also in a branch of a conditional expression.
+
+      elsif Is_Optional_Wrapper (Typ)
+        and then Nkind (Parent (N)) = N_Qualified_Expression
+        and then (Predicate_Enabled (Entity (Subtype_Mark (Parent (N))))
+                   or else Nkind (Parent (Parent (N))) = N_Type_Conversion)
+      then
+         Capture_Boxed_Value (N);
 
       --  Otherwise, create a temporary since aggregates have by-copy semantics
 

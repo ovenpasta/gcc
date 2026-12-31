@@ -1335,10 +1335,10 @@ package body Checks is
       if Is_Scalar_Type (Typ) then
          Apply_Scalar_Range_Check (N, Typ);
 
-      --  GNAT extension (AI22-0152-1): null or S, where S is a scalar subtype
+      --  GNAT extension (AI22-0152-1): null or S, S being a subtype
 
       elsif Present (Optional_Scalar_Subtype (Typ)) then
-         Apply_Optional_Subtype_Check (N, Typ);
+         Apply_Optional_Subtype_Check (N, Typ, No_Sliding);
 
       elsif Is_Array_Type (Typ) then
 
@@ -2956,6 +2956,12 @@ package body Checks is
 
       if Is_Entity_Name (N) and then not Is_Actual_Subtype (Typ) then
          Expr := New_Occurrence_Of (Entity (N), Loc);
+
+         --  GNAT extension (AI22-0152-1): see Predicate_Check_In_Scope
+
+         if Is_Optional_Wrapper (Typ) then
+            Preserve_Comes_From_Source (Expr, N);
+         end if;
 
       --  If the expression is not an entity, it may have side effects
 

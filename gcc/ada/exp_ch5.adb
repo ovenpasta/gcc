@@ -2468,7 +2468,41 @@ package body Exp_Ch5 is
         Get_Corresponding_Mutably_Tagged_Type_If_Present
           (Underlying_Type (Etype (Lhs)));
 
+      procedure Check_Optional_Subtypes;
+      --  Lhs is optional: check that the value of Rhs belongs to its subtype,
+      --  and to the subtype of the operand of a view conversion.
+
+      -----------------------------
+      -- Check_Optional_Subtypes --
+      -----------------------------
+
+      procedure Check_Optional_Subtypes is
+         View : Node_Id := Lhs;
+
+      begin
+         Apply_Optional_Subtype_Check (Rhs, Typ);
+
+         loop
+            if Is_Entity_Name (View)
+              and then Is_Object (Entity (View))
+              and then Present (Renamed_Object (Entity (View)))
+            then
+               View := Renamed_Object (Entity (View));
+            elsif Nkind (View) = N_Type_Conversion then
+               View := Expression (View);
+            else
+               exit;
+            end if;
+
+            Apply_Optional_Subtype_Check (Rhs, Etype (View));
+         end loop;
+      end Check_Optional_Subtypes;
+
+      --  Local variables
+
       Exp : Node_Id;
+
+   --  Start of processing for Expand_N_Assignment_Statement
 
    begin
       --  Special case to check right away, if the Componentwise_Assignment
@@ -2534,6 +2568,11 @@ package body Exp_Ch5 is
                    or else (not No_Ctrl_Actions (N)
                              and then not No_Finalize_Actions (N)))
       then
+         if Nkind (Rhs) /= N_Null and then not Suppress_Assignment_Checks (N)
+         then
+            Check_Optional_Subtypes;
+         end if;
+
          Expand_Optional_Assignment (N);
          return;
 
@@ -2668,33 +2707,10 @@ package body Exp_Ch5 is
                  (N, Make_Default_Predicate_Check (Lhs, Typ));
             end if;
 
-            --  GNAT extension (AI22-0152-1): null or S, where S is a scalar
-            --  subtype
+            --  GNAT extension (AI22-0152-1): null or S, S being a subtype
 
-            if Is_Inline_Optional (Typ) then
-               Apply_Optional_Subtype_Check (Rhs, Typ);
-
-               --  The value is also converted to the subtype of the operand of
-               --  a view conversion.
-
-               declare
-                  View : Node_Id := Lhs;
-               begin
-                  loop
-                     if Is_Entity_Name (View)
-                       and then Is_Object (Entity (View))
-                       and then Present (Renamed_Object (Entity (View)))
-                     then
-                        View := Renamed_Object (Entity (View));
-                     elsif Nkind (View) = N_Type_Conversion then
-                        View := Expression (View);
-                     else
-                        exit;
-                     end if;
-
-                     Apply_Optional_Subtype_Check (Rhs, Etype (View));
-                  end loop;
-               end;
+            if Is_Optional_Type (Typ) then
+               Check_Optional_Subtypes;
             end if;
 
             --  If the generation of the check required capturing a function
