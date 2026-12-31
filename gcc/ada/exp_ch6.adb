@@ -2738,6 +2738,13 @@ package body Exp_Ch6 is
          if Optional_Objects_Used and then Has_Optional_Dereference (Expr) then
             Evaluate_Optional_Name (Expr);
             return New_Copy_Tree (Expr);
+
+         --  The copy made for an inherited subprogram is of the parent type
+
+         elsif Present (Opt_Par) and then Opt_Copy then
+            return
+              Unchecked_Convert_To
+                (Base_Type (E_Actual), New_Copy_Tree (Expr));
          else
             return Expr;
          end if;

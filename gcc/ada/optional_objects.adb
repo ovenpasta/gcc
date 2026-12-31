@@ -805,6 +805,12 @@ package body Optional_Objects is
    --  Return the optional wrapper of the first subtype of Typ, i.e. the base
    --  type of null or Typ, or Empty if it has none.
 
+   function Full_Optional_Type (T : Entity_Id) return Entity_Id;
+   --  If T is private, and is a scalar optional in its full view, return the
+   --  latter, otherwise T. In the body of an instance, the profile of a
+   --  subprogram inherited from a private type may have the partial view,
+   --  whereas the full view of the derived type is visible.
+
    function Heap_Restriction return String;
    --  A boxed wrapper needs finalization and heap storage. If this is not
    --  allowed here, return the end of the message "null inclusion ...",
@@ -3499,7 +3505,8 @@ package body Optional_Objects is
       if Present (Called) then
          Bad :=
            Narrower (Optional_Value_Type (Etype (Subp)),
-                     Optional_Value_Type (Etype (Called)));
+                     Optional_Value_Type
+                       (Full_Optional_Type (Etype (Called))));
       end if;
 
       F := First_Formal (Subp);
@@ -3685,6 +3692,8 @@ package body Optional_Objects is
             D1 := Designated_Type (D1);
             D2 := Designated_Type (D2);
          end if;
+
+         D2 := Full_Optional_Type (D2);
 
          if not Is_Optional_Type (D1)
            or else not Is_Optional_Type (D2)
@@ -5564,7 +5573,7 @@ package body Optional_Objects is
       Formal : Entity_Id)
    is
       Act_Typ : constant Entity_Id := Etype (Actual);
-      Typ     : constant Entity_Id := Etype (Formal);
+      Typ     : constant Entity_Id := Full_Optional_Type (Etype (Formal));
       Ref     : Node_Id;
 
    begin
@@ -7140,8 +7149,9 @@ package body Optional_Objects is
    is
    begin
       if Null_Inclusions_Used
-        and then Is_Optional_Type (Typ)
-        and then Base_Type (Typ) = First_Subtype_Wrapper (Parent_Type)
+        and then Is_Optional_Type (Full_Optional_Type (Typ))
+        and then Base_Type (Full_Optional_Type (Typ)) =
+                                         First_Subtype_Wrapper (Parent_Type)
         and then Is_Deferred_Derivation (Derived_Type)
       then
          return First_Subtype_Wrapper (Derived_Type);
@@ -8277,9 +8287,33 @@ package body Optional_Objects is
    -------------------------------
 
    function First_Operation_Candidate (T : Entity_Id) return Entity_Id is
-     (if Null_Inclusions_Used and then Present (First_Subtype_Wrapper (T))
-      then First_Entity (Scope (T))
-      else Empty);
+      S : constant Entity_Id := Scope (T);
+      E : Entity_Id;
+
+   begin
+      if not Null_Inclusions_Used or else No (First_Subtype_Wrapper (T)) then
+         return Empty;
+      end if;
+
+      E := First_Entity (S);
+      while Present (E) and then E /= T and then E /= First_Subtype (T) loop
+         Next_Entity (E);
+      end loop;
+
+      --  The entities of a package body whose analysis is complete are not
+      --  linked to those of the spec anymore, and T may be used by the body
+      --  of an instance.
+
+      if No (E)
+        and then Ekind (S) in E_Package | E_Generic_Package
+        and then Present (Body_Entity (S))
+        and then Present (First_Entity (Body_Entity (S)))
+      then
+         return First_Entity (Body_Entity (S));
+      else
+         return First_Entity (S);
+      end if;
+   end First_Operation_Candidate;
 
    ---------------------------
    -- First_Subtype_Wrapper --
@@ -8412,6 +8446,16 @@ package body Optional_Objects is
          end if;
       end loop;
    end Formal_Ancestor;
+
+   ------------------------
+   -- Full_Optional_Type --
+   ------------------------
+
+   function Full_Optional_Type (T : Entity_Id) return Entity_Id is
+     (if Is_Private_Type (T)
+        and then Is_Inline_Optional (Implementation_Base_Type (T))
+      then Implementation_Base_Type (T)
+      else T);
 
    ---------------------------
    -- Has_Abstract_Equality --
@@ -8555,8 +8599,8 @@ package body Optional_Objects is
            and then Ekind (T2) = E_Anonymous_Access_Type
          then Differs (Designated_Type (T1), Designated_Type (T2))
          else Is_Optional_Type (T1)
-           and then Is_Optional_Type (T2)
-           and then Base_Type (T1) /= Base_Type (T2));
+           and then Is_Optional_Type (Full_Optional_Type (T2))
+           and then Base_Type (T1) /= Base_Type (Full_Optional_Type (T2)));
 
       --  Local variables
 
@@ -9568,8 +9612,9 @@ package body Optional_Objects is
 
       if Present (F)
         and then Present (P)
-        and then Is_Optional_Type (Etype (P))
-        and then Base_Type (Etype (P)) /= Base_Type (Etype (Formal))
+        and then Is_Optional_Type (Full_Optional_Type (Etype (P)))
+        and then Base_Type (Full_Optional_Type (Etype (P))) /=
+                                                Base_Type (Etype (Formal))
       then
          return P;
       else
@@ -9588,8 +9633,9 @@ package body Optional_Objects is
       if Present (Called)
         and then Ekind (Subp) = E_Function
         and then Is_Optional_Type (Etype (Subp))
-        and then Is_Optional_Type (Etype (Called))
-        and then Base_Type (Etype (Subp)) /= Base_Type (Etype (Called))
+        and then Is_Optional_Type (Full_Optional_Type (Etype (Called)))
+        and then Base_Type (Etype (Subp)) /=
+                                Base_Type (Full_Optional_Type (Etype (Called)))
       then
          return Called;
       else
@@ -9622,8 +9668,9 @@ package body Optional_Objects is
            (Is_Type (Etype (E))
              and then
                Base_Type
-                 (if Ekind (Etype (E)) = E_Anonymous_Access_Type
-                  then Designated_Type (Etype (E)) else Etype (E)) = W);
+                 (Full_Optional_Type
+                    (if Ekind (Etype (E)) = E_Anonymous_Access_Type
+                     then Designated_Type (Etype (E)) else Etype (E))) = W);
 
          F : Entity_Id := First_Formal (Op);
 
@@ -10937,6 +10984,8 @@ package body Optional_Objects is
       if Ekind (Typ) = E_Anonymous_Access_Type then
          Typ := Designated_Type (Typ);
       end if;
+
+      Typ := Full_Optional_Type (Typ);
 
       return Is_Optional_Type (Typ)
         and then Base_Type (Typ) = First_Subtype_Wrapper (T);
@@ -12988,7 +13037,8 @@ package body Optional_Objects is
            Check_Range     =>
              Is_Inline_Optional (Typ)
                and then
-                 Value_Range_Check_Needed (D, Optional_Value_Type (From)),
+                 Value_Range_Check_Needed
+                   (D, Optional_Value_Type (Full_Optional_Type (From))),
            Check_Predicate => Predicate_Enabled (D));
    end Make_Inherited_Optional_Checks;
 
@@ -15201,9 +15251,15 @@ package body Optional_Objects is
       Check_Range     : Boolean;
       Check_Predicate : Boolean) return List_Id
    is
+      Full   : constant Entity_Id  := Full_Optional_Type (Etype (Ref));
       Checks : constant List_Id    := New_List;
-      Inline : constant Boolean    := Is_Inline_Optional (Etype (Ref));
+      Inline : constant Boolean    := Is_Inline_Optional (Full);
       Loc    : constant Source_Ptr := Sloc (Ref);
+
+      function Copy_Of_Ref return Node_Id is
+        (if Full = Etype (Ref)
+         then New_Copy_Tree (Ref)
+         else Unchecked_Convert_To (Full, New_Copy_Tree (Ref)));
 
       function Bound (Name : Name_Id) return Node_Id is
         (Make_Attribute_Reference (Loc,
@@ -15222,13 +15278,12 @@ package body Optional_Objects is
            Make_Raise_Constraint_Error (Loc,
              Condition =>
                Make_And_Then (Loc,
-                 Left_Opnd  => Make_Inline_Has (New_Copy_Tree (Ref)),
+                 Left_Opnd  => Make_Inline_Has (Copy_Of_Ref),
                  Right_Opnd =>
                    Make_Not_In (Loc,
                      Left_Opnd  =>
                        Unchecked_Convert_To (Base_Type (S),
-                         Make_Inline_Value
-                           (New_Copy_Tree (Ref), Checked => False)),
+                         Make_Inline_Value (Copy_Of_Ref, Checked => False)),
                      Right_Opnd =>
                        Make_Range (Loc,
                          Low_Bound  => Bound (Name_First),
@@ -15240,18 +15295,18 @@ package body Optional_Objects is
          if Inline then
             Val :=
               Unchecked_Convert_To (S,
-                Make_Inline_Value (New_Copy_Tree (Ref), Checked => False));
+                Make_Inline_Value (Copy_Of_Ref, Checked => False));
          else
-            Val := Make_Designated_Ref (New_Copy_Tree (Ref));
+            Val := Make_Designated_Ref (Copy_Of_Ref);
          end if;
 
          Set_Comes_From_Source (Val, True);
          Append_To (Checks,
            Make_If_Statement (Loc,
              Condition       =>
-               (if Inline then Make_Inline_Has (New_Copy_Tree (Ref))
+               (if Inline then Make_Inline_Has (Copy_Of_Ref)
                 else Make_Op_Ne (Loc,
-                       Left_Opnd  => Make_Component_Ref (New_Copy_Tree (Ref)),
+                       Left_Opnd  => Make_Component_Ref (Copy_Of_Ref),
                        Right_Opnd => Make_Null (Loc))),
              Then_Statements => New_List (Make_Predicate_Check (S, Val))));
       end if;
