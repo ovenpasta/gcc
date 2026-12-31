@@ -20475,6 +20475,19 @@ package body Optional_Objects is
 
    procedure Rewrite_Optional_Prefix (P : Node_Id) is
    begin
+      --  The current instance of an optional subtype in its predicate, which
+      --  is analyzed there for a template or for the pragma: a dereference
+      --  would be saved, with a type name as its prefix. The expression is
+      --  analyzed again with the parameter of the predicate function.
+
+      if Is_Entity_Name (P)
+        and then Is_Type (Entity (P))
+        and then Is_Current_Instance (P)
+      then
+         Set_Etype (P, Optional_Designated_Type (Etype (P)));
+         return;
+      end if;
+
       Undo_Inline_Check (P);
       Rewrite (P, Make_Designated_Ref (Relocate_Node (P)));
       Analyze (P);
@@ -28158,6 +28171,22 @@ package body Optional_Objects is
       V    : Entity_Id;
 
    begin
+      --  The current instance of an optional array subtype in its predicate
+
+      if Attr in Attribute_First
+              | Attribute_Last
+              | Attribute_Length
+              | Attribute_Range
+        and then Is_Entity_Name (P)
+        and then Present (Entity (P))
+        and then Is_Type (Entity (P))
+        and then Is_Optional_Wrapper (Base_Type (Entity (P)))
+        and then Is_Current_Instance (P)
+      then
+         Rewrite_Optional_Prefix (P);
+         return True;
+      end if;
+
       if not Null_Inclusions_Used
         or else not Comes_From_Source (N)
         or else not Is_Value_Attribute (Attr)

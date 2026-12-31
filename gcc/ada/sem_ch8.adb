@@ -8754,7 +8754,11 @@ package body Sem_Ch8 is
                   Comp : Entity_Id;
 
                begin
-                  Comp := First_Entity (Entity (P));
+                  Comp :=
+                    First_Entity
+                      (if Is_Optional_Wrapper (Base_Type (Entity (P)))
+                       then Optional_Designated_Type (Entity (P))
+                       else Entity (P));
                   while Present (Comp) loop
                      if Chars (Comp) = Chars (Selector_Name (N)) then
                         Set_Entity (N, Comp);
