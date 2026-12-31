@@ -1152,6 +1152,13 @@ package Optional_Objects is
    --  "=" and "/=": the type of its values if T is the type of a scalar
    --  optional, otherwise T.
 
+   function Operations_Parent (T : Entity_Id) return Entity_Id;
+   --  T is the parent subtype of a derived type. If it has been declared by
+   --  Prepare_Optional_Derivation for the predicate of an optional subtype,
+   --  return the subtype it is made from, which precedes the primitive
+   --  operations of the type as the parent subtype in the source does.
+   --  Otherwise return T.
+
    function Optional_Access_Type (W : Entity_Id) return Entity_Id;
    --  Given an optional wrapper type W, return the access type of its
    --  component.

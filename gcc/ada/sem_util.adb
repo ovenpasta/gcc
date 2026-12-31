@@ -5855,7 +5855,7 @@ package body Sem_Util is
            and then Scope (T) = B_Scope
            and then In_Private_Part (B_Scope)
          then
-            Id := Next_Entity (T);
+            Id := Next_Entity (Operations_Parent (T));
 
          --  In Ada 2012, If the type has an incomplete partial view, there may
          --  be primitive operations declared before the full view, so we need

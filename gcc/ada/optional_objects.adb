@@ -772,6 +772,10 @@ package body Optional_Objects is
    --  has been analyzed as a subtype of V: a predicate given to S later by a
    --  pragma would be lost.
 
+   Predicate_Subtypes : Elist_Id := No_Elist;
+   --  The subtypes declared by Prepare_Optional_Derivation for the predicates
+   --  of optional subtypes.
+
    Split_Value_Type : Entity_Id := Empty;
    --  The type of the values of a type that includes null, while it is being
    --  declared by Split_Optional_Type_Declaration.
@@ -14618,6 +14622,27 @@ package body Optional_Objects is
       then Optional_Value_Type (T)
       else T);
 
+   -----------------------
+   -- Operations_Parent --
+   -----------------------
+
+   function Operations_Parent (T : Entity_Id) return Entity_Id is
+      Ind : Node_Id;
+
+   begin
+      if No (Predicate_Subtypes)
+        or else not Contains (Predicate_Subtypes, T)
+      then
+         return T;
+      end if;
+
+      Ind := Subtype_Indication (Parent (T));
+      return
+        Entity (if Nkind (Ind) = N_Subtype_Indication
+                then Subtype_Mark (Ind)
+                else Ind);
+   end Operations_Parent;
+
    --------------------------
    -- Optional_Access_Type --
    --------------------------
@@ -15292,8 +15317,74 @@ package body Optional_Objects is
         (if Nkind (Indic) = N_Subtype_Indication
          then Subtype_Mark (Indic)
          else Indic);
+
+      function Declare_Predicate_Subtype (S : Entity_Id) return Entity_Id;
+      --  S has a predicate of its own, for optional objects. Null satisfies
+      --  it and is not checked (RM 3.2.4(29.2)), so that it can be given to
+      --  the values. Declare before N, and return
+
+      --    subtype DNS is V [constraint]
+      --      with Dynamic_Predicate => VB (DNS) in S;
+
+      --  where V is the subtype of the values of S, and VB its base type.
+
+      -------------------------------
+      -- Declare_Predicate_Subtype --
+      -------------------------------
+
+      function Declare_Predicate_Subtype (S : Entity_Id) return Entity_Id is
+         Loc  : constant Source_Ptr := Sloc (Mark);
+         V    : constant Entity_Id  := Optional_Value_Subtype (S);
+         Sub  : constant Entity_Id  :=
+           Make_Defining_Identifier (Loc,
+             New_External_Name (Chars (Defining_Identifier (N)), "NS"));
+         Decl : Node_Id;
+         Ind  : Node_Id := New_Occurrence_Of (V, Loc);
+
+      begin
+         if Mark /= Indic then
+            Ind :=
+              Make_Subtype_Indication (Loc,
+                Subtype_Mark => Ind,
+                Constraint   => Relocate_Node (Constraint (Indic)));
+         end if;
+
+         Decl :=
+           Make_Subtype_Declaration (Loc,
+             Defining_Identifier => Sub,
+             Subtype_Indication  => Ind);
+         Set_Aspect_Specifications (Decl, New_List (
+           Make_Aspect_Specification (Loc,
+             Identifier => Make_Identifier (Loc, Name_Dynamic_Predicate),
+             Expression =>
+               Make_In (Loc,
+                 Left_Opnd  =>
+                   Make_Type_Conversion (Loc,
+                     Subtype_Mark => New_Occurrence_Of (Base_Type (V), Loc),
+                     Expression   => Make_Identifier (Loc, Chars (Sub))),
+                 Right_Opnd => New_Occurrence_Of (S, Loc)))));
+
+         --  Its predicate check must be that of a subtype declared in the
+         --  source, see Declare_Internal_Subtype.
+
+         Set_Comes_From_Source (Decl);
+         Insert_Before (N, Decl);
+         Analyze (Decl);
+
+         --  Sub is not marked as internal: the predicate names it, and may be
+         --  analyzed when the declarations of a package are installed again
+         --  for its body.
+
+         Append_New_Elmt (Sub, Predicate_Subtypes);
+         return Sub;
+      end Declare_Predicate_Subtype;
+
+      --  Local variables
+
       New_Mark : Node_Id;
       S        : Entity_Id;
+
+   --  Start of processing for Prepare_Optional_Derivation
 
    begin
       if not Null_Inclusions_Used
@@ -15317,16 +15408,15 @@ package body Optional_Objects is
       S := Entity (Mark);
 
       if Has_Predicates (S) then
-         Error_Msg_NE
-           ("derivation from & is not yet supported", Indic, S);
-         Error_Msg_N ("\its predicate would be lost", Indic);
-         New_Mark := New_Occurrence_Of (Optional_Value_Type (S), Sloc (Mark));
-
-      else
-         New_Mark := New_Occurrence_Of (S, Sloc (Mark));
-         Set_Null_Exclusion_Present (Def);
+         Set_Subtype_Indication (Def,
+           New_Occurrence_Of (Declare_Predicate_Subtype (S), Sloc (Mark)));
          Set_Null_Inclusion_Present (N);
+         return;
       end if;
+
+      New_Mark := New_Occurrence_Of (S, Sloc (Mark));
+      Set_Null_Exclusion_Present (Def);
+      Set_Null_Inclusion_Present (N);
 
       --  The subtype mark is not changed, but replaced: in a template, S is
       --  the entity that must be saved for the instances, whereas the null
