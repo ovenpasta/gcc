@@ -955,6 +955,13 @@ package Optional_Objects is
    --  check, if the value is not null, that it belongs to D (its range and
    --  predicate). Copies of Ref are used.
 
+   function Make_Null_Or_Else
+     (Ref  : Node_Id;
+      Typ  : Entity_Id;
+      Expr : Node_Id) return Node_Id;
+   --  Ref is a name of optional type Typ. Return the condition that it is null
+   --  or else Expr is True.
+
    function Make_Optional_Invariant_Check
      (Ref : Node_Id;
       Typ : Entity_Id) return Node_Id;
@@ -1644,6 +1651,12 @@ package Optional_Objects is
    --  construct where interference cannot be checked (not yet supported)".
    --  With -gnatd_O, the number of dereferences in each state is listed for
    --  each unit, with the location of the rejected ones.
+
+   procedure Warn_On_Null_Excluded (Typ : Entity_Id; Pred : Node_Id);
+   --  Pred is the expression, not analyzed, of a predicate of Typ. Warn if Typ
+   --  includes null and Pred, or an operand of "and" or "and then" in it, is
+   --  written to exclude null: S /= null, not (S = null) or S not in null. It
+   --  does not, as null satisfies any predicate (RM 3.2.4(29.2)).
 
    function Wrapper_Component_Name return Name_Id;
    --  Return the name of the component of optional wrappers ("_p"), which

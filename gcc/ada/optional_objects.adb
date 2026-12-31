@@ -12878,6 +12878,29 @@ package body Optional_Objects is
       Rewrite (Ind, New_Occurrence_Of (W, Loc));
    end Make_Null_Inclusion;
 
+   -----------------------
+   -- Make_Null_Or_Else --
+   -----------------------
+
+   function Make_Null_Or_Else
+     (Ref  : Node_Id;
+      Typ  : Entity_Id;
+      Expr : Node_Id) return Node_Id
+   is
+      Loc : constant Source_Ptr := Sloc (Ref);
+
+   begin
+      return
+        Make_Or_Else (Loc,
+          Left_Opnd  =>
+            (if Is_Inline_Optional (Typ)
+             then Make_Op_Not (Loc, Right_Opnd => Make_Inline_Has (Ref))
+             else Make_Op_Eq (Loc,
+                    Left_Opnd  => Make_Component_Ref (Ref),
+                    Right_Opnd => Make_Null (Loc))),
+          Right_Opnd => Expr);
+   end Make_Null_Or_Else;
+
    ---------------------------------
    -- Make_Optional_Equality_Call --
    ---------------------------------
@@ -27860,6 +27883,67 @@ package body Optional_Objects is
          end if;
       end loop;
    end Verify_Pins;
+
+   ---------------------------
+   -- Warn_On_Null_Excluded --
+   ---------------------------
+
+   procedure Warn_On_Null_Excluded (Typ : Entity_Id; Pred : Node_Id) is
+      function Has_Null (N : Node_Id) return Boolean;
+      --  True if an operand of N, a comparison or membership test, is null
+      --  and the other one is the current instance of Typ.
+
+      --------------
+      -- Has_Null --
+      --------------
+
+      function Has_Null (N : Node_Id) return Boolean is
+         L : constant Node_Id := Left_Opnd (N);
+         R : Node_Id          := Right_Opnd (N);
+
+         function Is_Instance (N : Node_Id) return Boolean is
+           (Nkind (N) = N_Identifier and then Chars (N) = Chars (Typ));
+
+      begin
+         if Present (R) then
+            return (Is_Instance (L) and then Nkind (R) = N_Null)
+              or else (Nkind (L) = N_Null and then Is_Instance (R));
+         end if;
+
+         --  A membership test with several alternatives
+
+         R := First (Alternatives (N));
+         while Present (R) and then Nkind (R) /= N_Null loop
+            Next (R);
+         end loop;
+
+         return Is_Instance (L) and then Present (R);
+      end Has_Null;
+
+   --  Start of processing for Warn_On_Null_Excluded
+
+   begin
+      --  The template has been checked
+
+      if not Is_Optional_Type (Base_Type (Typ)) or else In_Instance then
+         return;
+      end if;
+
+      if Nkind (Pred) in N_And_Then | N_Op_And then
+         Warn_On_Null_Excluded (Typ, Left_Opnd  (Pred));
+         Warn_On_Null_Excluded (Typ, Right_Opnd (Pred));
+
+      elsif (Nkind (Pred) in N_Op_Ne | N_Not_In and then Has_Null (Pred))
+        or else (Nkind (Pred) = N_Op_Not
+                  and then Nkind (Right_Opnd (Pred)) in N_Op_Eq | N_In
+                  and then Has_Null (Right_Opnd (Pred)))
+      then
+         Error_Msg_N ("predicate is not applied to null??", Pred);
+         Error_Msg_N
+           ("\\use `NOT NULL` or a subtype without null to exclude it??",
+            Pred);
+      end if;
+   end Warn_On_Null_Excluded;
 
    ----------------------
    -- Wrap_Pinned_Loop --

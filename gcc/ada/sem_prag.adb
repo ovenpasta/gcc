@@ -23976,6 +23976,7 @@ package body Sem_Prag is
             end if;
 
             Check_Late_Optional_Predicate (Typ, N);
+            Warn_On_Null_Excluded (Typ, Get_Pragma_Arg (Arg2));
 
             --  A Ghost_Predicate aspect is always Ghost with a mode inherited
             --  from the context. A Predicate pragma that applies to a Ghost

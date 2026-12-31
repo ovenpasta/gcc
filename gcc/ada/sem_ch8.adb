@@ -8736,7 +8736,17 @@ package body Sem_Ch8 is
             --  a component of that name exists, and decorate the node
             --  accordingly.
 
-            elsif Inside_A_Generic
+            --  GNAT extension (AI22-0152-1): likewise for an optional subtype
+            --  in pragma Predicate, whose expression is analyzed at the freeze
+            --  point before its predicate function is built. The component is
+            --  that of an implicit conversion to the type of the values.
+
+            elsif (Inside_A_Generic
+                    or else (Optional_Objects_Used
+                              and then Is_Entity_Name (P)
+                              and then Is_Type (Entity (P))
+                              and then Is_Optional_Type
+                                         (Base_Type (Entity (P)))))
               and then Is_Entity_Name (P)
               and then Is_Current_Instance (P)
             then

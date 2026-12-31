@@ -11325,8 +11325,15 @@ package body Sem_Ch13 is
                      function Check_Node_Parent (Parent_Node, Node : Node_Id)
                        return Traverse_Result is
                      begin
+                        --  GNAT extension (AI22-0152-1): the operands of a
+                        --  conditional expression are in a list, which would
+                        --  not be copied. This is corrected for the subtypes
+                        --  that include null.
+
                         if Parent_Node = PF_Expr
-                          and then not Is_List_Member (Node)
+                          and then (not Is_List_Member (Node)
+                                     or else Is_Optional_Type
+                                               (Base_Type (Typ)))
                         then
                            pragma Assert
                              (Nkind (PF_Expr) = Nkind (Parent (Node)));
@@ -11350,9 +11357,17 @@ package body Sem_Ch13 is
                   --  can find them. So we preanalyze. Just for purposes of
                   --  calls to Is_Current_Instance during this preanalysis,
                   --  we set the Parent field.
-                  Set_Parent (PF_Expr_Copy, Parent (PF_Expr));
-                  Preanalyze (PF_Expr_Copy);
-                  Set_Parent (PF_Expr_Copy, Empty);
+
+                  --  GNAT extension (AI22-0152-1): but not for a subtype that
+                  --  includes null. An implicit conversion of its name to the
+                  --  type of its values would remain in the expression: they
+                  --  are found by name, as in the predicate.
+
+                  if not Is_Optional_Type (Base_Type (Typ)) then
+                     Set_Parent (PF_Expr_Copy, Parent (PF_Expr));
+                     Preanalyze (PF_Expr_Copy);
+                     Set_Parent (PF_Expr_Copy, Empty);
+                  end if;
 
                   Replace_Current_Instance_References
                     (PF_Expr_Copy, Typ => Typ, New_Entity => Object_Entity);
@@ -11416,6 +11431,16 @@ package body Sem_Ch13 is
                                    (RE_Assert_Failure), Loc),
                                  PF_Expr_Copy)))));
                   end if;
+               end if;
+
+               --  GNAT extension (AI22-0152-1): null satisfies the predicates
+               --  of any subtype that includes it (RM 3.2.4(29.2)), without
+               --  evaluation of their expressions.
+
+               if Is_Optional_Type (Base_Type (Typ)) then
+                  Result_Expr :=
+                    Make_Null_Or_Else
+                      (Make_Identifier (Loc, Object_Name), Typ, Result_Expr);
                end if;
 
                FBody :=
