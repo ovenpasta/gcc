@@ -1245,6 +1245,20 @@ package Optional_Objects is
    --  of the names of the risky actuals, which takes place at the call), and
    --  Hoisted is set.
 
+   procedure Prepare_Optional_Derivation (N : Node_Id);
+   --  Called by Sem_Ch3.Analyze_Full_Type_Declaration for N, the declaration
+   --  "type D is new S [constraint]" of a derived type. If S is an optional
+   --  scalar subtype, then so is D (RM 3.4(6.1)), whose values are those of a
+   --  type derived from that of the values of S. Make N the declaration
+
+   --    type D is null or new not null S [constraint];
+
+   --  which is not Ada, but processed by Split_Optional_Type_Declaration like
+   --  other type definitions with a null inclusion. The subprograms of S are
+   --  derived for the type of the values once D is declared, because D takes
+   --  the place of S in their profiles (see Defer_Derivation). Do nothing for
+   --  formal types and record extensions.
+
    procedure Process_Null_Inclusion (Ind : Node_Id; Context : Node_Id);
    --  Process subtype indication Ind, preceded by "null or", in Context (see
    --  Legal_Null_Inclusion): unless already done, check its legality and on
@@ -1537,7 +1551,8 @@ package Optional_Objects is
 
    procedure Split_Optional_Type_Declaration (N : Node_Id);
    --  Called by Sem_Ch3.Analyze_Full_Type_Declaration for N, a declaration
-   --  "type T is null or <scalar type definition>" that is not analyzed yet.
+   --  "type T is null or <scalar type definition>" that is not analyzed yet,
+   --  or a derived type declaration, see Prepare_Optional_Derivation.
    --  Declare the type of the values before N, and make N the declaration of
    --  a record type (see the beginning of this package). Report an error for
    --  what is not supported: the aspects that do not concern the values, and

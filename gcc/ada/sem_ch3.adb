@@ -3229,7 +3229,12 @@ package body Sem_Ch3 is
    begin
       --  GNAT extension (AI22-0152-1): "type T is null or range 1 .. 5" is
       --  replaced by the declarations of two types, unless this has been done
-      --  already (N is then a copy of an analyzed declaration).
+      --  already (N is then a copy of an analyzed declaration). Likewise "type
+      --  D is new S", if S is an optional scalar subtype.
+
+      if Nkind (Def) = N_Derived_Type_Definition then
+         Prepare_Optional_Derivation (N);
+      end if;
 
       if Null_Inclusion_Present (N) and then Nkind (Def) /= N_Record_Definition
       then
@@ -3569,7 +3574,11 @@ package body Sem_Ch3 is
             Parent_Type : constant Entity_Id := Begin_Deferred_Derivation (T);
          begin
             if Present (Parent_Type) then
-               Derive_Subprograms (Parent_Type, T);
+               Derive_Subprograms
+                 (Parent_Type,
+                  (if Is_Inline_Optional (T)
+                   then Optional_Value_Type (T)
+                   else T));
             end if;
          end;
       end if;
@@ -18140,22 +18149,12 @@ package body Sem_Ch3 is
 
       Parent_Type := Find_Type_Of_Subtype_Indic (Indic);
 
-      --  GNAT extension (AI22-0152-1): the derived type would lose the range
-      --  and the predicate of S.
+      --  GNAT extension (AI22-0152-1): the derivation of an ordinary type from
+      --  an optional scalar subtype has been replaced (see Prepare_Optional_
+      --  Derivation). This is a formal type or a record extension: the derived
+      --  type would be a record without the operations of an optional type.
 
-      if Present (Optional_Scalar_Subtype (Parent_Type)) then
-         Error_Msg_NE
-           ("derivation from & is not yet supported", Indic, Parent_Type);
-         Error_Msg_N
-           ("\the values would not be checked against its scalar subtype",
-            Indic);
-
-      --  "type T is null or range 1 .. 5": the derived type would be a record
-      --  without the operations of an optional type (also a formal type).
-
-      elsif Present (Declared_Optional_Type (Parent_Type))
-        and then Is_Inline_Optional (Parent_Type)
-      then
+      if Is_Inline_Optional (Parent_Type) then
          Error_Msg_NE
            ("derivation from & is not yet supported", Indic, Parent_Type);
          Parent_Type := Any_Type;

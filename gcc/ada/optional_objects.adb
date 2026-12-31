@@ -772,6 +772,10 @@ package body Optional_Objects is
    --  has been analyzed as a subtype of V: a predicate given to S later by a
    --  pragma would be lost.
 
+   Split_Value_Type : Entity_Id := Empty;
+   --  The type of the values of a type that includes null, while it is being
+   --  declared by Split_Optional_Type_Declaration.
+
    type Derivation is record
       Parent_Type  : Entity_Id;
       Derived_Type : Entity_Id;
@@ -1275,18 +1279,27 @@ package body Optional_Objects is
    function Begin_Deferred_Derivation (Derived_Type : Entity_Id)
      return Entity_Id
    is
-      W : Entity_Id;
+      Typ : constant Entity_Id :=
+        (if Is_Inline_Optional (Derived_Type)
+         then Optional_Value_Type (Derived_Type)
+         else Derived_Type);
+      W   : Entity_Id;
 
    begin
+      --  The optional type of the type of the values is not declared yet
+
+      if Derived_Type = Split_Value_Type then
+         return Empty;
+      end if;
+
       for J in reverse 1 .. Derivations.Last loop
-         if Derivations.Table (J).Derived_Type = Derived_Type
+         if Derivations.Table (J).Derived_Type = Typ
            and then not Derivations.Table (J).Begun
          then
-            W := Existing_Wrapper (Derived_Type);
+            W := Existing_Wrapper (Typ);
 
             if No (W) then
-               W :=
-                 Build_Adjacent_Wrapper (Derived_Type, Parent (Derived_Type));
+               W := Build_Adjacent_Wrapper (Typ, Parent (Typ));
             end if;
 
             --  An object of the wrapper is seen by the subprograms of the
@@ -15268,6 +15281,64 @@ package body Optional_Objects is
       end if;
    end Order_Optional_Default;
 
+   ---------------------------------
+   -- Prepare_Optional_Derivation --
+   ---------------------------------
+
+   procedure Prepare_Optional_Derivation (N : Node_Id) is
+      Def   : constant Node_Id := Type_Definition (N);
+      Indic : constant Node_Id := Subtype_Indication (Def);
+      Mark  : constant Node_Id :=
+        (if Nkind (Indic) = N_Subtype_Indication
+         then Subtype_Mark (Indic)
+         else Indic);
+      New_Mark : Node_Id;
+      S        : Entity_Id;
+
+   begin
+      if not Null_Inclusions_Used
+        or else Null_Exclusion_Present (Def)
+        or else Present (Record_Extension_Part (Def))
+        or else Is_Generic_Type (Defining_Identifier (N))
+      then
+         return;
+      end if;
+
+      Find_Type (Mark);
+
+      if not Is_Entity_Name (Mark)
+        or else No (Entity (Mark))
+        or else not Is_Type (Entity (Mark))
+        or else not Is_Inline_Optional (Entity (Mark))
+      then
+         return;
+      end if;
+
+      S := Entity (Mark);
+
+      if Has_Predicates (S) then
+         Error_Msg_NE
+           ("derivation from & is not yet supported", Indic, S);
+         Error_Msg_N ("\its predicate would be lost", Indic);
+         New_Mark := New_Occurrence_Of (Optional_Value_Type (S), Sloc (Mark));
+
+      else
+         New_Mark := New_Occurrence_Of (S, Sloc (Mark));
+         Set_Null_Exclusion_Present (Def);
+         Set_Null_Inclusion_Present (N);
+      end if;
+
+      --  The subtype mark is not changed, but replaced: in a template, S is
+      --  the entity that must be saved for the instances, whereas the null
+      --  exclusion replaces it by a subtype that excludes null.
+
+      if Mark = Indic then
+         Set_Subtype_Indication (Def, New_Mark);
+      else
+         Set_Subtype_Mark (Indic, New_Mark);
+      end if;
+   end Prepare_Optional_Derivation;
+
    -----------------------------------
    -- Propagate_Optional_Invariants --
    -----------------------------------
@@ -21280,9 +21351,18 @@ package body Optional_Objects is
 
       --  T is not declared yet when the definition is analyzed: another entity
       --  with this name would be found. (There is no name in an enumeration
-      --  type definition, but its End_Label.)
+      --  type definition, but its End_Label. The parent subtype of a derived
+      --  type has been found already, and may have the same name.)
 
-      if Nkind (Type_Definition (N)) /= N_Enumeration_Type_Definition then
+      if Nkind (Type_Definition (N)) = N_Derived_Type_Definition then
+         if Nkind (Subtype_Indication (Type_Definition (N))) =
+              N_Subtype_Indication
+         then
+            Check_Names
+              (Constraint (Subtype_Indication (Type_Definition (N))));
+         end if;
+
+      elsif Nkind (Type_Definition (N)) /= N_Enumeration_Type_Definition then
          Check_Names (Type_Definition (N));
       end if;
 
@@ -21294,7 +21374,9 @@ package body Optional_Objects is
           Type_Definition     => Type_Definition (N));
 
       Insert_Before (N, V_Decl);
+      Split_Value_Type := V_Id;
       Analyze (V_Decl);
+      Split_Value_Type := Empty;
       Set_Is_Internal (V_Id);
 
       Set_Type_Definition (N, Make_Inline_Definition (V_Id, Loc));
