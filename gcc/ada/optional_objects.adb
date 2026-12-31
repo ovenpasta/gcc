@@ -20721,6 +20721,19 @@ package body Optional_Objects is
       end if;
 
       Analyze_And_Resolve (N, Typ);
+
+      --  An overloaded enumeration literal has been changed into a call, for
+      --  its resolution, and the call was saved as the original node of N. As
+      --  Resolve_Call does for the call, put the literal back: the original
+      --  nodes of two default expressions are compared for conformance.
+
+      if Nkind (Original_Node (N)) = N_Function_Call
+        and then Is_Entity_Name (Expr)
+        and then Present (Entity (Expr))
+        and then Ekind (Entity (Expr)) = E_Enumeration_Literal
+      then
+         Copy_Node (Source => Expr, Destination => Original_Node (N));
+      end if;
    end Resolve_Optional_Conversion;
 
    -------------------------------
